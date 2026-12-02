@@ -13,6 +13,10 @@ pub(super) struct TableFrame {
     pub(super) anchor_mark: usize,
     pub(super) row_anchor_mark: Option<usize>,
     pub(super) cell_anchor_mark: Option<usize>,
+    pub(super) caption_anchor_mark: Option<usize>,
+    pub(super) in_caption: bool,
+    pub(super) caption_text: String,
+    pub(super) caption_spans: Vec<TextSpan>,
     pub(super) rows: Vec<Vec<String>>,
     pub(super) row_spans: Vec<Vec<Vec<TextSpan>>>,
     pub(super) current_row: Vec<String>,
@@ -147,7 +151,8 @@ pub(super) fn is_html_void_tag(name: &[u8]) -> bool {
 pub(super) fn is_anchor_target_tag(tag: &[u8]) -> bool {
     matches!(
         tag,
-        b"h1"
+        b"body"
+            | b"h1"
             | b"h2"
             | b"h3"
             | b"h4"
@@ -160,9 +165,15 @@ pub(super) fn is_anchor_target_tag(tag: &[u8]) -> bool {
             | b"aside"
             | b"blockquote"
             | b"span"
+            | b"ul"
+            | b"ol"
             | b"li"
             | b"dt"
             | b"dd"
+            | b"pre"
+            | b"sup"
+            | b"sub"
+            | b"caption"
             | b"td"
             | b"th"
             | b"table"

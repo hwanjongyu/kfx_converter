@@ -1264,18 +1264,120 @@ fn test_packager_zero_dim_and_truncated_gif_fall_back_to_placeholder() {
 
 #[test]
 fn test_packager_valid_gif89a_cover_is_preserved_with_dimensions() {
-    // 320 (0x0140 LE) x 240 (0x00F0 LE) valid GIF89a header + trailer
-    let gif_bytes = b"GIF89a\x40\x01\xF0\x00\x00\x00\x00\x3B".to_vec();
+    // Valid decodable 320x240 GIF89a cover is transcoded to baseline JPEG ($285 jpg) per Option A
+    let mut img = image::RgbaImage::new(320, 240);
+    for px in img.pixels_mut() {
+        *px = image::Rgba([40, 120, 200, 255]);
+    }
+    let mut gif_bytes = Vec::new();
+    {
+        let encoder = image::codecs::gif::GifEncoder::new(&mut gif_bytes);
+        image::ImageEncoder::write_image(
+            encoder,
+            img.as_raw(),
+            320,
+            240,
+            image::ExtendedColorType::Rgba8,
+        )
+        .unwrap();
+    }
+    assert!(gif_bytes.starts_with(b"GIF89a"));
+    let expected_jpeg = crate::enhancements::CoverOptimizer::optimize_cover_image(
+        &gif_bytes,
+        crate::enhancements::KINDLE_MAX_CONTENT_IMAGE_DIM,
+    )
+    .unwrap();
     assert_single_raster_packaged_outcome(
         "cover.gif",
         "image/gif",
-        gif_bytes.clone(),
+        gif_bytes,
         true,
         ExpectedRasterOutcome {
-            raw: &gif_bytes,
+            raw: &expected_jpeg,
+            fmt_sym: KfxSymbol::Jpg as u32,
+            mime: "image/jpeg",
+            dims: (320, 240),
+        },
+    );
+
+    // Undecodable oversized GIF > 2560px must fall back to 1x1 placeholder instead of bypassing cap
+    let mut oversized_stub_gif = b"GIF89a".to_vec();
+    oversized_stub_gif.extend_from_slice(&3000u16.to_le_bytes());
+    oversized_stub_gif.extend_from_slice(&3000u16.to_le_bytes());
+    oversized_stub_gif.extend_from_slice(&[0x00, 0x00, 0x00, 0x3B]);
+    assert_single_raster_packaged_outcome(
+        "oversized_stub.gif",
+        "image/gif",
+        oversized_stub_gif,
+        false,
+        placeholder_raster_outcome(),
+    );
+
+    // Decodable content GIF <= 2560px stays $286 gif verbatim
+    let mut small_content_img = image::RgbaImage::new(64, 48);
+    for px in small_content_img.pixels_mut() {
+        *px = image::Rgba([10, 180, 90, 255]);
+    }
+    let mut small_content_gif = Vec::new();
+    {
+        let encoder = image::codecs::gif::GifEncoder::new(&mut small_content_gif);
+        image::ImageEncoder::write_image(
+            encoder,
+            small_content_img.as_raw(),
+            64,
+            48,
+            image::ExtendedColorType::Rgba8,
+        )
+        .unwrap();
+    }
+    assert_single_raster_packaged_outcome(
+        "small_content.gif",
+        "image/gif",
+        small_content_gif.clone(),
+        false,
+        ExpectedRasterOutcome {
+            raw: &small_content_gif,
             fmt_sym: KfxSymbol::Gif as u32,
             mime: "image/gif",
-            dims: (320, 240),
+            dims: (64, 48),
+        },
+    );
+
+    // Decodable oversized content GIF > 2560px downscales and transcodes to $285 jpg <= 2560px
+    let mut big_content_img = image::RgbaImage::new(2600, 100);
+    for px in big_content_img.pixels_mut() {
+        *px = image::Rgba([220, 40, 40, 255]);
+    }
+    let mut big_content_gif = Vec::new();
+    {
+        let encoder = image::codecs::gif::GifEncoder::new(&mut big_content_gif);
+        image::ImageEncoder::write_image(
+            encoder,
+            big_content_img.as_raw(),
+            2600,
+            100,
+            image::ExtendedColorType::Rgba8,
+        )
+        .unwrap();
+    }
+    let expected_big_jpg = crate::enhancements::CoverOptimizer::optimize_content_image(
+        &big_content_gif,
+        crate::enhancements::KINDLE_MAX_CONTENT_IMAGE_DIM,
+    )
+    .unwrap();
+    let (bw, bh) =
+        crate::enhancements::CoverOptimizer::get_image_dimensions(&expected_big_jpg).unwrap();
+    assert!(bw <= 2560 && bh <= 2560);
+    assert_single_raster_packaged_outcome(
+        "big_content.gif",
+        "image/gif",
+        big_content_gif,
+        false,
+        ExpectedRasterOutcome {
+            raw: &expected_big_jpg,
+            fmt_sym: KfxSymbol::Jpg as u32,
+            mime: "image/jpeg",
+            dims: (bw.into(), bh.into()),
         },
     );
 }

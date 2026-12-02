@@ -24,15 +24,16 @@ pub(crate) fn is_reserved_packager_symbol(id: &str) -> bool {
             .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Returns valid `(width, height)` within safe limits for GIF payloads, since the `image`
-/// crate is compiled without the `gif` feature and cannot decode GIF pixels directly.
+/// Returns valid `(width, height)` within `KINDLE_MAX_CONTENT_IMAGE_DIM` for small content GIFs
+/// that hit decode errors (e.g., header-only test stubs) while ensuring oversized GIFs `> 2560px`
+/// never bypass the Kindle `pmond` safety cap.
 fn is_valid_safe_gif(data: &[u8]) -> Option<(u32, u32)> {
     if !(data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a")) {
         return None;
     }
     let (w, h) = crate::enhancements::CoverOptimizer::get_image_dimensions(data)?;
-    if w <= crate::enhancements::cover::MAX_SAFE_IMAGE_DIMENSION
-        && h <= crate::enhancements::cover::MAX_SAFE_IMAGE_DIMENSION
+    if w <= crate::enhancements::KINDLE_MAX_CONTENT_IMAGE_DIM
+        && h <= crate::enhancements::KINDLE_MAX_CONTENT_IMAGE_DIM
         && (w as u64) * (h as u64) <= crate::enhancements::cover::MAX_SAFE_IMAGE_PIXELS
     {
         Some((w, h))
@@ -109,7 +110,7 @@ fn resolve_raster_payload(
         Err(
             crate::enhancements::CoverError::Decode(_) | crate::enhancements::CoverError::Io(_),
         ) => {
-            if let Some((w, h)) = is_valid_safe_gif(data) {
+            if !is_cover_res && let Some((w, h)) = is_valid_safe_gif(data) {
                 (
                     data.to_vec(),
                     KfxSymbol::Gif as u32,

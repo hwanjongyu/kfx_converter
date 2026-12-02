@@ -1080,3 +1080,173 @@ fn test_book_metadata_490_language_roundtrip_english_vs_non_english() {
         );
     }
 }
+
+#[test]
+fn test_p_first_justify_and_blockquote_precedence_with_style_link_890() {
+    let mut book = BookIR::default();
+    book.metadata.title = "Style Precedence".to_string();
+    book.sections.push(Section {
+        id: "sec1".to_string(),
+        title: "Ch 1".to_string(),
+        blocks: vec![
+            Block::Paragraph {
+                id: "p1".to_string(),
+                spans: vec![TextSpan {
+                    text: "Opening justified ".to_string(),
+                    style: None,
+                    anchor_id: None,
+                    href: Some("https://example.org".to_string()),
+                    ruby: None,
+                }],
+                style: Some("p_first align_justify".to_string()),
+            },
+            Block::Paragraph {
+                id: "p2".to_string(),
+                spans: vec![TextSpan {
+                    text: "Upright justified quote".to_string(),
+                    style: None,
+                    anchor_id: None,
+                    href: None,
+                    ruby: None,
+                }],
+                style: Some("blockquote italic font_style_normal align_justify".to_string()),
+            },
+            Block::Paragraph {
+                id: "p3".to_string(),
+                spans: vec![TextSpan {
+                    text: "Italic justified quote".to_string(),
+                    style: None,
+                    anchor_id: None,
+                    href: None,
+                    ruby: None,
+                }],
+                style: Some("blockquote align_justify".to_string()),
+            },
+            Block::Paragraph {
+                id: "p4".to_string(),
+                spans: vec![TextSpan {
+                    text: "Upright default quote".to_string(),
+                    style: None,
+                    anchor_id: None,
+                    href: None,
+                    ruby: None,
+                }],
+                style: Some("blockquote font_style_normal".to_string()),
+            },
+        ],
+    });
+
+    assert_eq!(
+        inherited_text_tokens(
+            Some("blockquote italic font_style_normal align_justify"),
+            true
+        ),
+        ""
+    );
+    assert_eq!(inherited_text_tokens(Some("italic"), true), "italic");
+
+    let mut packager = KfxPackager::new(&book, "EBOK");
+    let mut buf = Cursor::new(Vec::new());
+    packager.package(&mut buf).unwrap();
+    let raw = buf.into_inner();
+    let syms = decode_local_symbols_from_kfx_bytes(&raw);
+
+    assert_eq!(syms.get_id("style_link"), Some(890));
+    crate::validator::KfxPreflightValidator::new(&packager.entities, Some(&syms))
+        .validate_container()
+        .unwrap();
+
+    let p_first_justify_id = syms.get_id("style_p_first_justify").unwrap();
+    let bq_normal_justify_id = syms.get_id("style_blockquote_normal_justify").unwrap();
+    let bq_justify_id = syms.get_id("style_blockquote_justify").unwrap();
+    let bq_normal_id = syms.get_id("style_blockquote_normal").unwrap();
+
+    let style_structs: std::collections::HashMap<u32, Vec<(u32, IonValue)>> = packager
+        .entities
+        .iter()
+        .filter(|e| e.chunk_type == SYM_STYLE)
+        .map(|e| {
+            let vals = crate::ion::IonReader::new(&e.data).decode_all().unwrap();
+            let IonValue::Struct(f) = &vals[0] else {
+                panic!("style struct");
+            };
+            (e.entity_id, f.clone())
+        })
+        .collect();
+
+    let p_fj = style_structs
+        .get(&p_first_justify_id)
+        .expect("style_p_first_justify must be emitted");
+    assert!(
+        p_fj.iter().any(|(k, v)| {
+            *k == KfxSymbol::TextAlignment as u32
+                && *v == IonValue::Symbol(KfxSymbol::Justify as u32)
+        }),
+        "p_first_justify must align justify"
+    );
+    assert!(
+        p_fj.iter().any(|(k, v)| {
+            *k == KfxSymbol::TextIndent as u32
+                && matches!(v, IonValue::Struct(d) if d.iter().any(|(dk, dv)| *dk == KfxSymbol::Value as u32 && *dv == IonValue::Decimal("0.0".to_string())))
+        }),
+        "p_first_justify must preserve text_indent 0.0: {:?}",
+        p_fj
+    );
+
+    let bq_nj = style_structs
+        .get(&bq_normal_justify_id)
+        .expect("style_blockquote_normal_justify must be emitted");
+    assert!(bq_nj.iter().any(|(k, v)| {
+        *k == KfxSymbol::TextAlignment as u32 && *v == IonValue::Symbol(KfxSymbol::Justify as u32)
+    }));
+    assert!(
+        !bq_nj.iter().any(|(k, _)| *k == KfxSymbol::FontStyle as u32),
+        "font_style_normal blockquote must omit italic font_style"
+    );
+
+    let bq_j = style_structs
+        .get(&bq_justify_id)
+        .expect("style_blockquote_justify must be emitted");
+    assert!(bq_j.iter().any(|(k, v)| {
+        *k == KfxSymbol::TextAlignment as u32 && *v == IonValue::Symbol(KfxSymbol::Justify as u32)
+    }));
+    assert!(bq_j.iter().any(|(k, v)| {
+        *k == KfxSymbol::FontStyle as u32 && *v == IonValue::Symbol(KfxSymbol::Italic as u32)
+    }));
+
+    let bq_n = style_structs
+        .get(&bq_normal_id)
+        .expect("style_blockquote_normal must be emitted");
+    assert!(!bq_n.iter().any(|(k, _)| *k == KfxSymbol::FontStyle as u32));
+
+    // Ensure storyline elements actually reference the expected styles
+    let story_ent = packager
+        .entities
+        .iter()
+        .find(|e| e.chunk_type == SYM_STORYLINE)
+        .unwrap();
+    let story_vals = crate::ion::IonReader::new(&story_ent.data)
+        .decode_all()
+        .unwrap();
+    let IonValue::Struct(sf) = &story_vals[0] else {
+        panic!("story");
+    };
+    let (_, IonValue::List(elems)) = sf
+        .iter()
+        .find(|(k, _)| *k == KfxSymbol::ContentList as u32)
+        .unwrap()
+    else {
+        panic!("content_list");
+    };
+    let elem_style = |idx: usize| match &elems[idx] {
+        IonValue::Struct(f) => f
+            .iter()
+            .find(|(k, _)| *k == KfxSymbol::Style as u32)
+            .map(|(_, v)| v.clone()),
+        _ => None,
+    };
+    assert_eq!(elem_style(0), Some(IonValue::Symbol(p_first_justify_id)));
+    assert_eq!(elem_style(1), Some(IonValue::Symbol(bq_normal_justify_id)));
+    assert_eq!(elem_style(2), Some(IonValue::Symbol(bq_justify_id)));
+    assert_eq!(elem_style(3), Some(IonValue::Symbol(bq_normal_id)));
+}

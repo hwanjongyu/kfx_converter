@@ -46,6 +46,10 @@ pub struct StyleSymMap {
     pub dropcap_l3_c2_bold: u32,
     pub hanging_indent: u32,
     pub link: u32,
+    pub p_first_justify: u32,
+    pub blockquote_justify: u32,
+    pub blockquote_normal: u32,
+    pub blockquote_normal_justify: u32,
 }
 
 /// Extracts block-level text styling tokens that must cascade down to child spans
@@ -54,15 +58,40 @@ pub fn inherited_text_tokens(block_style: Option<&str>, include_size: bool) -> S
     let Some(st) = block_style else {
         return String::new();
     };
-    st.split_whitespace()
-        .filter(|t| {
-            matches!(
-                *t,
-                "italic" | "bold" | "small_caps" | "uppercase" | "underline"
-            ) || (include_size && t.starts_with("font_size_"))
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut italic_override: Option<bool> = None;
+    let mut bold_override: Option<bool> = None;
+    for t in st.split_whitespace() {
+        match t {
+            "italic" => italic_override = Some(true),
+            "font_style_normal" => italic_override = Some(false),
+            "bold" => bold_override = Some(true),
+            "font_weight_normal" => bold_override = Some(false),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    let mut emitted_italic = false;
+    let mut emitted_bold = false;
+    for t in st.split_whitespace() {
+        match t {
+            "italic" | "font_style_normal" => {
+                if italic_override == Some(true) && !emitted_italic {
+                    out.push("italic");
+                    emitted_italic = true;
+                }
+            }
+            "bold" | "font_weight_normal" => {
+                if bold_override == Some(true) && !emitted_bold {
+                    out.push("bold");
+                    emitted_bold = true;
+                }
+            }
+            "small_caps" | "uppercase" | "underline" => out.push(t),
+            _ if include_size && t.starts_with("font_size_") => out.push(t),
+            _ => {}
+        }
+    }
+    out.join(" ")
 }
 
 impl<'a> KfxPackager<'a> {
@@ -133,6 +162,12 @@ impl<'a> KfxPackager<'a> {
         let dropcap_l3_c2_bold_sym = symbols.intern("style_dropcap_l3_c2_bold");
         let hanging_indent_sym = symbols.intern("style_hanging_indent");
         let link_sym = symbols.intern("style_link");
+        // Additional block styles MUST be interned strictly AFTER `style_link` (SID 890)
+        // so hardcoded SIDs 852..=890 remain frozen.
+        let p_first_justify_sym = symbols.intern("style_p_first_justify");
+        let bq_justify_sym = symbols.intern("style_blockquote_justify");
+        let bq_normal_sym = symbols.intern("style_blockquote_normal");
+        let bq_normal_justify_sym = symbols.intern("style_blockquote_normal_justify");
 
         let sym_font_variant = KfxSymbol::FontVariant as u32;
         let sym_small_caps = KfxSymbol::SmallCaps as u32;
@@ -491,6 +526,45 @@ impl<'a> KfxPackager<'a> {
             (sym_underline, IonValue::Bool(true)),
         ]);
 
+        // 39. first/unindented justified paragraph
+        let p_first_justify_val = IonValue::Struct(vec![
+            (sym_style_name, IonValue::Symbol(p_first_justify_sym)),
+            (sym_line_height, make_em("1.4")),
+            (sym_margin_bottom, make_em("0.4")),
+            (sym_text_indent, make_em("0.0")),
+            (sym_text_alignment, IonValue::Symbol(sym_justify)),
+        ]);
+
+        // 40. justified italic blockquote
+        let bq_justify_val = IonValue::Struct(vec![
+            (sym_style_name, IonValue::Symbol(bq_justify_sym)),
+            (sym_margin_left, make_em("1.5")),
+            (sym_margin_right, make_em("1.5")),
+            (sym_margin_top, make_em("0.8")),
+            (sym_margin_bottom, make_em("0.8")),
+            (sym_font_style, IonValue::Symbol(sym_italic)),
+            (sym_text_alignment, IonValue::Symbol(sym_justify)),
+        ]);
+
+        // 41. upright (font-style: normal) blockquote
+        let bq_normal_val = IonValue::Struct(vec![
+            (sym_style_name, IonValue::Symbol(bq_normal_sym)),
+            (sym_margin_left, make_em("1.5")),
+            (sym_margin_right, make_em("1.5")),
+            (sym_margin_top, make_em("0.8")),
+            (sym_margin_bottom, make_em("0.8")),
+        ]);
+
+        // 42. justified upright (font-style: normal) blockquote
+        let bq_normal_justify_val = IonValue::Struct(vec![
+            (sym_style_name, IonValue::Symbol(bq_normal_justify_sym)),
+            (sym_margin_left, make_em("1.5")),
+            (sym_margin_right, make_em("1.5")),
+            (sym_margin_top, make_em("0.8")),
+            (sym_margin_bottom, make_em("0.8")),
+            (sym_text_alignment, IonValue::Symbol(sym_justify)),
+        ]);
+
         let style_list = [
             (h1_sym, h1_val),
             (h2_sym, h2_val),
@@ -531,6 +605,10 @@ impl<'a> KfxPackager<'a> {
             (dropcap_l3_c2_bold_sym, dropcap_l3_c2_bold_val),
             (hanging_indent_sym, hanging_indent_val),
             (link_sym, link_val),
+            (p_first_justify_sym, p_first_justify_val),
+            (bq_justify_sym, bq_justify_val),
+            (bq_normal_sym, bq_normal_val),
+            (bq_normal_justify_sym, bq_normal_justify_val),
         ];
 
         let map = StyleSymMap {
@@ -573,6 +651,10 @@ impl<'a> KfxPackager<'a> {
             dropcap_l3_c2_bold: dropcap_l3_c2_bold_sym,
             hanging_indent: hanging_indent_sym,
             link: link_sym,
+            p_first_justify: p_first_justify_sym,
+            blockquote_justify: bq_justify_sym,
+            blockquote_normal: bq_normal_sym,
+            blockquote_normal_justify: bq_normal_justify_sym,
         };
 
         (map, style_list.to_vec())

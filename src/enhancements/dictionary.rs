@@ -929,33 +929,67 @@ impl LemmaDictionary {
             return Some(res);
         }
 
-        // Suffix stemming fallback
-        for suffix in &["ed", "ing", "ly", "es", "s"] {
-            if let Some(stem) = clean.strip_suffix(suffix) {
-                // English Orthography Guard:
-                // Regular English verbs/adjectives with a short stem (<= 3 letters) ending in a single consonant
-                // NEVER take -ed, -ing, or -ly directly without doubling the consonant (e.g. hop -> hopped).
-                // Words like "lived", "hoped", "cared", "faded" come from base words ending in 'e' (live, hope, care, fade),
-                // so matching a bare 3-letter stem ("liv", "hop", "car", "fad") is an orthographic impossibility and
-                // causes false-positive collisions with unrelated short nouns or Roman numerals.
-                let allow_bare_stem = match *suffix {
-                    "ed" | "ing" | "ly" => stem.len() >= 4,
-                    _ => stem.len() >= min_word_len,
-                };
+        // Suffix stemming fallback (suffix-specific English orthography rules)
+        if let Some(stem) = clean.strip_suffix("ies")
+            && stem.len() >= 2
+        {
+            let with_y = format!("{}y", stem);
+            if with_y.len() >= min_word_len
+                && let Some(&res) = vocab.get(with_y.as_str())
+            {
+                return Some(res);
+            }
+        }
 
-                // Try with trailing 'e' first (e.g. "ameliorating" -> "ameliorate", "roped" -> "rope")
+        if let Some(stem) = clean.strip_suffix("es") {
+            // Check bare stem first ("boxes" -> "box", "passes" -> "pass", "crosses" -> "cross").
+            if stem.len() >= min_word_len
+                && let Some(&res) = vocab.get(stem)
+            {
+                return Some(res);
+            }
+            // Only try +e when the stem does not end in a sibilant that takes -es directly.
+            // Crucially, do NOT fall through to the bare "s" rule on -es words (e.g. "passes" -> "passe").
+            if !stem.ends_with("ss")
+                && !stem.ends_with("sh")
+                && !stem.ends_with("ch")
+                && !stem.ends_with('x')
+                && !stem.ends_with('z')
+            {
                 let with_e = format!("{}e", stem);
                 if with_e.len() >= min_word_len
                     && let Some(&res) = vocab.get(with_e.as_str())
                 {
                     return Some(res);
                 }
+            }
+        } else if let Some(stem) = clean.strip_suffix('s') {
+            // For bare -s plurals/verbs, check ONLY the bare stem; never try +e ("hats" != "hate")
+            // and never undouble consonants ("glass" != "glas").
+            if stem.len() >= min_word_len
+                && let Some(&res) = vocab.get(stem)
+            {
+                return Some(res);
+            }
+        }
 
-                if allow_bare_stem && let Some(&res) = vocab.get(stem) {
-                    return Some(res);
+        for suffix in &["ed", "ing", "ly"] {
+            if let Some(stem) = clean.strip_suffix(suffix) {
+                // -ying -> -ie for -ing ("lying" -> "lie", not "lye")
+                if *suffix == "ing"
+                    && let Some(y_base) = stem.strip_suffix('y')
+                    && !y_base.is_empty()
+                {
+                    let with_ie = format!("{}ie", y_base);
+                    if with_ie.len() >= min_word_len
+                        && let Some(&res) = vocab.get(with_ie.as_str())
+                    {
+                        return Some(res);
+                    }
                 }
 
-                // Doubled consonant (e.g. "compelled" -> "compel", "hopped" -> "hop")
+                // Doubled consonant undoubling BEFORE bare stem / +e
+                // (e.g. "stepped" -> "step", "setting" -> "set", "compelled" -> "compel", "hopped" -> "hop")
                 let bytes = stem.as_bytes();
                 if bytes.len() > 2 {
                     let last = bytes[bytes.len() - 1];
@@ -967,6 +1001,23 @@ impl LemmaDictionary {
                             return Some(res);
                         }
                     }
+                }
+
+                // Try with trailing 'e' (e.g. "ameliorating" -> "ameliorate", "roped" -> "rope")
+                let with_e = format!("{}e", stem);
+                if with_e.len() >= min_word_len
+                    && let Some(&res) = vocab.get(with_e.as_str())
+                {
+                    return Some(res);
+                }
+
+                // English Orthography Guard:
+                // Regular English verbs/adjectives with a short stem (<= 3 letters) ending in a single consonant
+                // NEVER take -ed, -ing, or -ly directly without doubling the consonant (e.g. hop -> hopped).
+                if stem.len() >= 4
+                    && let Some(&res) = vocab.get(stem)
+                {
+                    return Some(res);
                 }
             }
         }
@@ -1188,5 +1239,102 @@ mod tests {
         assert_eq!(parsed_multi.len(), 2);
         assert_eq!(parsed_multi.get("cogent"), Some(&(1, 14904)));
         assert_eq!(parsed_multi.get("lucid"), Some(&(3, 55555)));
+    }
+
+    #[test]
+    fn test_s_suffix_never_tries_plus_e_stemming() {
+        let dict = LemmaDictionary::new();
+        let vocab = VOCAB_MAP.get_or_init(parse_builtin_and_ground_truth_vocab);
+
+        // Bare -s plurals/verbs must NEVER try +e (e.g. "runs" != "rune", "hats" != "hate", "bits" != "bite", "cars" != "care")
+        for (inflected, base, false_e) in [
+            ("sons", "son", "sone"),
+            ("pays", "pay", "paye"),
+            ("runs", "run", "rune"),
+            ("hats", "hat", "hate"),
+            ("bits", "bit", "bite"),
+            ("cars", "car", "care"),
+        ] {
+            if !vocab.contains_key(inflected) {
+                assert_eq!(
+                    dict.lookup(inflected, 3),
+                    vocab.get(base).copied(),
+                    "'{inflected}' must resolve only to '{base}', never '{false_e}'"
+                );
+                if vocab.contains_key(false_e) && !vocab.contains_key(base) {
+                    assert_eq!(
+                        dict.lookup(inflected, 3),
+                        None,
+                        "'{inflected}' must NOT match false +e lemma '{false_e}'"
+                    );
+                }
+            }
+        }
+
+        // -es after sibilant checks bare stem first and NEVER falls through to -s (e.g. "passes" != "passe")
+        for (inflected, base, false_s) in [
+            ("passes", "pass", "passe"),
+            ("crosses", "cross", "crosse"),
+            ("boxes", "box", "boxe"),
+        ] {
+            if !vocab.contains_key(inflected) {
+                assert_eq!(
+                    dict.lookup(inflected, 3),
+                    vocab.get(base).copied(),
+                    "'{inflected}' must resolve to '{base}', never '{false_s}'"
+                );
+            }
+        }
+
+        // -ed/-ing doubled-consonant undoubling runs BEFORE +e ("stepped" -> "step", not "steppe")
+        assert_eq!(
+            dict.lookup("stepped", 3),
+            vocab
+                .get("stepped")
+                .or_else(|| vocab.get("step"))
+                .or_else(|| vocab.get("steppe"))
+                .or_else(|| vocab.get("stepp"))
+                .copied()
+        );
+        if vocab.contains_key("step") {
+            assert_eq!(dict.lookup("stepped", 3), vocab.get("step").copied());
+        }
+        assert_eq!(
+            dict.lookup("setting", 3),
+            vocab
+                .get("setting")
+                .or_else(|| vocab.get("set"))
+                .or_else(|| vocab.get("sette"))
+                .or_else(|| vocab.get("sett"))
+                .copied()
+        );
+        if vocab.contains_key("set") {
+            assert_eq!(dict.lookup("setting", 3), vocab.get("set").copied());
+        }
+        assert_eq!(dict.lookup("compelled", 3), Some((3, 1286)));
+        assert_eq!(
+            dict.lookup("hopped", 3),
+            vocab.get("hopped").or_else(|| vocab.get("hop")).copied()
+        );
+
+        // -ying -> -ie before +e ("lying" -> "lie", not "lye")
+        assert_eq!(
+            dict.lookup("lying", 3),
+            vocab
+                .get("lying")
+                .or_else(|| vocab.get("lie"))
+                .or_else(|| vocab.get("lye"))
+                .copied()
+        );
+        if vocab.contains_key("lie") {
+            assert_eq!(dict.lookup("lying", 3), vocab.get("lie").copied());
+        }
+
+        // +e stemming still works for -ing/-ed ("ameliorating", "roped")
+        assert_eq!(dict.lookup("ameliorating", 3), Some((1, 97036)));
+        assert_eq!(
+            dict.lookup("roped", 3),
+            vocab.get("roped").or_else(|| vocab.get("rope")).copied()
+        );
     }
 }

@@ -145,6 +145,25 @@ fn read_bounded_stream<R: Read>(
     Ok(out)
 }
 
+/// Decodes raw bytes as Windows-1252 (`0x80..=0x9F` CP1252 table, `0xA0..=0xFF` Latin-1).
+fn decode_windows_1252(bytes: &[u8]) -> String {
+    const CP1252_HIGH: [char; 32] = [
+        '\u{20AC}', '\u{FFFD}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}',
+        '\u{2021}', '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{FFFD}',
+        '\u{017D}', '\u{FFFD}', '\u{FFFD}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}',
+        '\u{2022}', '\u{2013}', '\u{2014}', '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}',
+        '\u{0153}', '\u{FFFD}', '\u{017E}', '\u{0178}',
+    ];
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        match b {
+            0x00..=0x7F | 0xA0..=0xFF => out.push(b as char),
+            0x80..=0x9F => out.push(CP1252_HIGH[(b - 0x80) as usize]),
+        }
+    }
+    out
+}
+
 /// Streams a UTF-8 text entry from an EPUB archive under entry and cumulative budget limits.
 pub fn read_entry_string<R: Read + ?Sized>(
     entry: &mut zip::read::ZipFile<'_, R>,
@@ -154,6 +173,27 @@ pub fn read_entry_string<R: Read + ?Sized>(
     let bytes = read_entry_bytes(entry, max_entry_bytes, budget)?;
     String::from_utf8(bytes)
         .map_err(|e| EpubError::Invalid(format!("Invalid UTF-8 in EPUB entry: {}", e)))
+}
+
+/// Streams a spine chapter text entry from an EPUB archive, falling back to Windows-1252
+/// decoding with a warning when the entry is not valid UTF-8.
+pub fn read_entry_string_lossy_fallback<R: Read + ?Sized>(
+    entry: &mut zip::read::ZipFile<'_, R>,
+    max_entry_bytes: u64,
+    budget: &mut DecompressionBudget,
+    chapter_path: &str,
+) -> Result<String, EpubError> {
+    let bytes = read_entry_bytes(entry, max_entry_bytes, budget)?;
+    match String::from_utf8(bytes) {
+        Ok(s) => Ok(s),
+        Err(e) => {
+            eprintln!(
+                "Warning: Chapter '{}' is not valid UTF-8; decoded using Windows-1252 fallback.",
+                chapter_path
+            );
+            Ok(decode_windows_1252(&e.into_bytes()))
+        }
+    }
 }
 
 fn resolve_zip_entry_index<R: Read + std::io::Seek>(

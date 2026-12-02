@@ -3633,3 +3633,188 @@ fn test_stage3c_zero_link_and_no_pseudo_css_stability() {
         }
     }
 }
+
+#[test]
+fn test_synthetic_block_id_never_hijacks_author_p_1_anchor() {
+    let mut book = BookIR::default();
+    book.metadata.title = "Synthetic ID Non-Collision".to_string();
+
+    let ch1_html = r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
+        <p>First unattributed paragraph with <a href="ch2.xhtml#p_1">jump to author p_1</a>.</p>
+    </body></html>"#;
+    let ch2_html = r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
+        <p>Chapter 2 intro.</p>
+        <p id="p_1">Author anchor target.</p>
+    </body></html>"#;
+
+    let mut href_to_sec = std::collections::HashMap::new();
+    href_to_sec.insert("ch1.xhtml".to_string(), "sec1".to_string());
+    href_to_sec.insert("ch2.xhtml".to_string(), "sec2".to_string());
+    let empty_res = std::collections::HashMap::new();
+    let css = crate::css::CssStylesheet::new();
+
+    let ctx1 = crate::epub::xhtml::XhtmlLinkContext {
+        current_section_id: "sec1",
+        current_chapter_dir: "",
+        href_to_section: &href_to_sec,
+        href_lc_to_section: None,
+    };
+    let (ch1_blocks, _) = crate::epub::xhtml::parse_xhtml_with_css_and_context(
+        ch1_html,
+        &empty_res,
+        &css,
+        Some(&ctx1),
+    );
+    let ctx2 = crate::epub::xhtml::XhtmlLinkContext {
+        current_section_id: "sec2",
+        current_chapter_dir: "",
+        href_to_section: &href_to_sec,
+        href_lc_to_section: None,
+    };
+    let (ch2_blocks, _) = crate::epub::xhtml::parse_xhtml_with_css_and_context(
+        ch2_html,
+        &empty_res,
+        &css,
+        Some(&ctx2),
+    );
+
+    book.sections.push(Section {
+        id: "sec1".to_string(),
+        title: "Ch 1".to_string(),
+        blocks: ch1_blocks,
+    });
+    book.sections.push(Section {
+        id: "sec2".to_string(),
+        title: "Ch 2".to_string(),
+        blocks: ch2_blocks,
+    });
+
+    let mut packager = KfxPackager::new(&book, "EBOK");
+    let mut out = Cursor::new(Vec::new());
+    packager.package(&mut out).unwrap();
+
+    // Synthetic IDs from ch1 must NOT be registered in anchor_targets or global_anchor_targets
+    assert!(
+        !packager
+            .global_anchor_targets
+            .keys()
+            .any(|k| crate::ir::is_synthetic_block_id(k)),
+        "Synthetic block IDs must never register as anchors"
+    );
+    // Author anchor "p_1" must resolve strictly to sec2, never hijacked by sec1's first paragraph
+    let &(sec2_eid, _, _) = packager
+        .anchor_targets
+        .get(&("sec2".to_string(), "p_1".to_string()))
+        .expect("sec2#p_1 must resolve");
+    assert_eq!(
+        packager.global_anchor_targets.get("p_1").map(|t| t.0),
+        Some(sec2_eid)
+    );
+    assert!(
+        !packager
+            .anchor_targets
+            .contains_key(&("sec1".to_string(), "p_1".to_string())),
+        "sec1 must not register synthetic p_1"
+    );
+}
+
+#[test]
+fn test_orphan_self_section_endnote_and_normalized_sibling_part_resolution() {
+    let mut book = BookIR::default();
+    book.metadata.title = "Orphan Self & Sibling Part".to_string();
+    book.footnotes.insert(
+        "fn1".to_string(),
+        "Self-section orphan footnote body.".to_string(),
+    );
+
+    book.sections.push(Section {
+        id: "OEBPS/ch1.xhtml_p1".to_string(),
+        title: "Ch 1 Part 1".to_string(),
+        blocks: vec![Block::Paragraph {
+            id: "intro".to_string(),
+            spans: vec![
+                TextSpan {
+                    text: "Orphan note".to_string(),
+                    style: None,
+                    anchor_id: None,
+                    href: Some("OEBPS/ch1.xhtml#fn1".to_string()),
+                    ruby: None,
+                },
+                TextSpan {
+                    text: " and sibling ".to_string(),
+                    style: None,
+                    anchor_id: None,
+                    href: None,
+                    ruby: None,
+                },
+                TextSpan {
+                    text: "jump".to_string(),
+                    style: None,
+                    anchor_id: None,
+                    href: Some("./ch1.xhtml_p1#sib_target".to_string()),
+                    ruby: None,
+                },
+            ],
+            style: None,
+        }],
+    });
+    book.sections.push(Section {
+        id: "OEBPS/ch1.xhtml_p2".to_string(),
+        title: "Ch 1 Part 2".to_string(),
+        blocks: vec![Block::Paragraph {
+            id: "sib_target".to_string(),
+            spans: vec![TextSpan {
+                text: "Sibling destination.".to_string(),
+                style: None,
+                anchor_id: None,
+                href: None,
+                ruby: None,
+            }],
+            style: None,
+        }],
+    });
+
+    let mut packager = KfxPackager::new(&book, "EBOK");
+    let mut out = Cursor::new(Vec::new());
+    packager.package(&mut out).unwrap();
+    let syms = decode_local_symbols_from_kfx_bytes(&out.into_inner());
+    crate::validator::KfxPreflightValidator::new(&packager.entities, Some(&syms))
+        .validate_container()
+        .unwrap();
+
+    // Orphan self-section footnote synthesized into appended endnotes section
+    assert!(
+        packager.sections.iter().any(|s| s.id == "endnotes"),
+        "Self-section ref OEBPS/ch1.xhtml#fn1 must synthesize endnotes section"
+    );
+    assert!(
+        packager
+            .anchor_targets
+            .contains_key(&("endnotes".to_string(), "fn1".to_string())),
+        "fn1 must be anchored in endnotes"
+    );
+
+    // Sibling part resolution via ./ch1.xhtml_p1#sib_target -> OEBPS/ch1.xhtml_p2#sib_target
+    let &(sib_eid, _, _) = packager
+        .anchor_targets
+        .get(&("OEBPS/ch1.xhtml_p2".to_string(), "sib_target".to_string()))
+        .expect("sib_target in p2");
+    let has_sib_anchor = packager
+        .entities
+        .iter()
+        .filter(|e| e.chunk_type == SYM_ANCHOR)
+        .any(|e| {
+            let vals = crate::ion::IonReader::new(&e.data).decode_all().unwrap();
+            let IonValue::Struct(f) = &vals[0] else {
+                return false;
+            };
+            matches!(
+                f.iter().find(|(k, _)| *k == 183),
+                Some((_, IonValue::Struct(pos))) if pos.iter().any(|(pk, pv)| *pk == 155 && *pv == IonValue::Int(sib_eid as i64))
+            )
+        });
+    assert!(
+        has_sib_anchor,
+        "./ch1.xhtml_p1#sib_target must resolve to sibling part OEBPS/ch1.xhtml_p2"
+    );
+}

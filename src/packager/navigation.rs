@@ -113,10 +113,13 @@ impl<'a> KfxPackager<'a> {
         }
 
         let norm_sec = Self::normalize_ir_path(sec_part);
+        let stripped_sec_part = strip_part_suffix(sec_part);
+        let stripped_norm_sec = strip_part_suffix(&norm_sec);
         let sec_file = std::path::Path::new(&norm_sec)
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("");
+        let stripped_sec_file = strip_part_suffix(sec_file);
 
         let matched_sec = section_data
             .iter()
@@ -127,23 +130,37 @@ impl<'a> KfxPackager<'a> {
             })
             .or_else(|| {
                 section_data.iter().find(|s| {
-                    strip_part_suffix(&s.raw_id) == sec_part
-                        || strip_part_suffix(&s.name) == sec_part
-                        || (!norm_sec.is_empty()
-                            && strip_part_suffix(&Self::normalize_ir_path(&s.raw_id)) == norm_sec)
+                    strip_part_suffix(&s.raw_id) == stripped_sec_part
+                        || strip_part_suffix(&s.name) == stripped_sec_part
+                        || (!stripped_norm_sec.is_empty()
+                            && strip_part_suffix(&Self::normalize_ir_path(&s.raw_id))
+                                == stripped_norm_sec)
                 })
             })
             .or_else(|| {
                 if sec_file.is_empty() {
                     None
                 } else {
-                    section_data.iter().find(|s| {
-                        let s_norm = Self::normalize_ir_path(&s.raw_id);
-                        std::path::Path::new(&s_norm)
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|f| f.eq_ignore_ascii_case(sec_file))
-                    })
+                    section_data
+                        .iter()
+                        .find(|s| {
+                            let s_norm = Self::normalize_ir_path(&s.raw_id);
+                            std::path::Path::new(&s_norm)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|f| f.eq_ignore_ascii_case(sec_file))
+                        })
+                        .or_else(|| {
+                            section_data.iter().find(|s| {
+                                let s_norm = Self::normalize_ir_path(&s.raw_id);
+                                std::path::Path::new(&s_norm)
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(|f| {
+                                        strip_part_suffix(f).eq_ignore_ascii_case(stripped_sec_file)
+                                    })
+                            })
+                        })
                 }
             });
 
@@ -173,16 +190,50 @@ impl<'a> KfxPackager<'a> {
                 return Some(target);
             }
 
+            let stripped_sec_part = strip_part_suffix(sec_part);
+            let stripped_norm_sec = strip_part_suffix(&norm_sec);
             for sec in section_data {
-                if (strip_part_suffix(&sec.raw_id) == sec_part
-                    || (!norm_sec.is_empty()
-                        && strip_part_suffix(&Self::normalize_ir_path(&sec.raw_id)) == norm_sec))
+                let sec_norm_raw = Self::normalize_ir_path(&sec.raw_id);
+                if (strip_part_suffix(&sec.raw_id) == stripped_sec_part
+                    || (!stripped_norm_sec.is_empty()
+                        && strip_part_suffix(&sec_norm_raw) == stripped_norm_sec))
                     && let Some(&target) = self
                         .anchor_targets
                         .get(&(sec.raw_id.clone(), anchor.clone()))
+                        .or_else(|| self.anchor_targets.get(&(sec.name.clone(), anchor.clone())))
+                        .or_else(|| self.anchor_targets.get(&(sec_norm_raw, anchor.clone())))
                 {
                     return Some(target);
                 }
+            }
+            let stripped_sec_file = strip_part_suffix(sec_file);
+            if !stripped_sec_file.is_empty() {
+                for sec in section_data {
+                    let sec_norm_raw = Self::normalize_ir_path(&sec.raw_id);
+                    let sec_fname = std::path::Path::new(&sec_norm_raw)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("");
+                    if !sec_fname.is_empty()
+                        && strip_part_suffix(sec_fname).eq_ignore_ascii_case(stripped_sec_file)
+                        && let Some(&target) = self
+                            .anchor_targets
+                            .get(&(sec.raw_id.clone(), anchor.clone()))
+                            .or_else(|| {
+                                self.anchor_targets.get(&(sec.name.clone(), anchor.clone()))
+                            })
+                            .or_else(|| self.anchor_targets.get(&(sec_norm_raw, anchor.clone())))
+                    {
+                        return Some(target);
+                    }
+                }
+            }
+
+            if let Some(&target) = self
+                .anchor_targets
+                .get(&("endnotes".to_string(), anchor.clone()))
+            {
+                return Some(target);
             }
 
             if matches!(mode, TargetResolveMode::NavigationFallbackFirstSection)

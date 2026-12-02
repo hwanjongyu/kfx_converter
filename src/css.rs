@@ -219,9 +219,9 @@ struct CssRule {
     tag: Option<String>,
     /// Lowercased class names that must ALL be present on the element.
     classes: Vec<String>,
-    /// Ordered `(property, value)` declarations (lowercased property), shared across
+    /// Ordered `(property, value, important)` declarations (lowercased property), shared across
     /// comma-separated selectors to avoid allocation amplification.
-    decls: Arc<[(Cow<'static, str>, String)]>,
+    decls: Arc<[(Cow<'static, str>, String, bool)]>,
     /// Source order, used as tiebreaker after specificity.
     order: usize,
     /// Pseudo-element / link-state pseudo-class matched by this rule.
@@ -419,7 +419,7 @@ impl CssStylesheet {
             if parsed.is_empty() {
                 continue;
             }
-            let decls: Arc<[(Cow<'static, str>, String)]> = Arc::from(parsed);
+            let decls: Arc<[(Cow<'static, str>, String, bool)]> = Arc::from(parsed);
             self.total_parsed_decls += decls.len();
 
             for raw_sel in sel_part.split(',') {
@@ -427,11 +427,14 @@ impl CssStylesheet {
                     break;
                 }
                 let s = raw_sel.trim();
-                let (target_sel, pseudo) = if let Some(stripped) = s.strip_suffix("::first-letter")
+                let (target_sel, pseudo) = if s.len() >= 14
+                    && s.as_bytes()[s.len() - 14..].eq_ignore_ascii_case(b"::first-letter")
                 {
-                    (stripped.trim(), SelectorPseudo::FirstLetter)
-                } else if let Some(stripped) = s.strip_suffix(":first-letter") {
-                    (stripped.trim(), SelectorPseudo::FirstLetter)
+                    (s[..s.len() - 14].trim(), SelectorPseudo::FirstLetter)
+                } else if s.len() >= 13
+                    && s.as_bytes()[s.len() - 13..].eq_ignore_ascii_case(b":first-letter")
+                {
+                    (s[..s.len() - 13].trim(), SelectorPseudo::FirstLetter)
                 } else if s.len() >= 5 && s.as_bytes()[s.len() - 5..].eq_ignore_ascii_case(b":link")
                 {
                     (s[..s.len() - 5].trim(), SelectorPseudo::Link)
@@ -639,15 +642,29 @@ impl<'a> CssCascade<'a> {
         let total_len: usize = matched
             .iter()
             .flat_map(|(_, _, _, r)| r.decls.iter())
-            .map(|(p, v)| p.len() + v.len() + 2)
+            .map(|(p, v, _)| p.len() + v.len() + 2)
             .sum();
         let mut out = String::with_capacity(total_len);
-        for (_, _, _, r) in matched {
-            for (p, v) in r.decls.iter() {
-                out.push_str(p);
-                out.push(':');
-                out.push_str(v);
-                out.push(';');
+        // Emit all normal declarations sorted by (specificity, tier, order), then all !important
+        // declarations sorted by (specificity, tier, order) so !important wins in last-wins cascade.
+        for (_, _, _, r) in &matched {
+            for (p, v, imp) in r.decls.iter() {
+                if !*imp {
+                    out.push_str(p);
+                    out.push(':');
+                    out.push_str(v);
+                    out.push(';');
+                }
+            }
+        }
+        for (_, _, _, r) in &matched {
+            for (p, v, imp) in r.decls.iter() {
+                if *imp {
+                    out.push_str(p);
+                    out.push(':');
+                    out.push_str(v);
+                    out.push(';');
+                }
             }
         }
         out
@@ -834,10 +851,57 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
     parts
 }
 
+fn parse_css_px_approx(val: &str) -> Option<f32> {
+    let v = val.trim();
+    if v == "0" {
+        return Some(0.0);
+    }
+    if let Some(num) = v.strip_suffix("px") {
+        return num.trim().parse::<f32>().ok();
+    }
+    if let Some(num) = v.strip_suffix("rem").or_else(|| v.strip_suffix("em")) {
+        return num.trim().parse::<f32>().ok().map(|n| n * 16.0);
+    }
+    if let Some(num) = v.strip_suffix("pt") {
+        return num.trim().parse::<f32>().ok().map(|n| n * (96.0 / 72.0));
+    }
+    None
+}
+
+fn is_supported_media_feature(expr: &str) -> bool {
+    let inner = expr.trim();
+    if let Some((name, val)) = inner.split_once(':') {
+        let name = name.trim();
+        let val = val.trim();
+        match name {
+            "prefers-color-scheme" => return val != "dark",
+            "inverted-colors" => return val != "inverted",
+            "min-width" | "min-device-width" => {
+                if let Some(px) = parse_css_px_approx(val) {
+                    return px < 1200.0;
+                }
+            }
+            "max-width" | "max-device-width" => {
+                if let Some(px) = parse_css_px_approx(val) {
+                    return px >= 200.0;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
 fn is_supported_single_media_query(query: &str) -> bool {
     let q = query.trim().to_ascii_lowercase();
-    if q.is_empty() || q.starts_with('(') {
+    if q.is_empty() {
         return true;
+    }
+    if q == "not"
+        || q.strip_prefix("not")
+            .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_whitespace() || c == '('))
+    {
+        return false;
     }
     let rest = if let Some(after_only) = q.strip_prefix("only")
         && after_only.starts_with(|c: char| c.is_ascii_whitespace() || c == '(')
@@ -846,14 +910,41 @@ fn is_supported_single_media_query(query: &str) -> bool {
     } else {
         q.as_str()
     };
-    if rest.starts_with('(') {
-        return true;
+    if !rest.starts_with('(') {
+        let media_type = rest
+            .split(|c: char| c.is_ascii_whitespace() || c == '(')
+            .next()
+            .unwrap_or("");
+        if !matches!(media_type, "all" | "screen" | "amzn-kf8" | "amzn-et") {
+            return false;
+        }
     }
-    let media_type = rest
-        .split(|c: char| c.is_ascii_whitespace() || c == '(')
-        .next()
-        .unwrap_or("");
-    matches!(media_type, "all" | "screen" | "amzn-kf8" | "amzn-et")
+
+    // Check every parenthesized media feature condition `(feature: value)`.
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'(' {
+            let start = i + 1;
+            let mut depth = 1usize;
+            i += 1;
+            while i < bytes.len() && depth > 0 {
+                match bytes[i] {
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+                i += 1;
+            }
+            let end = if depth == 0 { i - 1 } else { i };
+            if !is_supported_media_feature(&rest[start..end]) {
+                return false;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    true
 }
 
 fn strip_comments(css: &str) -> String {
@@ -936,19 +1027,26 @@ pub(crate) fn split_declarations_quote_aware(body: &str) -> Vec<&str> {
     decls
 }
 
-pub(crate) fn strip_css_important(val: &str) -> &str {
+pub(crate) fn split_css_important(val: &str) -> (&str, bool) {
     let trimmed = val.trim();
     let bytes = trimmed.as_bytes();
     if bytes.len() >= 9 && bytes[bytes.len() - 9..].eq_ignore_ascii_case(b"important") {
         let before_imp = trimmed[..bytes.len() - 9].trim_end();
         if let Some(before_bang) = before_imp.strip_suffix('!') {
-            return before_bang.trim();
+            return (before_bang.trim(), true);
         }
     }
-    trimmed
+    (trimmed, false)
 }
 
-fn parse_declarations_limited(body: &str, max_decls: usize) -> Vec<(Cow<'static, str>, String)> {
+pub(crate) fn strip_css_important(val: &str) -> &str {
+    split_css_important(val).0
+}
+
+fn parse_declarations_limited(
+    body: &str,
+    max_decls: usize,
+) -> Vec<(Cow<'static, str>, String, bool)> {
     split_declarations_quote_aware(body)
         .into_iter()
         .filter_map(|d| {
@@ -958,11 +1056,12 @@ fn parse_declarations_limited(body: &str, max_decls: usize) -> Vec<(Cow<'static,
                 return None;
             }
             let p_lc = p_trim.to_ascii_lowercase();
-            let v = strip_css_important(v).to_string();
+            let (val_stripped, important) = split_css_important(v);
+            let v = val_stripped.to_string();
             if v.is_empty() {
                 None
             } else {
-                Some((intern_css_property(&p_lc), v))
+                Some((intern_css_property(&p_lc), v, important))
             }
         })
         .take(max_decls)
@@ -970,7 +1069,7 @@ fn parse_declarations_limited(body: &str, max_decls: usize) -> Vec<(Cow<'static,
 }
 
 #[cfg(test)]
-fn parse_declarations(body: &str) -> Vec<(Cow<'static, str>, String)> {
+fn parse_declarations(body: &str) -> Vec<(Cow<'static, str>, String, bool)> {
     parse_declarations_limited(body, MAX_DECLARATIONS_PER_RULE)
 }
 
@@ -1023,6 +1122,36 @@ fn find_ascii_tag_ignore_case(
     None
 }
 
+fn push_css_without_cdata(out: &mut String, raw: &str) {
+    if !raw.contains("<![CDATA[") && !raw.contains("]]>") {
+        out.push_str(raw);
+        return;
+    }
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let next_open = rest.find("<![CDATA[");
+        let next_close = rest.find("]]>");
+        match (next_open, next_close) {
+            (Some(a), Some(b)) if a < b => {
+                out.push_str(&rest[..a]);
+                rest = &rest[a + "<![CDATA[".len()..];
+            }
+            (_, Some(b)) => {
+                out.push_str(&rest[..b]);
+                rest = &rest[b + "]]>".len()..];
+            }
+            (Some(a), None) => {
+                out.push_str(&rest[..a]);
+                rest = &rest[a + "<![CDATA[".len()..];
+            }
+            (None, None) => {
+                out.push_str(rest);
+                break;
+            }
+        }
+    }
+}
+
 /// Extracts the text of all inline `<style>` blocks from an XHTML document,
 /// skipping HTML `<!-- ... -->` comments and avoiding heap allocation when absent.
 pub fn extract_inline_style_blocks(xhtml: &str) -> String {
@@ -1062,7 +1191,7 @@ pub fn extract_inline_style_blocks(xhtml: &str) -> String {
                 else {
                     break;
                 };
-                out.push_str(&xhtml[content_start..end_idx]);
+                push_css_without_cdata(&mut out, &xhtml[content_start..end_idx]);
                 out.push('\n');
                 let close_after = end_idx + b"</style".len();
                 pos = if let Some(close_gt_rel) =
@@ -1778,6 +1907,91 @@ mod tests {
                 < layered_visited.find("color:darkgreen").unwrap(),
             "{}",
             layered_visited
+        );
+    }
+
+    #[test]
+    fn test_cdata_first_letter_case_important_and_media_features() {
+        let xhtml = r#"<html xmlns="http://www.w3.org/1999/xhtml"><head>
+<style type="text/css"><![CDATA[ p.a { font-style: italic; } ]]><![CDATA[ p.b { font-weight: bold; } ]]></style>
+</head><body></body></html>"#;
+        let extracted = extract_inline_style_blocks(xhtml);
+        assert!(
+            !extracted.contains("<![CDATA[") && !extracted.contains("]]>"),
+            "CDATA markers must be stripped: {}",
+            extracted
+        );
+
+        let mut sheet = CssStylesheet::new();
+        sheet.add_css(&extracted);
+        assert!(
+            sheet
+                .declarations_for("p", Some("a"))
+                .contains("font-style:italic")
+        );
+        assert!(
+            sheet
+                .declarations_for("p", Some("b"))
+                .contains("font-weight:bold")
+        );
+
+        // Case-insensitive ::FIRST-LETTER / :FIRST-LETTER
+        let mut fl_sheet = CssStylesheet::new();
+        fl_sheet.add_css(
+            "P::FIRST-LETTER { font-weight: bold; } DIV.drop:First-Letter { font-style: italic; }",
+        );
+        assert!(
+            fl_sheet
+                .first_letter_declarations_for("p", None)
+                .contains("font-weight:bold")
+        );
+        assert!(
+            fl_sheet
+                .first_letter_declarations_for("div", Some("drop"))
+                .contains("font-style:italic")
+        );
+
+        // !important beats higher-specificity normal rule in last-wins cascade
+        let mut imp_sheet = CssStylesheet::new();
+        imp_sheet.add_css(
+            "p { text-align: center !important; } p.lead.special { text-align: right; font-weight: bold; }",
+        );
+        let resolved = imp_sheet.declarations_for("p", Some("lead special"));
+        let center_pos = resolved.find("text-align:center").unwrap();
+        let right_pos = resolved.find("text-align:right").unwrap();
+        assert!(
+            right_pos < center_pos,
+            "!important rule must emit after higher-specificity normal rule: {}",
+            resolved
+        );
+
+        // @media filtering: reject dark mode, negated queries, oversized min-width, tiny max-width
+        let mut media_sheet = CssStylesheet::new();
+        media_sheet.add_css(
+            "@media (prefers-color-scheme: dark) { p.dark { color: #ffffff; } } \
+             @media screen and (prefers-color-scheme: dark) { p.screen-dark { color: #eeeeee; } } \
+             @media not screen { p.not-screen { font-weight: bold; } } \
+             @media (min-width: 1200px) { p.wide { text-align: right; } } \
+             @media (max-width: 150px) { p.tiny { text-align: center; } } \
+             @media only screen and (min-width: 600px) { p.kindle-ok { text-align: justify; } }",
+        );
+        assert!(media_sheet.declarations_for("p", Some("dark")).is_empty());
+        assert!(
+            media_sheet
+                .declarations_for("p", Some("screen-dark"))
+                .is_empty()
+        );
+        assert!(
+            media_sheet
+                .declarations_for("p", Some("not-screen"))
+                .is_empty()
+        );
+        assert!(media_sheet.declarations_for("p", Some("wide")).is_empty());
+        assert!(media_sheet.declarations_for("p", Some("tiny")).is_empty());
+        assert!(
+            media_sheet
+                .declarations_for("p", Some("kindle-ok"))
+                .contains("text-align:justify")
         );
     }
 }

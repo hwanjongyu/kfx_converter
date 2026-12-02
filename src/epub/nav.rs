@@ -510,22 +510,25 @@ pub(crate) fn parse_nav_xhtml_with_context(
                     for attr in e.attributes().flatten() {
                         let key = attr.key.as_ref().to_lowercase();
                         let val = crate::epub::unescape_attr_value(&attr).to_lowercase();
-                        if key.contains("type") {
-                            if val.contains("page-list") {
+                        if key == "epub:type" || key.ends_with(":type") || key == "type" {
+                            if val.split_whitespace().any(|t| t == "page-list") {
                                 detected_ctx = Some(NavContext::PageList);
                                 break;
-                            } else if val.contains("toc") {
+                            } else if val.split_whitespace().any(|t| t == "toc") {
                                 detected_ctx = Some(NavContext::Toc);
                                 break;
-                            } else if val.contains("landmarks") {
+                            } else if val.split_whitespace().any(|t| t == "landmarks") {
                                 detected_ctx = Some(NavContext::Landmarks);
+                                break;
+                            } else if val.split_whitespace().any(|t| matches!(t, "lot" | "loi")) {
+                                detected_ctx = Some(NavContext::Other);
                                 break;
                             }
                         } else if key == "role" {
-                            if val.contains("doc-pagelist") {
+                            if val.split_whitespace().any(|t| t == "doc-pagelist") {
                                 detected_ctx = Some(NavContext::PageList);
                                 break;
-                            } else if val.contains("doc-toc") {
+                            } else if val.split_whitespace().any(|t| t == "doc-toc") {
                                 detected_ctx = Some(NavContext::Toc);
                                 break;
                             }
@@ -551,7 +554,7 @@ pub(crate) fn parse_nav_xhtml_with_context(
                     }
                     nav_stack.push(ctx);
                 } else {
-                    let current_ctx = nav_stack.last().copied().unwrap_or(NavContext::Toc);
+                    let current_ctx = nav_stack.last().copied().unwrap_or(NavContext::Other);
                     if local_name == "li" && current_ctx == NavContext::Toc {
                         li_stack.push(NavLiBuilder {
                             item: None,
@@ -619,7 +622,7 @@ pub(crate) fn parse_nav_xhtml_with_context(
                     in_a = false;
                     span_depth = 0;
                 } else if local_name == "li" {
-                    let current_ctx = nav_stack.last().copied().unwrap_or(NavContext::Toc);
+                    let current_ctx = nav_stack.last().copied().unwrap_or(NavContext::Other);
                     if current_ctx == NavContext::Toc
                         && let Some(li) = li_stack.pop()
                     {
@@ -640,7 +643,7 @@ pub(crate) fn parse_nav_xhtml_with_context(
                             href_to_section,
                             href_lc_to_section,
                         );
-                        let current_ctx = nav_stack.last().copied().unwrap_or(NavContext::Toc);
+                        let current_ctx = nav_stack.last().copied().unwrap_or(NavContext::Other);
                         match current_ctx {
                             NavContext::Toc => {
                                 let title = if clean_text.is_empty() {
@@ -1250,5 +1253,35 @@ mod tests {
         assert_eq!(nav_toc[0].children[1].title, "Part—2 &madeup;");
         assert_eq!(nav_pages.len(), 1);
         assert_eq!(nav_pages[0].page_number, "Pg & — 1");
+    }
+
+    #[test]
+    fn test_nav_xhtml_ignores_outside_nav_and_lot_loi_navs() {
+        let mut map = HashMap::new();
+        map.insert("ch1.xhtml".to_string(), "sec1".to_string());
+        map.insert("ch2.xhtml".to_string(), "sec2".to_string());
+
+        let nav_xhtml = r#"<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+  <body>
+    <header><a href="ch1.xhtml">Header Link Outside Nav</a></header>
+    <nav epub:type="lot">
+      <ol><li><a href="ch1.xhtml#tbl1">Table 1</a></li></ol>
+    </nav>
+    <nav epub:type="loi">
+      <ol><li><a href="ch1.xhtml#fig1">Figure 1</a></li></ol>
+    </nav>
+    <nav epub:type="toc">
+      <ol><li><a href="ch2.xhtml">Real Chapter</a></li></ol>
+    </nav>
+    <footer><a href="ch1.xhtml">Footer Link Outside Nav</a></footer>
+  </body>
+</html>"#;
+
+        let (toc, pages) = parse_nav_xhtml(nav_xhtml, &map);
+        assert_eq!(toc.len(), 1);
+        assert_eq!(toc[0].title, "Real Chapter");
+        assert_eq!(toc[0].target_section, "sec2");
+        assert!(pages.is_empty());
     }
 }

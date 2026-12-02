@@ -3,6 +3,31 @@
 use crate::ir::TextSpan;
 pub use crate::util::is_opening_quote;
 
+/// Collapses whitespace-only spans between `start_idx` and `end_idx` (exclusive),
+/// preserving any `anchor_id` by clearing text rather than deleting the span.
+/// Returns the updated `end_idx`.
+fn collapse_whitespace_spans_between(
+    spans: &mut Vec<TextSpan>,
+    start_idx: usize,
+    mut end_idx: usize,
+) -> usize {
+    let mut i = start_idx + 1;
+    while i < end_idx {
+        if spans[i].text.trim().is_empty() {
+            if spans[i].anchor_id.is_some() {
+                spans[i].text.clear();
+                i += 1;
+            } else {
+                spans.remove(i);
+                end_idx -= 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    end_idx
+}
+
 /// Applies drop-cap enhancements to paragraph text spans:
 /// - Case A: If an explicit `<span class="dropcap">` contains only an opening quotation mark,
 ///   borrows the first character from the next non-empty span and applies `"dropcap_2"`.
@@ -32,6 +57,7 @@ pub fn finish_paragraph_dropcaps(spans: &mut Vec<TextSpan>, p_dropcap: bool, p_l
                 .position(|s| !s.text.trim().is_empty())
                 .map(|p| dc_idx + 1 + p);
             if let Some(n_idx) = next_pos {
+                let n_idx = collapse_whitespace_spans_between(spans, dc_idx, n_idx);
                 let next_span = &mut spans[n_idx];
                 let next_trimmed = next_span.text.trim_start();
                 let mut next_chars = next_trimmed.chars();
@@ -39,6 +65,11 @@ pub fn finish_paragraph_dropcaps(spans: &mut Vec<TextSpan>, p_dropcap: bool, p_l
                     let ch_len = second_ch.len_utf8();
                     let remaining = next_trimmed[ch_len..].to_string();
                     next_span.text = remaining;
+                    let empty_unanchored =
+                        next_span.text.is_empty() && next_span.anchor_id.is_none();
+                    if empty_unanchored {
+                        spans.remove(n_idx);
+                    }
                     spans[dc_idx].text = dc_trimmed;
                     spans[dc_idx].text.push(second_ch);
                     if let Some(ref mut st) = spans[dc_idx].style
@@ -78,17 +109,26 @@ pub fn finish_paragraph_dropcaps(spans: &mut Vec<TextSpan>, p_dropcap: bool, p_l
             let mut rest_start_byte = start_byte + first_ch.len_utf8();
 
             if is_quote {
+                while let Some(&(_, ch)) = char_indices.peek() {
+                    if ch.is_whitespace() {
+                        char_indices.next();
+                    } else {
+                        break;
+                    }
+                }
                 if let Some((idx, second_ch)) = char_indices.next() {
                     drop_chars.push(second_ch);
                     is_two_char = true;
                     rest_start_byte = idx + second_ch.len_utf8();
                 } else {
+                    rest_start_byte = orig_text.len();
                     // Check next non-empty span for second character
                     let next_pos = spans[first_idx + 1..]
                         .iter()
                         .position(|s| !s.text.trim().is_empty())
                         .map(|p| first_idx + 1 + p);
                     if let Some(n_idx) = next_pos {
+                        let n_idx = collapse_whitespace_spans_between(spans, first_idx, n_idx);
                         let next_text = spans[n_idx].text.clone();
                         let mut next_char_indices = next_text.char_indices().peekable();
                         while let Some(&(_, ch)) = next_char_indices.peek() {
@@ -103,6 +143,9 @@ pub fn finish_paragraph_dropcaps(spans: &mut Vec<TextSpan>, p_dropcap: bool, p_l
                             is_two_char = true;
                             let next_rest_byte = n_byte + second_ch.len_utf8();
                             spans[n_idx].text = next_text[next_rest_byte..].to_string();
+                            if spans[n_idx].text.is_empty() && spans[n_idx].anchor_id.is_none() {
+                                spans.remove(n_idx);
+                            }
                         }
                     }
                 }
@@ -188,5 +231,77 @@ mod tests {
         assert_eq!(auto_spans[0].anchor_id.as_deref(), Some("p_start"));
         assert_eq!(auto_spans[0].style.as_deref(), Some("dropcap"));
         assert_eq!(auto_spans[1].text, "nce upon a time");
+    }
+
+    #[test]
+    fn test_dropcap_collapses_whitespace_spans_preserving_anchors() {
+        // Case A: <span class="dropcap">“</span> <span id="w1">Hello</span>
+        let mut case_a = vec![
+            TextSpan {
+                text: "“".to_string(),
+                style: Some("dropcap".to_string()),
+                anchor_id: None,
+                href: None,
+                ruby: None,
+            },
+            TextSpan {
+                text: "   ".to_string(),
+                style: None,
+                anchor_id: Some("mid_anchor".to_string()),
+                href: None,
+                ruby: None,
+            },
+            TextSpan {
+                text: " ".to_string(),
+                style: None,
+                anchor_id: None,
+                href: None,
+                ruby: None,
+            },
+            TextSpan {
+                text: "Hello".to_string(),
+                style: None,
+                anchor_id: Some("w1".to_string()),
+                href: None,
+                ruby: None,
+            },
+        ];
+        finish_paragraph_dropcaps(&mut case_a, false, false);
+        assert_eq!(case_a[0].text, "“H");
+        assert_eq!(case_a.len(), 3);
+        assert_eq!(case_a[1].text, "");
+        assert_eq!(case_a[1].anchor_id.as_deref(), Some("mid_anchor"));
+        assert_eq!(case_a[2].text, "ello");
+        assert_eq!(case_a[2].anchor_id.as_deref(), Some("w1"));
+
+        // Case B: quote-only first span + whitespace span + text span
+        let mut case_b = vec![
+            TextSpan {
+                text: "  “ ".to_string(),
+                style: None,
+                anchor_id: None,
+                href: None,
+                ruby: None,
+            },
+            TextSpan {
+                text: " \n ".to_string(),
+                style: None,
+                anchor_id: None,
+                href: None,
+                ruby: None,
+            },
+            TextSpan {
+                text: "Hello".to_string(),
+                style: None,
+                anchor_id: None,
+                href: None,
+                ruby: None,
+            },
+        ];
+        finish_paragraph_dropcaps(&mut case_b, true, false);
+        assert_eq!(case_b.len(), 2);
+        assert_eq!(case_b[0].text, "“H");
+        assert_eq!(case_b[0].style.as_deref(), Some("dropcap_2"));
+        assert_eq!(case_b[1].text, "ello");
     }
 }

@@ -254,6 +254,45 @@ impl SdrDeployer {
         plan.targets
     }
 
+    fn purge_stale_kll_non_symlink(sdr_dir: &Path) -> std::io::Result<()> {
+        let dir_meta = match std::fs::symlink_metadata(sdr_dir) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("Refusing non-directory or symlink .sdr path: {:?}", sdr_dir),
+            ));
+        }
+
+        for entry in std::fs::read_dir(sdr_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                continue;
+            }
+            let is_kll = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.to_ascii_lowercase().ends_with(".kll"));
+            if !is_kll {
+                continue;
+            }
+            crate::storage::prepare_writable_non_symlink(&path)?;
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn deploy_inner(
         sdr_dir: &Path,
@@ -266,6 +305,10 @@ impl SdrDeployer {
         lock_mtp: bool,
     ) -> std::io::Result<()> {
         Self::ensure_dir_exists(sdr_dir)?;
+
+        if kll_bytes.is_none() && !crate::storage::is_mtp_path(sdr_dir) {
+            Self::purge_stale_kll_non_symlink(sdr_dir)?;
+        }
 
         let case_insensitive = is_case_insensitive_target(sdr_dir);
         let targets = Self::plan_sidecar_targets(
@@ -631,5 +674,46 @@ mod tests {
         assert!(is_case_insensitive_target(Path::new(
             "gio://mtp/Kindle/documents/Book.sdr"
         )));
+    }
+
+    #[test]
+    fn test_local_sdr_deploy_without_kll_purges_stale_kll() {
+        let temp = tempfile::tempdir().unwrap();
+        let sdr_path = temp.path().join("Book.sdr");
+        let asin = "B0STALEKLL01";
+
+        SdrDeployer::deploy(
+            &sdr_path,
+            asin,
+            None,
+            Some("EBOK"),
+            Some("en"),
+            Some(b"JPEG1"),
+            Some(b"KLL1"),
+        )
+        .unwrap();
+
+        let kll_path = sdr_path.join(format!("LanguageLayer.en.{}.kll", asin));
+        assert!(kll_path.is_file());
+
+        // Mark existing .kll read-only to verify stale cleanup clears readonly before removing.
+        crate::storage::set_readonly_non_symlink(&kll_path, true).unwrap();
+
+        SdrDeployer::deploy(
+            &sdr_path,
+            asin,
+            None,
+            Some("EBOK"),
+            Some("en"),
+            Some(b"JPEG2"),
+            None,
+        )
+        .unwrap();
+
+        assert!(
+            !kll_path.exists(),
+            "Stale .kll must be purged when kll_bytes is None"
+        );
+        assert!(sdr_path.join("cover.jpg").is_file());
     }
 }

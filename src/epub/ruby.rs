@@ -41,19 +41,23 @@ impl RubyState {
         }
     }
 
+    fn push_trimmed_segment(buf: &mut String, out: &mut Vec<String>) {
+        let raw = std::mem::take(buf);
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_string());
+        }
+    }
+
     /// Handles start tag events within `<ruby>` context.
     pub fn on_start_tag(&mut self, tag: &[u8]) {
         match tag {
             b"rb" => {
-                if !self.current_base.is_empty() {
-                    self.ruby_bases.push(std::mem::take(&mut self.current_base));
-                }
+                Self::push_trimmed_segment(&mut self.current_base, &mut self.ruby_bases);
             }
             b"rt" | b"rtc" => {
                 self.in_rt = true;
-                if !self.current_base.is_empty() {
-                    self.ruby_bases.push(std::mem::take(&mut self.current_base));
-                }
+                Self::push_trimmed_segment(&mut self.current_base, &mut self.ruby_bases);
                 self.current_rt.clear();
             }
             b"rp" => {
@@ -69,9 +73,7 @@ impl RubyState {
         match tag {
             b"rt" | b"rtc" => {
                 self.in_rt = false;
-                if !self.current_rt.is_empty() {
-                    self.ruby_rts.push(std::mem::take(&mut self.current_rt));
-                }
+                Self::push_trimmed_segment(&mut self.current_rt, &mut self.ruby_rts);
                 false
             }
             b"rp" => {
@@ -79,19 +81,13 @@ impl RubyState {
                 false
             }
             b"rb" => {
-                if !self.current_base.is_empty() {
-                    self.ruby_bases.push(std::mem::take(&mut self.current_base));
-                }
+                Self::push_trimmed_segment(&mut self.current_base, &mut self.ruby_bases);
                 false
             }
             b"ruby" => {
                 self.in_ruby = false;
-                if !self.current_base.is_empty() {
-                    self.ruby_bases.push(std::mem::take(&mut self.current_base));
-                }
-                if !self.current_rt.is_empty() {
-                    self.ruby_rts.push(std::mem::take(&mut self.current_rt));
-                }
+                Self::push_trimmed_segment(&mut self.current_base, &mut self.ruby_bases);
+                Self::push_trimmed_segment(&mut self.current_rt, &mut self.ruby_rts);
                 true
             }
             _ => false,

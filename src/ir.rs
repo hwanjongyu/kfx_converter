@@ -1102,14 +1102,7 @@ impl BookIR {
             .or_else(|| {
                 self.sections.first().and_then(|s| {
                     s.blocks.iter().find_map(|b| match b {
-                        Block::Image { resource_id, .. } => {
-                            if let Some(res) = self.resources.get(resource_id)
-                                && res.is_supported_raster_image()
-                            {
-                                return Some(resource_id.clone());
-                            }
-                            None
-                        }
+                        Block::Image { resource_id, .. } => self.resolve_resource_key(resource_id),
                         _ => None,
                     })
                 })
@@ -1177,39 +1170,42 @@ impl BookIR {
         None
     }
 
+    fn first_section_contains_cover(&self, cover_res_id: &str) -> bool {
+        self.sections
+            .first()
+            .map(|s| {
+                s.blocks.iter().any(|b| match b {
+                    Block::Image { resource_id, .. } => {
+                        self.resolve_resource_key(resource_id).as_deref() == Some(cover_res_id)
+                    }
+                    _ => false,
+                })
+            })
+            .unwrap_or(false)
+    }
+
     /// Returns a borrow of `self.sections` (zero-copy when already normalized with a cover section
     /// or when no cover resource exists), or an owned `Vec<Section>` with the synthetic cover
     /// section prepended at index 0.
     pub fn sections_with_cover(&self) -> Cow<'_, [Section]> {
-        if let Some(cover_res_id) = self.resolve_cover_resource_id() {
-            let first_is_cover = self
-                .sections
-                .first()
-                .map(|s| {
-                    s.blocks.iter().any(|b| match b {
-                        Block::Image { resource_id, .. } => resource_id == &cover_res_id,
-                        _ => false,
-                    })
-                })
-                .unwrap_or(false);
-
-            if !first_is_cover {
-                let mut sections = Vec::with_capacity(self.sections.len() + 1);
-                sections.push(Section {
-                    id: "cover".to_string(),
-                    title: "Cover".to_string(),
-                    blocks: vec![Block::Image {
-                        id: "cover_img_block".to_string(),
-                        resource_id: cover_res_id,
-                        alt: Some("Cover".to_string()),
-                        width: None,
-                        height: None,
-                        href: None,
-                    }],
-                });
-                sections.extend(self.sections.iter().cloned());
-                return Cow::Owned(sections);
-            }
+        if let Some(cover_res_id) = self.resolve_cover_resource_id()
+            && !self.first_section_contains_cover(&cover_res_id)
+        {
+            let mut sections = Vec::with_capacity(self.sections.len() + 1);
+            sections.push(Section {
+                id: "cover".to_string(),
+                title: "Cover".to_string(),
+                blocks: vec![Block::Image {
+                    id: "cover_img_block".to_string(),
+                    resource_id: cover_res_id,
+                    alt: Some("Cover".to_string()),
+                    width: None,
+                    height: None,
+                    href: None,
+                }],
+            });
+            sections.extend(self.sections.iter().cloned());
+            return Cow::Owned(sections);
         }
         Cow::Borrowed(&self.sections)
     }
@@ -1226,33 +1222,22 @@ impl BookIR {
     /// This guarantees that section indexing and Yellowjacket PID maps ($265) are deterministic
     /// across both `KfxPackager` and `WordWiseBuilder`.
     pub fn ensure_cover_section(&mut self) {
-        if let Some(cover_res_id) = self.resolve_cover_resource_id() {
-            let first_is_cover = self
-                .sections
-                .first()
-                .map(|s| {
-                    s.blocks.iter().any(|b| match b {
-                        Block::Image { resource_id, .. } => resource_id == &cover_res_id,
-                        _ => false,
-                    })
-                })
-                .unwrap_or(false);
-
-            if !first_is_cover {
-                let cover_section = Section {
-                    id: "cover".to_string(),
-                    title: "Cover".to_string(),
-                    blocks: vec![Block::Image {
-                        id: "cover_img_block".to_string(),
-                        resource_id: cover_res_id,
-                        alt: Some("Cover".to_string()),
-                        width: None,
-                        height: None,
-                        href: None,
-                    }],
-                };
-                self.sections.insert(0, cover_section);
-            }
+        if let Some(cover_res_id) = self.resolve_cover_resource_id()
+            && !self.first_section_contains_cover(&cover_res_id)
+        {
+            let cover_section = Section {
+                id: "cover".to_string(),
+                title: "Cover".to_string(),
+                blocks: vec![Block::Image {
+                    id: "cover_img_block".to_string(),
+                    resource_id: cover_res_id,
+                    alt: Some("Cover".to_string()),
+                    width: None,
+                    height: None,
+                    href: None,
+                }],
+            };
+            self.sections.insert(0, cover_section);
         }
     }
 }
@@ -1375,6 +1360,14 @@ fn remap_internal_href(
     section_first_part_map.get(sec_part).cloned()
 }
 
+pub(crate) const SYNTHETIC_BLOCK_ID_PREFIX: &str = "__kfx_auto_";
+
+/// Returns `true` when `id` is an auto-generated block sequence ID rather than an author anchor.
+#[inline]
+pub(crate) fn is_synthetic_block_id(id: &str) -> bool {
+    id.starts_with(SYNTHETIC_BLOCK_ID_PREFIX)
+}
+
 fn push_clean_span_anchors(spans: &[TextSpan], anchors: &mut Vec<String>) {
     for s in spans {
         if let Some(ref anchor) = s.anchor_id {
@@ -1392,13 +1385,13 @@ fn collect_block_anchors(block: &Block, include_block_ids: bool) -> Vec<String> 
     while let Some(current) = stack.pop() {
         match current {
             Block::Paragraph { id, spans, .. } | Block::Heading { id, spans, .. } => {
-                if include_block_ids && !id.is_empty() {
+                if include_block_ids && !id.is_empty() && !is_synthetic_block_id(id) {
                     anchors.push(id.clone());
                 }
                 push_clean_span_anchors(spans, &mut anchors);
             }
             Block::Table { id, cell_spans, .. } => {
-                if include_block_ids && !id.is_empty() {
+                if include_block_ids && !id.is_empty() && !is_synthetic_block_id(id) {
                     anchors.push(id.clone());
                 }
                 for row in cell_spans {
@@ -1408,7 +1401,7 @@ fn collect_block_anchors(block: &Block, include_block_ids: bool) -> Vec<String> 
                 }
             }
             Block::List { id, items, .. } => {
-                if include_block_ids && !id.is_empty() {
+                if include_block_ids && !id.is_empty() && !is_synthetic_block_id(id) {
                     anchors.push(id.clone());
                 }
                 for item in items.iter().rev() {
@@ -1418,7 +1411,7 @@ fn collect_block_anchors(block: &Block, include_block_ids: bool) -> Vec<String> 
                 }
             }
             Block::Image { id, .. } => {
-                if include_block_ids && !id.is_empty() {
+                if include_block_ids && !id.is_empty() && !is_synthetic_block_id(id) {
                     anchors.push(id.clone());
                 }
             }
@@ -2997,5 +2990,79 @@ mod tests {
             }
             other => panic!("Expected List block, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_ensure_cover_section_dedups_aliased_cover_resource_id() {
+        let mut book = BookIR::default();
+        book.metadata.cover_image_id = Some("cover_id".to_string());
+        book.resources.insert(
+            "cover_id".to_string(),
+            ResourceAsset {
+                id: "cover_id".to_string(),
+                mime_type: "image/jpeg".to_string(),
+                data: vec![0xFF, 0xD8, 0xFF, 0xD9],
+            },
+        );
+        // Wait: test both explicit cover_image_id + alias AND Tier 2 alias without cover_image_id!
+        let mut book_tier2 = BookIR::default();
+        book_tier2.resources.insert(
+            "OEBPS/Images/my cover.jpg".to_string(),
+            ResourceAsset {
+                id: "OEBPS/Images/my cover.jpg".to_string(),
+                mime_type: "image/jpeg".to_string(),
+                data: vec![0xFF, 0xD8, 0xFF, 0xD9],
+            },
+        );
+        book_tier2.sections.push(Section {
+            id: "cover_page".to_string(),
+            title: "Cover".to_string(),
+            blocks: vec![Block::Image {
+                id: "img_c".to_string(),
+                resource_id: "OEBPS/Text/../Images/my%20cover.jpg".to_string(),
+                alt: Some("Cover".to_string()),
+                width: None,
+                height: None,
+                href: None,
+            }],
+        });
+
+        assert_eq!(
+            book_tier2.resolve_cover_resource_id().as_deref(),
+            Some("OEBPS/Images/my cover.jpg")
+        );
+        assert_eq!(book_tier2.sections_with_cover().len(), 1);
+        book_tier2.ensure_cover_section();
+        assert_eq!(
+            book_tier2.sections.len(),
+            1,
+            "ensure_cover_section must not insert duplicate cover section when alias matches"
+        );
+
+        // Also verify explicit cover_image_id = "OEBPS/Images/my cover.jpg" with alias in section 0
+        book.resources.insert(
+            "OEBPS/Images/cover.jpg".to_string(),
+            ResourceAsset {
+                id: "OEBPS/Images/cover.jpg".to_string(),
+                mime_type: "image/jpeg".to_string(),
+                data: vec![0xFF, 0xD8, 0xFF, 0xD9],
+            },
+        );
+        book.metadata.cover_image_id = Some("OEBPS/Images/cover.jpg".to_string());
+        book.sections.push(Section {
+            id: "sec0".to_string(),
+            title: "Cover".to_string(),
+            blocks: vec![Block::Image {
+                id: "img0".to_string(),
+                resource_id: "./Images/cover.jpg".to_string(),
+                alt: None,
+                width: None,
+                height: None,
+                href: None,
+            }],
+        });
+        assert_eq!(book.sections_with_cover().len(), 1);
+        book.ensure_cover_section();
+        assert_eq!(book.sections.len(), 1);
     }
 }

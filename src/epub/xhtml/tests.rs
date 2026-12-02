@@ -1388,3 +1388,156 @@ fn test_quick_xml_general_ref_splitting_and_whitespace_preservation() {
         Some("Note — see A&B \u{00A0}end.")
     );
 }
+
+#[test]
+fn test_p1_b3_lists_ruby_images_caption_anchors_and_synthetic_ids() {
+    let mut href_to_id = HashMap::new();
+    href_to_id.insert("OEBPS/ch1/fig.jpg".to_string(), "img_ch1".to_string());
+    href_to_id.insert("OEBPS/ch2/fig.jpg".to_string(), "img_ch2".to_string());
+    href_to_id.insert("fig.jpg".to_string(), "img_ch1".to_string());
+
+    let mut href_to_section = HashMap::new();
+    href_to_section.insert("ch1/page.xhtml".to_string(), "sec1".to_string());
+    let link_ctx = XhtmlLinkContext {
+        current_section_id: "sec1",
+        current_chapter_dir: "OEBPS/ch1",
+        href_to_section: &href_to_section,
+        href_lc_to_section: None,
+    };
+
+    let xhtml = r#"<html xmlns="http://www.w3.org/1999/xhtml"><body id="body_top">
+<ul id="ul_top"><li>Unclosed 1<li>Unclosed 2</ul>
+<li>Stray item</li>
+<div><ruby>
+  <rb>東</rb>
+  <rt>とう</rt>
+  <rb>京</rb>
+  <rt>きょう</rt>
+</ruby></div>
+<div><ruby>
+  漢
+  <rt>
+  かん
+  </rt>
+</ruby></div>
+<img src="../ch2/fig.jpg?v=2#frag" alt="ch2"/>
+<img src="./fig.jpg" alt="ch1"/>
+<table>
+  <caption id="cap_1">Table <b>Caption</b></caption>
+  <tr><td>A</td><td>B</td></tr>
+</table>
+<p><sup id="sup_1">1</sup> <sub id="sub_1">2</sub> <pre id="pre_1">code</pre></p>
+<ol id="ol_top"><li>Ordered</li></ol>
+</body></html>"#;
+
+    let sheet = CssStylesheet::new();
+    let (blocks, _) = parse_xhtml_with_css_and_context(xhtml, &href_to_id, &sheet, Some(&link_ctx));
+
+    // Synthetic block IDs use __kfx_auto_ prefix and are unique
+    let mut seen_ids = std::collections::HashSet::new();
+    for b in &blocks {
+        let id = match b {
+            Block::Paragraph { id, .. }
+            | Block::Heading { id, .. }
+            | Block::Image { id, .. }
+            | Block::List { id, .. }
+            | Block::Table { id, .. } => id.as_str(),
+            Block::HorizontalRule => continue,
+        };
+        assert!(
+            id.starts_with(crate::ir::SYNTHETIC_BLOCK_ID_PREFIX),
+            "id={id}"
+        );
+        assert!(seen_ids.insert(id.to_string()), "duplicate id={id}");
+    }
+
+    // Unclosed <li> preserves both items, body_top & ul_top anchors preserved
+    let Block::List { items, .. } = &blocks[0] else {
+        panic!("Expected List at blocks[0], got {:?}", blocks[0]);
+    };
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0][0].plain_text(), "Unclosed 1");
+    assert_eq!(items[1][0].plain_text(), "Unclosed 2");
+
+    // Stray <li> outside <ul>/<ol> is preserved
+    assert_eq!(blocks[1].plain_text(), "Stray item");
+
+    // <ruby> outside block tags emits implicit Paragraph and strips pretty-print whitespace
+    let Block::Paragraph {
+        spans: ruby_spans, ..
+    } = &blocks[2]
+    else {
+        panic!("Expected ruby Paragraph at blocks[2], got {:?}", blocks[2]);
+    };
+    assert_eq!(ruby_spans.len(), 2);
+    assert_eq!(ruby_spans[0].text, "東");
+    assert_eq!(ruby_spans[0].ruby.as_deref(), Some("とう"));
+    assert_eq!(ruby_spans[1].text, "京");
+    assert_eq!(ruby_spans[1].ruby.as_deref(), Some("きょう"));
+
+    // Direct-text <ruby> without <rb> also emits implicit Paragraph and trims whitespace
+    let Block::Paragraph {
+        spans: direct_ruby_spans,
+        ..
+    } = &blocks[3]
+    else {
+        panic!(
+            "Expected direct ruby Paragraph at blocks[3], got {:?}",
+            blocks[3]
+        );
+    };
+    assert_eq!(direct_ruby_spans.len(), 1);
+    assert_eq!(direct_ruby_spans[0].text, "漢");
+    assert_eq!(direct_ruby_spans[0].ruby.as_deref(), Some("かん"));
+
+    // parse_image_block resolves ../ch2/fig.jpg?v=2#frag and ./fig.jpg against current_chapter_dir
+    let Block::Image {
+        resource_id: r1, ..
+    } = &blocks[4]
+    else {
+        panic!("Expected Image at blocks[4]");
+    };
+    let Block::Image {
+        resource_id: r2, ..
+    } = &blocks[5]
+    else {
+        panic!("Expected Image at blocks[5]");
+    };
+    assert_eq!(r1, "img_ch2");
+    assert_eq!(r2, "img_ch1");
+
+    // <caption> emitted BEFORE Block::Table with anchor cap_1 preserved
+    assert_eq!(blocks[6].plain_text(), "Table Caption");
+    assert!(matches!(blocks[7], Block::Table { .. }));
+
+    // Anchors on body, ul, ol, pre, sup, sub, caption captured
+    let all_anchors: Vec<String> = blocks
+        .iter()
+        .flat_map(|b| match b {
+            Block::Paragraph { spans, .. } => spans
+                .iter()
+                .filter_map(|s| s.anchor_id.clone())
+                .collect::<Vec<_>>(),
+            Block::List { items, .. } => items
+                .iter()
+                .flatten()
+                .flat_map(|cb| match cb {
+                    Block::Paragraph { spans, .. } => spans
+                        .iter()
+                        .filter_map(|s| s.anchor_id.clone())
+                        .collect::<Vec<_>>(),
+                    _ => Vec::new(),
+                })
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect();
+    for expected in [
+        "body_top", "ul_top", "cap_1", "sup_1", "sub_1", "pre_1", "ol_top",
+    ] {
+        assert!(
+            all_anchors.iter().any(|a| a == expected),
+            "Missing anchor '{expected}' in {all_anchors:?}"
+        );
+    }
+}
