@@ -1941,6 +1941,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_gvfs_mtp_usb_bus_name_matching_and_locked_mount_filtering() {
         let temp = tempfile::tempdir().unwrap();
