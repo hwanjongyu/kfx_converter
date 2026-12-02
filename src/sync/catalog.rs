@@ -7,12 +7,179 @@ use super::DEVICE_SYNC_LOCK;
 use super::sanitize::collect_sidecar_stems;
 use super::types::{KindleBookFile, SyncError};
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+fn format_size_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{} KB", bytes / 1024)
+    }
+}
+
+fn derive_title_author_from_rel(rel_parts: &[&str], file_stem: &str) -> (String, String) {
+    if rel_parts.len() > 1 {
+        let first_dir = rel_parts[0];
+        if first_dir.eq_ignore_ascii_case("downloads") || first_dir.eq_ignore_ascii_case("system") {
+            if let Some((t, a)) = file_stem.split_once(" - ") {
+                (t.trim().to_string(), a.trim().to_string())
+            } else {
+                (file_stem.to_string(), "Unknown".to_string())
+            }
+        } else {
+            (file_stem.to_string(), first_dir.to_string())
+        }
+    } else if let Some((t, a)) = file_stem.split_once(" - ") {
+        (t.trim().to_string(), a.trim().to_string())
+    } else {
+        (file_stem.to_string(), "Unknown".to_string())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum GioEntryKind {
+    Directory,
+    Regular,
+    Other,
+}
+
+fn parse_gio_list_line(line: &str) -> Option<(String, u64, GioEntryKind)> {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.rsplitn(3, '\t');
+    let kind_raw = parts.next()?.trim();
+    let size_raw = parts.next()?.trim();
+    let name = parts.next()?;
+    if name.is_empty() {
+        return None;
+    }
+    let bytes = size_raw.parse::<u64>().unwrap_or(0);
+    let kind = match kind_raw {
+        "(directory)" => GioEntryKind::Directory,
+        "(regular)" => GioEntryKind::Regular,
+        _ => GioEntryKind::Other,
+    };
+    Some((name.to_string(), bytes, kind))
+}
+
+fn scan_gio_uri_recursive(
+    dir_uri: &str,
+    rel_dirs: &[String],
+    depth: usize,
+    max_depth: usize,
+    files: &mut Vec<KindleBookFile>,
+) {
+    if depth > max_depth {
+        return;
+    }
+    let Ok(listing) =
+        crate::storage::run_gio_list_long_with_timeout(Path::new(dir_uri), Duration::from_secs(10))
+    else {
+        return;
+    };
+
+    let valid_exts = ["kfx", "azw3", "mobi", "pdf", "txt"];
+    let mut parsed_entries = Vec::new();
+    let mut dir_names_lower = HashSet::new();
+    for line in listing.lines() {
+        if let Some((name, bytes, kind)) = parse_gio_list_line(line) {
+            if kind == GioEntryKind::Directory {
+                dir_names_lower.insert(name.to_lowercase());
+            }
+            parsed_entries.push((name, bytes, kind));
+        }
+    }
+
+    let base_trimmed = dir_uri.trim_end_matches('/');
+    for (name, bytes, kind) in parsed_entries {
+        let lower = name.to_lowercase();
+        if name.starts_with('.') {
+            continue;
+        }
+        let child_uri = format!("{}/{}", base_trimmed, name);
+        match kind {
+            GioEntryKind::Directory => {
+                if !lower.ends_with(".sdr") {
+                    let mut next_rel = rel_dirs.to_vec();
+                    next_rel.push(name);
+                    scan_gio_uri_recursive(&child_uri, &next_rel, depth + 1, max_depth, files);
+                }
+            }
+            GioEntryKind::Regular => {
+                let child_path = PathBuf::from(&child_uri);
+                let ext = child_path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_lowercase())
+                    .unwrap_or_default();
+                if !valid_exts.contains(&ext.as_str()) {
+                    continue;
+                }
+                let file_stem = child_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default();
+                let mut rel_parts: Vec<&str> = rel_dirs.iter().map(String::as_str).collect();
+                rel_parts.push(&name);
+                let (title, author) = derive_title_author_from_rel(&rel_parts, file_stem);
+
+                let sdr_name = format!("{}.sdr", file_stem);
+                let has_sdr = dir_names_lower.contains(&sdr_name.to_lowercase());
+                let mut has_word_wise = false;
+                if has_sdr {
+                    let sdr_uri = format!("{}/{}", base_trimmed, sdr_name);
+                    if let Ok(sdr_listing) = crate::storage::run_gio_list_long_with_timeout(
+                        Path::new(&sdr_uri),
+                        Duration::from_secs(10),
+                    ) {
+                        for sdr_line in sdr_listing.lines() {
+                            if let Some((sdr_entry, _, GioEntryKind::Regular)) =
+                                parse_gio_list_line(sdr_line)
+                                && sdr_entry.to_lowercase().ends_with(".kll")
+                            {
+                                has_word_wise = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                files.push(KindleBookFile {
+                    name,
+                    title,
+                    author,
+                    format: ext.to_uppercase(),
+                    size_formatted: format_size_bytes(bytes),
+                    size_bytes: bytes,
+                    modified: "MTP".into(),
+                    modified_timestamp: 0,
+                    full_path: child_path,
+                    has_word_wise,
+                    has_sdr,
+                });
+            }
+            GioEntryKind::Other => {}
+        }
+    }
+}
 
 /// Scans the Kindle documents directory (including author subfolders up to max_depth 3) for valid e-book files.
+/// Lock-free read-only scan so slow MTP/FUSE reads do not block sync or eject mutations.
 pub fn scan_device_files(doc_path: &Path) -> Vec<KindleBookFile> {
-    let _sync_lock = DEVICE_SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut files = Vec::new();
+    if crate::storage::is_gio_uri(doc_path) {
+        if crate::storage::run_gio_info_with_timeout(doc_path, Duration::from_secs(10)).is_err() {
+            return files;
+        }
+        let root_uri = doc_path.to_string_lossy();
+        scan_gio_uri_recursive(&root_uri, &[], 0, 3, &mut files);
+        files.sort_by_key(|a| a.name.to_lowercase());
+        return files;
+    }
+
     let Ok(root_meta) = std::fs::symlink_metadata(doc_path) else {
         return files;
     };
@@ -196,6 +363,46 @@ fn verify_non_symlink_parent(raw_parent: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn clear_readonly_recursive_non_symlink(dir: &Path, max_depth: usize) -> std::io::Result<()> {
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Ok(());
+    }
+
+    // Best-effort clear read-only on directory so Unix 0o555 dirs allow unlinking children.
+    let _ = crate::storage::set_readonly_non_symlink(dir, false);
+
+    let entries = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+
+    for entry in entries.flatten() {
+        let entry_path = entry.path();
+        let entry_meta = match std::fs::symlink_metadata(&entry_path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if entry_meta.file_type().is_symlink() {
+            continue;
+        }
+        if entry_meta.file_type().is_dir() {
+            if max_depth > 0 {
+                clear_readonly_recursive_non_symlink(&entry_path, max_depth - 1)?;
+            }
+        } else if entry_meta.file_type().is_file() {
+            crate::storage::prepare_writable_non_symlink(&entry_path)?;
+        }
+    }
+    Ok(())
+}
+
 /// Deletes an e-book file and its companion `.sdr` directory from the device safely.
 ///
 /// # Security Guardrails:
@@ -310,7 +517,12 @@ pub fn delete_book_file_safe(
         if canon_root_opt.is_none() {
             verify_non_symlink_parent(&effective_parent)?;
         }
-        std::fs::remove_file(&target_path)?;
+        crate::storage::prepare_writable_non_symlink(&target_path)?;
+        match std::fs::remove_file(&target_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
     }
 
     if let Ok(part_meta) = std::fs::symlink_metadata(&part_path)
@@ -330,7 +542,12 @@ pub fn delete_book_file_safe(
         } else {
             verify_non_symlink_parent(&effective_parent)?;
         }
-        let _ = std::fs::remove_file(&part_path);
+        crate::storage::prepare_writable_non_symlink(&part_path)?;
+        match std::fs::remove_file(&part_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
     }
 
     if let Ok(sdr_meta) = std::fs::symlink_metadata(&sdr_path)
@@ -351,7 +568,12 @@ pub fn delete_book_file_safe(
         } else {
             verify_non_symlink_parent(&effective_parent)?;
         }
-        let _ = std::fs::remove_dir_all(&sdr_path);
+        clear_readonly_recursive_non_symlink(&sdr_path, 8)?;
+        match std::fs::remove_dir_all(&sdr_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
     }
 
     Ok(())
@@ -831,5 +1053,40 @@ mod tests {
             std::fs::read(victim_sdr.join("cover.jpg")).unwrap(),
             b"KEEP_COVER"
         );
+    }
+
+    #[test]
+    fn test_parse_gio_list_line() {
+        use super::{GioEntryKind, parse_gio_list_line};
+        assert_eq!(
+            parse_gio_list_line("Dune.kfx\t204800\t(regular)\n"),
+            Some(("Dune.kfx".to_string(), 204800, GioEntryKind::Regular))
+        );
+        assert_eq!(
+            parse_gio_list_line("Frank Herbert\t4096\t(directory)\r\n"),
+            Some(("Frank Herbert".to_string(), 4096, GioEntryKind::Directory))
+        );
+        assert_eq!(
+            parse_gio_list_line("bad_link\t0\t(symlink)"),
+            Some(("bad_link".to_string(), 0, GioEntryKind::Other))
+        );
+        assert_eq!(parse_gio_list_line(""), None);
+    }
+
+    #[test]
+    fn test_scan_device_files_does_not_block_on_device_sync_lock() {
+        use super::{DEVICE_SYNC_LOCK, scan_device_files};
+        let temp = tempfile::tempdir().unwrap();
+        let docs_dir = temp.path().join("documents");
+        std::fs::create_dir_all(&docs_dir).unwrap();
+        std::fs::write(docs_dir.join("Visible.kfx"), b"KFX").unwrap();
+        std::fs::write(docs_dir.join("InFlight.kfx.part"), b"PART").unwrap();
+
+        // Hold DEVICE_SYNC_LOCK on the same thread; scan_device_files must complete lock-free
+        // without deadlocking and must skip .part staging files.
+        let _sync_guard = DEVICE_SYNC_LOCK.lock().unwrap();
+        let files = scan_device_files(&docs_dir);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "Visible.kfx");
     }
 }

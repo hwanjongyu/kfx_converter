@@ -17,11 +17,17 @@ use std::time::{Duration, Instant};
 /// are strictly serialized to prevent filesystem corruption, USB FIFO stalls, and MTP deadlocks.
 pub(crate) static DEVICE_SYNC_LOCK: Mutex<()> = Mutex::new(());
 
+/// Returns `true` when `path` uses a GIO/MTP virtual URI scheme (`mtp://` or `gio://`).
+#[allow(dead_code)]
+pub(crate) fn is_gio_uri(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s.starts_with("mtp://") || s.starts_with("gio://")
+}
+
 /// Returns `true` when `path` targets a GVFS/MTP virtual filesystem mount or URI.
 #[allow(dead_code)]
 pub(crate) fn is_mtp_path(path: &Path) -> bool {
-    let s = path.to_string_lossy();
-    s.contains("/gvfs/mtp:") || s.starts_with("mtp://") || s.starts_with("gio://")
+    is_gio_uri(path) || path.to_string_lossy().contains("/gvfs/mtp:")
 }
 
 const MAX_COMMAND_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
@@ -170,6 +176,52 @@ pub(crate) fn run_gio_mkdir_with_timeout(dir: &Path, timeout: Duration) -> io::R
             output.status.code(),
             stderr.trim()
         )))
+    }
+}
+
+/// Executes `gio info -- <uri>` under a bounded watchdog timeout.
+#[allow(dead_code)]
+pub(crate) fn run_gio_info_with_timeout(uri: &Path, timeout: Duration) -> io::Result<()> {
+    let mut cmd = Command::new("gio");
+    cmd.arg("info").arg("--").arg(uri);
+    let output =
+        run_command_with_timeout("gio info", &mut cmd, timeout).map_err(io::Error::other)?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "gio info failed for {:?} (status {:?}): {}",
+                uri,
+                output.status.code(),
+                stderr.trim()
+            ),
+        ))
+    }
+}
+
+/// Executes `gio list -l -n -- <uri>` under a bounded watchdog timeout and returns stdout.
+#[allow(dead_code)]
+pub(crate) fn run_gio_list_long_with_timeout(uri: &Path, timeout: Duration) -> io::Result<String> {
+    let mut cmd = Command::new("gio");
+    cmd.arg("list").arg("-l").arg("-n").arg("--").arg(uri);
+    let output =
+        run_command_with_timeout("gio list", &mut cmd, timeout).map_err(io::Error::other)?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "gio list failed for {:?} (status {:?}): {}",
+                uri,
+                output.status.code(),
+                stderr.trim()
+            ),
+        ))
     }
 }
 
@@ -399,13 +451,14 @@ pub(crate) fn ensure_non_symlink_dir(dir: &Path) -> io::Result<()> {
 }
 
 /// Sets the read-only attribute on an existing non-symlink file without following symlinks.
-/// On Unix, uses `O_NOFOLLOW` + fd-based `set_permissions` (`fchmod`) to close the path TOCTOU window.
+/// On Unix, uses `O_NOFOLLOW` + fd-based `set_permissions` (`fchmod`) to close the path TOCTOU window,
+/// modifying only the owner write bit (`0o200`) when clearing read-only so VFAT (`fmask=0022`) succeeds.
 #[allow(dead_code)]
-#[allow(clippy::permissions_set_readonly_false)]
+#[cfg_attr(not(unix), allow(clippy::permissions_set_readonly_false))]
 pub(crate) fn set_readonly_non_symlink(path: &Path, readonly: bool) -> io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let file = match std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW)
@@ -427,10 +480,15 @@ pub(crate) fn set_readonly_non_symlink(path: &Path, readonly: bool) -> io::Resul
                 format!("Refusing symlink path: {:?}", path),
             ));
         }
-        let mut perms = meta.permissions();
-        if perms.readonly() != readonly {
-            perms.set_readonly(readonly);
-            file.set_permissions(perms)?;
+        let perms = meta.permissions();
+        let mode = perms.mode();
+        let next_mode = if readonly {
+            mode & !0o222
+        } else {
+            mode | 0o200
+        };
+        if next_mode != mode {
+            file.set_permissions(std::fs::Permissions::from_mode(next_mode))?;
         }
         Ok(())
     }
@@ -454,12 +512,26 @@ pub(crate) fn set_readonly_non_symlink(path: &Path, readonly: bool) -> io::Resul
 }
 
 /// Clears the read-only attribute on an existing non-symlink destination so atomic overwrite succeeds.
-/// Returns `Ok(())` when `path` does not exist; returns `PermissionDenied` if `path` is a symlink.
+/// Returns `Ok(())` when `path` does not exist or when a non-symlink regular file on VFAT/FUSE
+/// rejects `fchmod` with `PermissionDenied`; returns `PermissionDenied` if `path` is a symlink.
 #[allow(dead_code)]
 pub(crate) fn prepare_writable_non_symlink(path: &Path) -> io::Result<()> {
     match set_readonly_non_symlink(path, false) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            let meta = std::fs::symlink_metadata(path)?;
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("Refusing symlink path: {:?}", path),
+                ));
+            }
+            if meta.file_type().is_file() {
+                return Ok(());
+            }
+            Err(e)
+        }
         Err(e) => Err(e),
     }
 }
@@ -468,8 +540,7 @@ pub(crate) fn prepare_writable_non_symlink(path: &Path) -> io::Result<()> {
 /// (bounded `gio mkdir -p`).
 #[allow(dead_code)]
 pub(crate) fn ensure_dir_exists_safe(dir: &Path) -> io::Result<()> {
-    let s = dir.to_string_lossy();
-    if s.starts_with("gio://") || s.starts_with("mtp://") {
+    if is_gio_uri(dir) {
         return run_gio_mkdir_with_timeout(dir, Duration::from_secs(15));
     }
     match ensure_non_symlink_dir(dir) {
@@ -575,7 +646,12 @@ pub fn sanitize_filename(name: &str) -> String {
         clean = clean.replace("..", "_");
     }
 
-    let mut clean = clean.trim().trim_end_matches(['.', '_', ' ']).to_string();
+    let mut clean = clean
+        .trim()
+        .trim_start_matches(['.', ' '])
+        .trim_end_matches(['.', '_', ' '])
+        .trim_start_matches('.')
+        .to_string();
     if clean.is_empty() {
         clean = "book".to_string();
     }
@@ -587,6 +663,7 @@ pub fn sanitize_filename(name: &str) -> String {
 
     // Clamp UTF-8 byte length to <= 128 bytes, re-trim tail, and re-verify invariants
     clamp_and_trim_filename(&mut clean, MAX_FILENAME_BYTES);
+    clean = clean.trim_start_matches(['.', ' ']).to_string();
     if clean.is_empty() {
         clean = "book".to_string();
     }
@@ -598,22 +675,40 @@ pub fn sanitize_filename(name: &str) -> String {
 }
 
 /// Sanitizes an untrusted sidecar stem (`asin` or `content_id`) by trimming whitespace,
-/// removing path separators, dots, NULs, and control characters, and capping to 64 chars.
-/// Returns `None` if nothing remains after sanitization.
+/// removing path separators, dots, NULs, and control characters, clamping to 64 chars and
+/// 128 UTF-8 bytes, and guarding DOS reserved names. Returns `None` if nothing remains.
 pub fn sanitize_sidecar_stem(raw: &str) -> Option<String> {
+    const MAX_STEM_CHARS: usize = 64;
+    const MAX_STEM_BYTES: usize = 128;
     let forbidden = ['\\', '/', ':', '*', '?', '"', '<', '>', '|', '\0', ' ', '.'];
     let mut clean: String = raw
         .trim()
         .chars()
         .filter(|c| !forbidden.contains(c) && !c.is_control())
         .collect();
+    let trimmed = clean.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if trimmed.len() != clean.len() {
+        clean = trimmed.to_string();
+    }
     if clean.is_empty() {
         return None;
     }
-    if let Some((idx, _)) = clean.char_indices().nth(64) {
+    if let Some((idx, _)) = clean.char_indices().nth(MAX_STEM_CHARS) {
         clean.truncate(idx);
     }
-    Some(clean)
+    while clean.len() > MAX_STEM_BYTES {
+        clean.pop();
+    }
+    if is_dos_reserved(&clean) {
+        clean = format!("id_{}", clean);
+        if let Some((idx, _)) = clean.char_indices().nth(MAX_STEM_CHARS) {
+            clean.truncate(idx);
+        }
+        while clean.len() > MAX_STEM_BYTES {
+            clean.pop();
+        }
+    }
+    if clean.is_empty() { None } else { Some(clean) }
 }
 
 /// Sanitizes an ASIN identifier against path traversal and special characters.
@@ -700,9 +795,15 @@ mod tests {
         assert!(is_mtp_path(Path::new(
             "/run/user/1000/gvfs/mtp:host=Amazon_Kindle/Internal Storage/documents"
         )));
+        assert!(!is_gio_uri(Path::new(
+            "/run/user/1000/gvfs/mtp:host=Amazon_Kindle/Internal Storage/documents"
+        )));
         assert!(is_mtp_path(Path::new("mtp://Amazon_Kindle/documents")));
+        assert!(is_gio_uri(Path::new("mtp://Amazon_Kindle/documents")));
         assert!(is_mtp_path(Path::new("gio://mtp/kindle/documents")));
+        assert!(is_gio_uri(Path::new("gio://mtp/kindle/documents")));
         assert!(!is_mtp_path(Path::new("/media/user/Kindle/documents")));
+        assert!(!is_gio_uri(Path::new("/media/user/Kindle/documents")));
     }
 
     #[cfg(unix)]
@@ -875,5 +976,83 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         assert!(reject_symlink_ancestors_chain(Path::new(".")).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_set_readonly_false_only_sets_owner_write_bit_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let file_path = temp.path().join("vfat_like.kfx");
+        std::fs::write(&file_path, b"kfx").unwrap();
+        std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        set_readonly_non_symlink(&file_path, false).unwrap();
+        let mode = std::fs::metadata(&file_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o644,
+            "clearing read-only on Unix must set only owner write bit (0o644), not 0o666"
+        );
+    }
+
+    #[test]
+    fn test_sanitize_sidecar_stem_byte_limit_and_dos_reserved() {
+        assert_eq!(sanitize_sidecar_stem("CON").as_deref(), Some("id_CON"));
+        assert_eq!(sanitize_sidecar_stem("nul").as_deref(), Some("id_nul"));
+        assert_eq!(sanitize_sidecar_stem("...   "), None);
+
+        let emojis = "📚".repeat(40); // 40 chars * 4 bytes = 160 bytes
+        let sanitized = sanitize_sidecar_stem(&emojis).unwrap();
+        assert!(sanitized.chars().count() <= 64);
+        assert!(
+            sanitized.len() <= 128,
+            "sidecar stem byte length must be <= 128, got {}",
+            sanitized.len()
+        );
+        assert_eq!(sanitized.len(), 128);
+
+        assert_eq!(sanitize_filename(".hidden"), "hidden");
+        assert_eq!(sanitize_filename("..hidden.. "), "_hidden");
+        assert_eq!(sanitize_filename(". .hidden"), "hidden");
+        assert_eq!(sanitize_filename(".CON"), "book_CON");
+    }
+
+    #[test]
+    fn test_prepare_writable_non_symlink_handles_missing_readonly_and_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("missing.kfx");
+        prepare_writable_non_symlink(&missing).expect("missing destination must return Ok(())");
+
+        let regular = temp.path().join("readonly.kfx");
+        std::fs::write(&regular, b"KFX").unwrap();
+        set_readonly_non_symlink(&regular, true).unwrap();
+        assert!(
+            std::fs::metadata(&regular)
+                .unwrap()
+                .permissions()
+                .readonly()
+        );
+        prepare_writable_non_symlink(&regular).expect("read-only regular file must succeed");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            let mode = std::fs::metadata(&regular).unwrap().permissions().mode() & 0o777;
+            assert_ne!(mode & 0o200, 0, "owner write bit must be restored");
+
+            // 0o000 file where open() fails with EACCES still returns Ok(()) for regular non-symlinks
+            let unreadable = temp.path().join("unreadable.kfx");
+            std::fs::write(&unreadable, b"KFX").unwrap();
+            std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let res = prepare_writable_non_symlink(&unreadable);
+            let _ = std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o644));
+            res.expect("non-symlink regular file rejecting open/chmod must still allow overwrite");
+
+            let link_path = temp.path().join("symlink.kfx");
+            symlink(&regular, &link_path).unwrap();
+            let err = prepare_writable_non_symlink(&link_path).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
     }
 }

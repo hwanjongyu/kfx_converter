@@ -114,9 +114,14 @@ mod tests {
         assert_eq!(KindleSync::sanitize_asin("../../root/key"), "rootkey");
         assert_eq!(KindleSync::sanitize_asin(""), "UNKNOWN_ASIN");
 
-        // Non-ASCII Unicode characters past 64 scalar chars should not panic
+        // Non-ASCII Unicode characters past 64 scalar chars / 128 UTF-8 bytes should not panic
         let long_unicode = "가".repeat(100);
         let sanitized_asin = KindleSync::sanitize_asin(&long_unicode);
-        assert_eq!(sanitized_asin.chars().count(), 64);
+        assert!(sanitized_asin.chars().count() <= 64);
+        assert!(sanitized_asin.len() <= 128);
+        assert!(!sanitized_asin.is_empty());
+
+        let long_ascii = "A".repeat(100);
+        assert_eq!(KindleSync::sanitize_asin(&long_ascii).chars().count(), 64);
     }
 }

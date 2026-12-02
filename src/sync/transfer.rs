@@ -11,8 +11,9 @@ use super::sanitize::{
 };
 use super::types::SyncError;
 use crate::storage::{
-    ensure_dir_exists_safe, is_mtp_path, prepare_writable_non_symlink,
-    reject_symlink_ancestors_under, reject_symlink_path, set_readonly_non_symlink,
+    ensure_dir_exists_safe, is_gio_uri, is_mtp_path, prepare_writable_non_symlink,
+    reject_symlink_ancestors_under, reject_symlink_path, run_gio_info_with_timeout,
+    set_readonly_non_symlink,
 };
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -111,45 +112,73 @@ pub fn sync_to_device(
     let _sync_lock = DEVICE_SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let docs_dir = device_root.join("documents");
-    let docs_meta = match std::fs::symlink_metadata(&docs_dir) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+    if is_gio_uri(&docs_dir) {
+        match run_gio_info_with_timeout(&docs_dir, Duration::from_secs(15)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(SyncError::DeviceNotFound(docs_dir));
+            }
+            Err(e) => return Err(SyncError::GioFailed(e.to_string())),
+        }
+    } else {
+        let docs_meta = match std::fs::symlink_metadata(&docs_dir) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(SyncError::DeviceNotFound(docs_dir));
+            }
+            Err(e) => return Err(SyncError::Io(e)),
+        };
+        if docs_meta.file_type().is_symlink() {
+            return Err(SyncError::SecurityViolation(format!(
+                "Refusing symlinked documents directory: {:?}",
+                docs_dir
+            )));
+        }
+        if !docs_meta.file_type().is_dir() {
             return Err(SyncError::DeviceNotFound(docs_dir));
         }
-        Err(e) => return Err(SyncError::Io(e)),
-    };
-    if docs_meta.file_type().is_symlink() {
-        return Err(SyncError::SecurityViolation(format!(
-            "Refusing symlinked documents directory: {:?}",
-            docs_dir
-        )));
-    }
-    if !docs_meta.file_type().is_dir() {
-        return Err(SyncError::DeviceNotFound(docs_dir));
-    }
 
-    // Pre-flight check: ensure storage is not mounted read-only from previous unclean unmounts
-    #[cfg(unix)]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        if let Ok(c_path) = CString::new(docs_dir.as_os_str().as_bytes()) {
-            // SAFETY: `libc::statvfs` is a C POD struct where all-zero bits is a valid initial state.
-            let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-            // SAFETY: `c_path` is a valid NUL-terminated `CString` and `stat` is a valid output buffer.
-            if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } == 0
-                && (stat.f_flag & libc::ST_RDONLY as libc::c_ulong) != 0
+        // Pre-flight check: ensure local non-MTP storage is not mounted read-only from unclean unmounts
+        if !is_mtp_path(&docs_dir) {
+            #[cfg(unix)]
             {
-                return Err(SyncError::SecurityViolation(
-                    "Kindle storage is mounted read-only (EROFS, likely due to an unclean USB disconnect). Please reconnect the Kindle USB cable.".to_string(),
-                ));
+                use std::ffi::CString;
+                use std::os::unix::ffi::OsStrExt;
+                if let Ok(c_path) = CString::new(docs_dir.as_os_str().as_bytes()) {
+                    // SAFETY: `libc::statvfs` is a C POD struct where all-zero bits is a valid initial state.
+                    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+                    // SAFETY: `c_path` is a valid NUL-terminated `CString` and `stat` is a valid output buffer.
+                    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } == 0
+                        && (stat.f_flag & libc::ST_RDONLY as libc::c_ulong) != 0
+                    {
+                        return Err(SyncError::SecurityViolation(
+                            "Kindle storage is mounted read-only (EROFS, likely due to an unclean USB disconnect). Please reconnect the Kindle USB cable.".to_string(),
+                        ));
+                    }
+                }
+            }
+            match tempfile::Builder::new()
+                .prefix(".kfx_probe.")
+                .tempfile_in(&docs_dir)
+            {
+                Ok(_probe) => {} // auto-deleted on drop
+                Err(e) => {
+                    let is_readonly_err = matches!(
+                        e.kind(),
+                        std::io::ErrorKind::PermissionDenied
+                            | std::io::ErrorKind::ReadOnlyFilesystem
+                    );
+                    #[cfg(unix)]
+                    let is_readonly_err = is_readonly_err || e.raw_os_error() == Some(libc::EROFS);
+                    if is_readonly_err {
+                        return Err(SyncError::SecurityViolation(
+                            "Kindle storage is mounted read-only (likely due to an unclean USB disconnect). Please reconnect the Kindle USB cable.".to_string(),
+                        ));
+                    }
+                    return Err(SyncError::Io(e));
+                }
             }
         }
-    }
-    if docs_meta.permissions().readonly() {
-        return Err(SyncError::SecurityViolation(
-            "Kindle storage is mounted read-only (likely due to an unclean USB disconnect). Please reconnect the Kindle USB cable.".to_string(),
-        ));
     }
 
     let safe_title = kfx_source
@@ -268,7 +297,7 @@ pub fn sync_to_device(
     // Flush dirty OS page cache to physical storage before reporting completion,
     // preventing truncated files and Kindle .bad_file markers on USB disconnect.
     #[cfg(target_os = "linux")]
-    {
+    if !is_mtp_path(device_root) {
         use std::os::unix::io::AsRawFd;
         if let Ok(root_file) = std::fs::File::open(device_root) {
             // SAFETY: `root_file` is an open `File` whose raw fd remains valid for the `syncfs` call.
@@ -279,10 +308,10 @@ pub fn sync_to_device(
         }
     }
     #[cfg(all(unix, not(target_os = "linux")))]
-    // SAFETY: `libc::sync` takes no arguments and flushes kernel buffers without pointer access.
-    unsafe {
-        libc::sync()
-    };
+    if !is_mtp_path(device_root) {
+        // SAFETY: `libc::sync` takes no arguments and flushes kernel buffers without pointer access.
+        unsafe { libc::sync() };
+    }
 
     // Final settle delay to ensure all FAT directory transactions are safely buffered
     std::thread::sleep(std::time::Duration::from_millis(200));

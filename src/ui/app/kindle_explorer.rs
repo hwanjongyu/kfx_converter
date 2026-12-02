@@ -401,7 +401,7 @@ impl KindleStudio {
                 cx,
             ))
             // Action spacer
-            .child(div().w(px(32.0)).flex_shrink_0())
+            .child(div().w(px(68.0)).flex_shrink_0())
             // Scrollbar spacer (14px)
             .child(div().w(px(14.0)).flex_shrink_0())
     }
@@ -518,7 +518,7 @@ impl KindleStudio {
                     // 6. Delete Action Button
                     .child(
                         div()
-                            .w(px(32.0))
+                            .w(px(68.0))
                             .flex_shrink_0()
                             .flex()
                             .justify_end()

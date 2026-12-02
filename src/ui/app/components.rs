@@ -229,9 +229,12 @@ impl KindleStudio {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let handle_for_down = scroll_handle.clone();
-        let handle_for_move = scroll_handle.clone();
         let handle_for_paint = scroll_handle.clone();
-        let is_hovered = self.hovered_scrollbar == Some(id_prefix);
+        let is_hovered = self.hovered_scrollbar == Some(id_prefix)
+            || self
+                .dragging_scrollbar
+                .as_ref()
+                .is_some_and(|(id, ..)| *id == id_prefix);
 
         let track_id = ElementId::Name(format!("{}_scrollbar_track", id_prefix).into());
 
@@ -256,7 +259,9 @@ impl KindleStudio {
             }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |_this, ev: &MouseDownEvent, _, cx| {
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    this.dragging_scrollbar =
+                        Some((id_prefix, handle_for_down.clone(), item_count, item_height));
                     if apply_scrollbar_pointer_y(
                         &handle_for_down,
                         ev.position.y,
@@ -267,18 +272,6 @@ impl KindleStudio {
                     }
                 }),
             )
-            .on_mouse_move(cx.listener(move |_this, ev: &MouseMoveEvent, _, cx| {
-                if ev.dragging()
-                    && apply_scrollbar_pointer_y(
-                        &handle_for_move,
-                        ev.position.y,
-                        item_count,
-                        item_height,
-                    )
-                {
-                    cx.notify();
-                }
-            }))
             .child(
                 canvas(
                     |_, _, _| (),
