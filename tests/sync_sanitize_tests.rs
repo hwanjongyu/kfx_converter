@@ -161,6 +161,7 @@ fn test_sync_to_device_missing_documents_dir_returns_error() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn test_sync_to_device_read_only_mount_detection() {
     let temp = common::temp_dir();
@@ -206,6 +207,45 @@ fn test_sync_to_device_read_only_mount_detection() {
             other
         ),
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn test_sync_to_device_windows_readonly_dir_attr_does_not_block() {
+    let temp = common::temp_dir();
+    let docs_dir = temp.path().join("documents");
+    fs::create_dir_all(&docs_dir).unwrap();
+
+    let kfx_file = temp.path().join("test_book.kfx");
+    std::fs::write(&kfx_file, b"DUMMY_KFX").unwrap();
+
+    // Setting FILE_ATTRIBUTE_READONLY on a Windows directory must NOT block sync_to_device.
+    let mut perms = fs::metadata(&docs_dir).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&docs_dir, perms).unwrap();
+
+    let res = KindleSync::sync_to_device(
+        temp.path(),
+        &kfx_file,
+        "Test Book",
+        "B00TESTASIN",
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let mut restore_perms = fs::metadata(&docs_dir).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    restore_perms.set_readonly(false);
+    let _ = fs::set_permissions(&docs_dir, restore_perms);
+
+    assert!(
+        res.is_ok(),
+        "FILE_ATTRIBUTE_READONLY on Windows docs_dir must not falsely block sync: {:?}",
+        res
+    );
 }
 
 #[test]
@@ -270,5 +310,47 @@ fn test_sync_scan_device_files_and_safe_delete() {
     assert!(
         delete_err.is_err(),
         "Must reject deletion outside allowed root"
+    );
+}
+
+#[test]
+fn test_delete_book_file_safe_removes_readonly_kfx_and_sdr_files() {
+    let temp = common::temp_dir();
+    let docs_dir = temp.path().join("documents");
+    fs::create_dir_all(&docs_dir).unwrap();
+
+    let book_kfx = docs_dir.join("ReadOnlyBook.kfx");
+    let book_part = docs_dir.join("ReadOnlyBook.kfx.part");
+    let book_sdr = docs_dir.join("ReadOnlyBook.sdr");
+    let nested_sdr_dir = book_sdr.join("sub");
+    fs::create_dir_all(&nested_sdr_dir).unwrap();
+
+    fs::write(&book_kfx, b"KFX_RO").unwrap();
+    fs::write(&book_part, b"PART_RO").unwrap();
+    let cover_jpg = book_sdr.join("cover.jpg");
+    let nested_file = nested_sdr_dir.join("thumb.jpg");
+    fs::write(&cover_jpg, b"COVER_RO").unwrap();
+    fs::write(&nested_file, b"THUMB_RO").unwrap();
+
+    for p in [&book_kfx, &book_part, &cover_jpg, &nested_file] {
+        let mut perms = fs::metadata(p).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(p, perms).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        let mut dir_perms = fs::metadata(&nested_sdr_dir).unwrap().permissions();
+        dir_perms.set_readonly(true);
+        fs::set_permissions(&nested_sdr_dir, dir_perms).unwrap();
+    }
+
+    KindleSync::delete_book_file_safe(Some(&docs_dir), &book_kfx)
+        .expect("Safe delete must clear read-only attributes and remove .kfx, .part, and .sdr");
+
+    assert!(!book_kfx.exists(), "Read-only .kfx file must be deleted");
+    assert!(!book_part.exists(), "Read-only .part file must be deleted");
+    assert!(
+        !book_sdr.exists(),
+        "Companion .sdr directory with read-only files must be deleted"
     );
 }

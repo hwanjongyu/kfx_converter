@@ -142,16 +142,18 @@ pub fn format_task_error(context: &str, err: &str) -> String {
     }
 }
 
-/// Strips Windows verbatim `\\?\` drive-letter prefixes (e.g. `\\?\C:\...` -> `C:\...`)
-/// while preserving `\\?\UNC\...` network paths unchanged.
+/// Strips Windows verbatim `\\?\` prefixes (`\\?\UNC\server\share` -> `\\server\share`
+/// and `\\?\C:\...` -> `C:\...`).
 #[cfg(any(windows, test))]
 fn strip_windows_extended_prefix(canon: PathBuf) -> PathBuf {
-    let stripped = canon
-        .to_string_lossy()
-        .strip_prefix(r"\\?\")
-        .filter(|s| !s.starts_with("UNC\\"))
-        .map(PathBuf::from);
-    stripped.unwrap_or(canon)
+    let raw = canon.to_string_lossy();
+    if let Some(unc_tail) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{}", unc_tail))
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        canon
+    }
 }
 
 /// Resolves and validates an output folder target for launching the OS file manager.
@@ -438,6 +440,12 @@ pub enum TaskStatus {
     Failed(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskOrigin {
+    Batch(u64),
+    Drop,
+}
+
 #[derive(Debug, Clone)]
 pub struct ConversionTask {
     pub id: u64,
@@ -446,6 +454,7 @@ pub struct ConversionTask {
     pub status: TaskStatus,
     pub progress: f32, // 0.0 to 1.0
     pub word_wise: bool,
+    pub origin: TaskOrigin,
 }
 
 pub type KindleFile = kfx_converter::KindleBookFile;
@@ -1682,6 +1691,7 @@ mod tests {
                 status: TaskStatus::Converting,
                 progress: 0.3,
                 word_wise: true,
+                origin: TaskOrigin::Batch(1),
             },
             ConversionTask {
                 id: 2,
@@ -1690,6 +1700,7 @@ mod tests {
                 status: TaskStatus::Queued,
                 progress: 0.0,
                 word_wise: true,
+                origin: TaskOrigin::Batch(1),
             },
         ];
         let mut items = vec![
@@ -1928,6 +1939,7 @@ mod tests {
                 status: TaskStatus::Converting,
                 progress: 0.5,
                 word_wise: true,
+                origin: TaskOrigin::Batch(1),
             },
             ConversionTask {
                 id: 2,
@@ -1936,6 +1948,7 @@ mod tests {
                 status: TaskStatus::Converting,
                 progress: 0.5,
                 word_wise: true,
+                origin: TaskOrigin::Batch(1),
             },
         ];
         let mut items = vec![
@@ -2054,6 +2067,7 @@ mod tests {
             status: TaskStatus::Syncing,
             progress: 0.9,
             word_wise: true,
+            origin: TaskOrigin::Drop,
         }];
         let mut items = vec![LocalEpubItem {
             id: 1,
@@ -2206,14 +2220,14 @@ mod tests {
     }
 
     #[test]
-    fn test_strip_windows_extended_prefix() {
+    fn test_strip_windows_extended_prefix_handles_unc_and_drive_paths() {
         assert_eq!(
             strip_windows_extended_prefix(PathBuf::from(r"\\?\C:\Users\Books")),
             PathBuf::from(r"C:\Users\Books")
         );
         assert_eq!(
             strip_windows_extended_prefix(PathBuf::from(r"\\?\UNC\server\share\Books")),
-            PathBuf::from(r"\\?\UNC\server\share\Books")
+            PathBuf::from(r"\\server\share\Books")
         );
         assert_eq!(
             strip_windows_extended_prefix(PathBuf::from(r"C:\Users\Books")),

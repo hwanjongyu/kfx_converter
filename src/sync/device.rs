@@ -104,18 +104,27 @@ fn flush_device_root_syncfs(root: &Path) -> Result<(), SyncError> {
     // filesystem instead of forcing a global host-wide sync across all drives.
     #[cfg(target_os = "linux")]
     {
+        if crate::storage::is_mtp_path(root) {
+            eprintln!(
+                "Warning: skipping syncfs for MTP/GVFS device {:?}; continuing with unmount.",
+                root
+            );
+            return Ok(());
+        }
         use std::os::unix::io::AsRawFd;
         if let Ok(file) = std::fs::File::open(root) {
             // SAFETY: `file` is an open `File` whose raw fd remains valid for the `syncfs` call.
             let ret = unsafe { libc::syncfs(file.as_raw_fd()) };
             if ret != 0 {
                 let err = std::io::Error::last_os_error();
+                let raw_err = err.raw_os_error();
                 if matches!(
-                    err.raw_os_error(),
-                    Some(libc::EINVAL | libc::ENOTSUP | libc::ENOSYS)
-                ) {
+                    raw_err,
+                    Some(libc::EINVAL | libc::ENOTSUP | libc::ENOSYS | libc::EIO)
+                ) || raw_err == Some(libc::EOPNOTSUPP)
+                {
                     eprintln!(
-                        "Warning: syncfs unsupported on {:?} ({}); continuing with unmount.",
+                        "Warning: syncfs unsupported/failed on {:?} ({}); continuing with unmount.",
                         root, err
                     );
                 } else {
@@ -303,6 +312,10 @@ const FSCTL_UNLOCK_VOLUME: u32 = 0x0009_001C;
 const FSCTL_DISMOUNT_VOLUME: u32 = 0x0009_0020;
 #[cfg(windows)]
 const IOCTL_STORAGE_EJECT_MEDIA: u32 = 0x002D_4808;
+#[cfg(windows)]
+const ERROR_INVALID_FUNCTION: u32 = 1;
+#[cfg(windows)]
+const ERROR_NOT_SUPPORTED: u32 = 50;
 
 #[cfg(windows)]
 #[link(name = "kernel32")]
@@ -479,7 +492,40 @@ fn windows_eject_volume(root: &Path) -> Result<(), SyncError> {
     ioctl_no_buf(FSCTL_LOCK_VOLUME, "FSCTL_LOCK_VOLUME")?;
     guard.locked = true;
     ioctl_no_buf(FSCTL_DISMOUNT_VOLUME, "FSCTL_DISMOUNT_VOLUME")?;
-    ioctl_no_buf(IOCTL_STORAGE_EJECT_MEDIA, "IOCTL_STORAGE_EJECT_MEDIA")?;
+    let mut eject_bytes: u32 = 0;
+    // SAFETY: `guard.handle` is a valid open volume handle; null buffers with zero size
+    // match the Win32 `IOCTL_STORAGE_EJECT_MEDIA` contract.
+    let eject_ok = unsafe {
+        DeviceIoControl(
+            guard.handle,
+            IOCTL_STORAGE_EJECT_MEDIA,
+            core::ptr::null(),
+            0,
+            core::ptr::null_mut(),
+            0,
+            &mut eject_bytes,
+            core::ptr::null_mut(),
+        )
+    };
+    if eject_ok == 0 {
+        // SAFETY: `GetLastError` reads thread-local Win32 error state with no pointer arguments.
+        let code = unsafe { GetLastError() };
+        if code == ERROR_INVALID_FUNCTION || code == ERROR_NOT_SUPPORTED {
+            eprintln!(
+                "Warning: volume {} flushed & dismounted, hardware media eject unsupported (Win32 error {}); safe to remove.",
+                volume_path, code
+            );
+        } else {
+            let os_err = std::io::Error::from_raw_os_error(code as i32);
+            return Err(SyncError::Io(std::io::Error::new(
+                os_err.kind(),
+                format!(
+                    "IOCTL_STORAGE_EJECT_MEDIA failed for {} after dismount (Win32 error {}: {})",
+                    volume_path, code, os_err
+                ),
+            )));
+        }
+    }
 
     let _ = ioctl_no_buf(FSCTL_UNLOCK_VOLUME, "FSCTL_UNLOCK_VOLUME");
     guard.locked = false;
@@ -814,6 +860,64 @@ pub(crate) fn is_mounted_kindle_root(path: &Path) -> bool {
     }
 }
 
+/// Scans a GVFS mount directory (`gvfs_dir`, e.g. `/run/user/$UID/gvfs`) for a validated
+/// MTP Kindle mount, skipping screen-locked mounts without a `documents` directory.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn detect_gvfs_mtp_kindle_in_dir(
+    gvfs_dir: &Path,
+    usb_kindle_present: bool,
+) -> Option<KindleDeviceInfo> {
+    if !gvfs_dir.is_dir() {
+        return None;
+    }
+    let mut entries: Vec<_> = std::fs::read_dir(gvfs_dir).ok()?.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let entry_path = entry.path();
+        if std::fs::symlink_metadata(&entry_path)
+            .map(|m| m.file_type().is_symlink() || !m.is_dir())
+            .unwrap_or(true)
+        {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("mtp:") {
+            continue;
+        }
+
+        let internal = entry_path.join("Internal Storage");
+        let root = if internal.is_dir() {
+            internal
+        } else {
+            entry_path
+        };
+        let doc_path = root.join("documents");
+        if !doc_path.is_dir() {
+            continue;
+        }
+
+        let has_kindle_system = root.join("system").is_dir() || root.join(".system").is_dir();
+        let is_usb_bus_mtp =
+            name.starts_with("mtp:host=") && (name.contains("%5Busb") || name.contains("usb:"));
+        if is_kindle_name(&name) || (is_usb_bus_mtp && usb_kindle_present) || has_kindle_system {
+            return Some(build_device_info(root, doc_path, &name));
+        }
+    }
+    None
+}
+
+/// Extracts the GVFS MTP mount root from `root` (stripping trailing `Internal Storage`
+/// component without lossy UTF-8 string slicing).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn extract_mtp_mount_root(root: &Path) -> &Path {
+    if root.file_name() == Some(std::ffi::OsStr::new("Internal Storage")) {
+        root.parent().unwrap_or(root)
+    } else {
+        root
+    }
+}
+
 /// Detects connected Kindle root directory and metadata (GVFS MTP or USB UMS mount).
 pub fn detect_device_info() -> Option<KindleDeviceInfo> {
     let env_override = std::env::var_os("KINDLE_ROOT")
@@ -852,22 +956,9 @@ pub(crate) fn detect_device_info_with_override(
         // SAFETY: `libc::getuid` is a pure POSIX query with no arguments or pointer dereferences.
         let uid = unsafe { libc::getuid() };
         let gvfs_dir = PathBuf::from(format!("/run/user/{}/gvfs", uid));
-        if gvfs_dir.is_dir()
-            && let Ok(entries) = std::fs::read_dir(&gvfs_dir)
-        {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if is_kindle_name(&name) {
-                    let internal = entry.path().join("Internal Storage");
-                    let root = if internal.is_dir() {
-                        internal
-                    } else {
-                        entry.path()
-                    };
-                    let doc_path = root.join("documents");
-                    return Some(build_device_info(root, doc_path, &name));
-                }
-            }
+        let usb_kindle_present = probe_unmounted_usb_kindle().is_some();
+        if let Some(info) = detect_gvfs_mtp_kindle_in_dir(&gvfs_dir, usb_kindle_present) {
+            return Some(info);
         }
     }
 
@@ -1073,13 +1164,8 @@ pub fn eject_device(root: &Path) -> Result<(), SyncError> {
         // 2. Unmount cleanly depending on host OS and mount type
         #[cfg(target_os = "linux")]
         {
-            let root_str = root.to_string_lossy();
             if crate::storage::is_mtp_path(root) {
-                let mtp_mount = if let Some(idx) = root_str.find("/Internal Storage") {
-                    Path::new(&root_str[..idx])
-                } else {
-                    root
-                };
+                let mtp_mount = extract_mtp_mount_root(root);
                 let cmd = build_linux_gio_unmount_command(mtp_mount);
                 run_eject_command("gio mount -u", cmd).map_err(|err| {
                     SyncError::GioFailed(format!(
@@ -1845,5 +1931,54 @@ mod tests {
             !is_mounted_kindle_root(&fake_kindle),
             "Plain local directory on the same filesystem must not be detected as mounted Kindle"
         );
+    }
+
+    #[test]
+    fn test_gvfs_mtp_usb_bus_name_matching_and_locked_mount_filtering() {
+        let temp = tempfile::tempdir().unwrap();
+        let gvfs = temp.path().join("gvfs");
+        std::fs::create_dir_all(&gvfs).unwrap();
+
+        // 1. Locked Kindle mount (no Internal Storage/documents) must be filtered out
+        let locked_mount = gvfs.join("mtp:host=Amazon_Kindle_Locked");
+        std::fs::create_dir_all(&locked_mount).unwrap();
+        assert!(
+            detect_gvfs_mtp_kindle_in_dir(&gvfs, true).is_none(),
+            "Screen-locked empty GVFS mount without documents/ must be skipped"
+        );
+
+        // 2. USB-bus encoded MTP mount with Internal Storage/documents must match when usb_kindle_present=true
+        let usb_mount = gvfs.join("mtp:host=%5Busb%3A001%2C004%5D");
+        let docs = usb_mount.join("Internal Storage").join("documents");
+        std::fs::create_dir_all(&docs).unwrap();
+        assert!(
+            detect_gvfs_mtp_kindle_in_dir(&gvfs, false).is_none(),
+            "Generic USB-bus MTP mount without system/ or USB VID 1949 must not false-match"
+        );
+        let info = detect_gvfs_mtp_kindle_in_dir(&gvfs, true)
+            .expect("USB-bus MTP mount with documents/ and USB Kindle present must match");
+        assert_eq!(info.root, usb_mount.join("Internal Storage"));
+        assert_eq!(info.documents_dir, docs);
+
+        // 3. Layout with system/ also matches even when usb_kindle_present=false
+        std::fs::create_dir_all(usb_mount.join("Internal Storage").join("system")).unwrap();
+        let info_layout = detect_gvfs_mtp_kindle_in_dir(&gvfs, false)
+            .expect("GVFS MTP mount with documents/ + system/ layout must match");
+        assert_eq!(info_layout.documents_dir, docs);
+    }
+
+    #[test]
+    fn test_mtp_mount_root_extraction_non_utf8_safe() {
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let raw = b"/run/user/1000/gvfs/mtp:host=\xFF\xFE/Internal Storage";
+            let path = Path::new(OsStr::from_bytes(raw));
+            let expected = Path::new(OsStr::from_bytes(b"/run/user/1000/gvfs/mtp:host=\xFF\xFE"));
+            assert_eq!(extract_mtp_mount_root(path), expected);
+        }
+        let plain = Path::new("/run/user/1000/gvfs/mtp:host=Kindle");
+        assert_eq!(extract_mtp_mount_root(plain), plain);
     }
 }

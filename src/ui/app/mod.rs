@@ -11,7 +11,7 @@ mod header;
 mod kindle_explorer;
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -89,9 +89,12 @@ pub struct KindleStudio {
     pub(super) batch_queue: Option<BatchQueue>,
     pub(super) drop_queue: Arc<Mutex<VecDeque<DropJob>>>,
     pub(super) drop_active_workers: usize,
+    pub(super) active_conversion_paths: HashSet<PathBuf>,
     pub(super) scan_cancel_token: Option<Arc<AtomicBool>>,
     pub(super) device_refresh_generation: u64,
+    pub(super) active_refresh_generation: Option<u64>,
     pub(super) device_refresh_in_flight: bool,
+    pub(super) pending_manual_refresh: bool,
     pub(super) last_device_refresh_at: Option<Instant>,
     pub(super) eject_in_progress: bool,
     pub(super) delete_in_progress: bool,
@@ -106,6 +109,7 @@ pub struct KindleStudio {
     pub(super) folder_view_cache: RefCell<Option<CachedIndexView>>,
     pub(super) explorer_view_cache: RefCell<Option<CachedIndexView>>,
     pub(super) hovered_scrollbar: Option<&'static str>,
+    pub(super) dragging_scrollbar: Option<(&'static str, UniformListScrollHandle, usize, Pixels)>,
 }
 
 impl KindleStudio {
@@ -128,9 +132,12 @@ impl KindleStudio {
             batch_queue: None,
             drop_queue: Arc::new(Mutex::new(VecDeque::new())),
             drop_active_workers: 0,
+            active_conversion_paths: HashSet::new(),
             scan_cancel_token: None,
             device_refresh_generation: 0,
+            active_refresh_generation: None,
             device_refresh_in_flight: false,
+            pending_manual_refresh: false,
             last_device_refresh_at: None,
             eject_in_progress: false,
             delete_in_progress: false,
@@ -145,6 +152,7 @@ impl KindleStudio {
             folder_view_cache: RefCell::new(None),
             explorer_view_cache: RefCell::new(None),
             hovered_scrollbar: None,
+            dragging_scrollbar: None,
         }
     }
 
@@ -299,13 +307,63 @@ impl KindleStudio {
     }
 }
 
+impl Drop for KindleStudio {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.drop_queue.lock() {
+            guard.clear();
+        }
+        if let Some(ref queue) = self.batch_queue
+            && let Ok(mut guard) = queue.lock()
+        {
+            guard.clear();
+        }
+        if let Some(ref token) = self.batch_cancel_token {
+            token.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
 impl Render for KindleStudio {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .id("kindle_studio_root")
             .flex()
             .flex_col()
             .size_full()
             .bg(Theme::bg_root())
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if let Some((_, ref handle, item_count, item_height)) = this.dragging_scrollbar {
+                    if ev.dragging() {
+                        if components::apply_scrollbar_pointer_y(
+                            handle,
+                            ev.position.y,
+                            item_count,
+                            item_height,
+                        ) {
+                            cx.notify();
+                        }
+                    } else {
+                        this.dragging_scrollbar = None;
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if this.dragging_scrollbar.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if this.dragging_scrollbar.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
             .child(self.render_header(cx))
             .child(self.render_tabs(cx))
             .child(

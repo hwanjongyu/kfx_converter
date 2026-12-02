@@ -8,7 +8,7 @@ use super::{BatchQueue, DropJob, KindleStudio};
 use crate::state::{
     BatchProgressState, ConversionOutcome, ConversionResult, ConversionSettings, ConversionTask,
     DeviceStatus, EpubSortField, KindleFile, LocalEpubItem, LocalEpubStatus, ScanProgressState,
-    SortDirection, StudioTab, TaskStatus, apply_conversion_outcome_to_state,
+    SortDirection, StudioTab, TaskOrigin, TaskStatus, apply_conversion_outcome_to_state,
     collect_incoming_epub_paths, convert_epub_file, delete_device_file, detect_kindle_device,
     eject_kindle_device, format_file_size, format_task_error, load_device_files,
     resolve_output_folder_target, scan_local_epub_directory_with_progress,
@@ -89,6 +89,197 @@ impl Drop for ProgressDoneGuard {
     }
 }
 
+pub(super) fn normalize_conversion_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+struct BatchWorkerGuard {
+    entity: WeakEntity<KindleStudio>,
+    generation: u64,
+    cx: AsyncApp,
+    armed: bool,
+}
+
+impl BatchWorkerGuard {
+    fn new(entity: WeakEntity<KindleStudio>, generation: u64, cx: AsyncApp) -> Self {
+        Self {
+            entity,
+            generation,
+            cx,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for BatchWorkerGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let generation = self.generation;
+        let _ = self.entity.update(&mut self.cx, |this, cx| {
+            this.finish_batch_worker(generation, cx);
+        });
+    }
+}
+
+struct DropWorkerGuard {
+    entity: WeakEntity<KindleStudio>,
+    cx: AsyncApp,
+    armed: bool,
+}
+
+impl DropWorkerGuard {
+    fn new(entity: WeakEntity<KindleStudio>, cx: AsyncApp) -> Self {
+        Self {
+            entity,
+            cx,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DropWorkerGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let _ = self.entity.update(&mut self.cx, |this, cx| {
+            this.finish_drop_worker(cx);
+        });
+    }
+}
+
+struct ActiveTaskGuard {
+    entity: WeakEntity<KindleStudio>,
+    generation: u64,
+    task_id: u64,
+    path: PathBuf,
+    cx: AsyncApp,
+    armed: bool,
+}
+
+impl ActiveTaskGuard {
+    fn new(
+        entity: WeakEntity<KindleStudio>,
+        generation: u64,
+        task_id: u64,
+        path: PathBuf,
+        cx: AsyncApp,
+    ) -> Self {
+        Self {
+            entity,
+            generation,
+            task_id,
+            path,
+            cx,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ActiveTaskGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let generation = self.generation;
+        let task_id = self.task_id;
+        let path = self.path.clone();
+        let _ = self.entity.update(&mut self.cx, |this, cx| {
+            this.finish_active_batch_task(
+                generation,
+                task_id,
+                &path,
+                ConversionOutcome::Cancelled,
+                cx,
+            );
+        });
+    }
+}
+
+struct DropJobGuard {
+    entity: WeakEntity<KindleStudio>,
+    task_id: u64,
+    path: PathBuf,
+    cx: AsyncApp,
+    armed: bool,
+}
+
+impl DropJobGuard {
+    fn new(entity: WeakEntity<KindleStudio>, task_id: u64, path: PathBuf, cx: AsyncApp) -> Self {
+        Self {
+            entity,
+            task_id,
+            path,
+            cx,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DropJobGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let task_id = self.task_id;
+        let path = self.path.clone();
+        let _ = self.entity.update(&mut self.cx, |this, cx| {
+            this.apply_conversion_outcome(task_id, &path, None, ConversionOutcome::Cancelled);
+            cx.notify();
+        });
+    }
+}
+
+struct DeleteGuard {
+    entity: WeakEntity<KindleStudio>,
+    cx: AsyncApp,
+    armed: bool,
+}
+
+impl DeleteGuard {
+    fn new(entity: WeakEntity<KindleStudio>, cx: AsyncApp) -> Self {
+        Self {
+            entity,
+            cx,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DeleteGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let _ = self.entity.update(&mut self.cx, |this, cx| {
+            this.delete_in_progress = false;
+            cx.notify();
+        });
+    }
+}
+
 pub(super) fn should_continue_scan_poll(
     update_ok: bool,
     generation_matches: bool,
@@ -162,6 +353,8 @@ pub(super) fn build_file_manager_command(dir: &Path) -> Result<std::process::Com
 }
 
 fn spawn_file_manager(dir: &Path) -> Result<(), String> {
+    use std::process::Stdio;
+
     if !dir.is_dir() {
         return Err(format!(
             "Refusing to open non-directory path '{}'.",
@@ -169,9 +362,16 @@ fn spawn_file_manager(dir: &Path) -> Result<(), String> {
         ));
     }
     let mut cmd = build_file_manager_command(dir)?;
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|e| format!("Failed to open output folder '{}': {}", dir.display(), e))
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to open output folder '{}': {}", dir.display(), e))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 impl KindleStudio {
@@ -339,8 +539,15 @@ impl KindleStudio {
         batch_generation: Option<u64>,
         outcome: ConversionOutcome,
     ) {
+        if !target_path.as_os_str().is_empty() {
+            self.active_conversion_paths
+                .remove(&normalize_conversion_path(target_path));
+        }
         if let ConversionOutcome::Finished(ref r) = outcome {
             self.last_output_path = Some(r.output_path.clone());
+            if r.synced_to_device {
+                self.device_refresh_generation = self.device_refresh_generation.wrapping_add(1);
+            }
         }
         let bp_opt = match batch_generation {
             Some(batch_gen) if batch_gen == self.batch_generation => {
@@ -445,16 +652,27 @@ impl KindleStudio {
         self.refresh_device_internal(true, cx);
     }
 
-    pub(super) fn refresh_device_internal(&mut self, clear_status: bool, cx: &mut Context<Self>) {
+    pub(super) fn try_begin_refresh_state(&mut self, clear_status: bool) -> Option<u64> {
         if self.eject_in_progress {
-            return;
+            return None;
         }
-        if !clear_status && self.device_refresh_in_flight {
-            return;
+        if self.device_refresh_in_flight {
+            if clear_status {
+                self.pending_manual_refresh = true;
+            }
+            return None;
         }
         self.device_refresh_generation = self.device_refresh_generation.wrapping_add(1);
         let generation = self.device_refresh_generation;
         self.device_refresh_in_flight = true;
+        self.active_refresh_generation = Some(generation);
+        Some(generation)
+    }
+
+    pub(super) fn refresh_device_internal(&mut self, clear_status: bool, cx: &mut Context<Self>) {
+        let Some(generation) = self.try_begin_refresh_state(clear_status) else {
+            return;
+        };
 
         cx.spawn(async move |this, cx| {
             let (device, files) = cx
@@ -467,8 +685,17 @@ impl KindleStudio {
                 .await;
 
             this.update(cx, |this, cx| {
+                let was_active_task = this.active_refresh_generation == Some(generation);
+                if was_active_task {
+                    this.active_refresh_generation = None;
+                    this.device_refresh_in_flight = false;
+                }
                 if this.apply_device_refresh_result(generation, device, files, clear_status) {
                     cx.notify();
+                }
+                if was_active_task && !this.eject_in_progress && this.pending_manual_refresh {
+                    this.pending_manual_refresh = false;
+                    this.refresh_device_internal(true, cx);
                 }
             })
             .ok();
@@ -493,7 +720,9 @@ impl KindleStudio {
         self.eject_in_progress = true;
         self.confirm_delete_file = None;
         self.device_refresh_generation = self.device_refresh_generation.wrapping_add(1);
+        self.active_refresh_generation = None;
         self.device_refresh_in_flight = false;
+        self.pending_manual_refresh = false;
         self.status_message = Some(("Ejecting Kindle device...".into(), false));
         Ok(device)
     }
@@ -587,6 +816,59 @@ impl KindleStudio {
         Ok((file, allowed_root))
     }
 
+    pub(super) fn apply_device_delete_success(
+        &mut self,
+        target_path: &Path,
+        display_name: &str,
+        new_device: DeviceStatus,
+    ) {
+        self.device_refresh_generation = self.device_refresh_generation.wrapping_add(1);
+        self.files.retain(|f| f.full_path != target_path);
+        self.mark_files_dirty();
+
+        if let Some(deleted_stem) = target_path.file_stem().and_then(|s| s.to_str()) {
+            let deleted_stem_lower = deleted_stem.to_lowercase();
+            let deleted_sanitized_lower =
+                kfx_converter::KindleSync::sanitize_filename(deleted_stem).to_lowercase();
+            let mut folder_changed = false;
+            for item in &mut self.folder_state.items {
+                if item.status != LocalEpubStatus::OnDevice {
+                    continue;
+                }
+                let raw_stem = item.path.file_stem().unwrap_or_default().to_string_lossy();
+                let raw_stem_lower = raw_stem.to_lowercase();
+                let sanitized_stem_lower =
+                    kfx_converter::KindleSync::sanitize_filename(&raw_stem).to_lowercase();
+                let sanitized_title_lower =
+                    kfx_converter::KindleSync::sanitize_filename(&item.title).to_lowercase();
+                let matches = raw_stem_lower == deleted_stem_lower
+                    || sanitized_stem_lower == deleted_stem_lower
+                    || sanitized_title_lower == deleted_stem_lower
+                    || sanitized_stem_lower == deleted_sanitized_lower;
+                if matches {
+                    item.status = if item.path.with_extension("kfx").exists() {
+                        LocalEpubStatus::ConvertedLocal
+                    } else {
+                        LocalEpubStatus::Unconverted
+                    };
+                    folder_changed = true;
+                }
+            }
+            if folder_changed {
+                self.mark_folder_items_dirty();
+            }
+        }
+
+        self.status_message = Some((format!("'{}' book and cache deleted.", display_name), false));
+        if !self.eject_in_progress {
+            if !new_device.connected {
+                self.files.clear();
+                self.mark_files_dirty();
+            }
+            self.device = new_device;
+        }
+    }
+
     pub fn delete_file(&mut self, full_path: &Path, cx: &mut Context<Self>) {
         let (file, allowed_root) = match self.try_begin_delete_file(full_path) {
             Ok(pair) => pair,
@@ -602,6 +884,7 @@ impl KindleStudio {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
+            let mut delete_guard = DeleteGuard::new(this.clone(), cx.clone());
             let (del_res, new_device) = cx
                 .background_executor()
                 .spawn(async move {
@@ -611,17 +894,12 @@ impl KindleStudio {
                 })
                 .await;
 
+            delete_guard.disarm();
             this.update(cx, |this, cx| {
                 this.delete_in_progress = false;
                 match del_res {
                     Ok(_) => {
-                        this.files.retain(|f| f.full_path != target_path);
-                        this.mark_files_dirty();
-                        this.status_message =
-                            Some((format!("'{}' book and cache deleted.", display_name), false));
-                        if !this.eject_in_progress && new_device.connected {
-                            this.device = new_device;
-                        }
+                        this.apply_device_delete_success(&target_path, &display_name, new_device);
                     }
                     Err(err) => {
                         this.status_message = Some((format_task_error("Delete", &err), true));
@@ -634,7 +912,18 @@ impl KindleStudio {
         .detach();
     }
 
+    pub(super) fn try_set_selected_folder(&mut self, folder: PathBuf) -> Result<(), String> {
+        self.can_start_folder_rescan()?;
+        self.folder_state.current_folder = Some(folder);
+        Ok(())
+    }
+
     pub fn select_folder(&mut self, cx: &mut Context<Self>) {
+        if let Err(msg) = self.can_start_folder_rescan() {
+            self.status_message = Some((msg, true));
+            cx.notify();
+            return;
+        }
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -647,7 +936,11 @@ impl KindleStudio {
                 && let Some(folder) = paths.into_iter().next()
             {
                 this.update(cx, |this, cx| {
-                    this.folder_state.current_folder = Some(folder);
+                    if let Err(msg) = this.try_set_selected_folder(folder) {
+                        this.status_message = Some((msg, true));
+                        cx.notify();
+                        return;
+                    }
                     this.rescan_folder(cx);
                 })
                 .ok();
@@ -837,6 +1130,41 @@ impl KindleStudio {
         cx.notify();
     }
 
+    pub(super) fn finish_batch_worker(&mut self, generation: u64, cx: &mut Context<Self>) {
+        if self.batch_generation == generation {
+            self.batch_active_workers = self.batch_active_workers.saturating_sub(1);
+            if self.batch_active_workers == 0 {
+                self.batch_cancel_token = None;
+                self.batch_queue = None;
+            }
+            self.maybe_wake_drop_workers(cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn finish_active_batch_task(
+        &mut self,
+        generation: u64,
+        task_id: u64,
+        path: &Path,
+        outcome: ConversionOutcome,
+        cx: &mut Context<Self>,
+    ) {
+        if self.batch_generation == generation
+            && let Some(ref mut bp) = self.folder_state.batch_progress
+        {
+            bp.active_tasks = bp.active_tasks.saturating_sub(1);
+        }
+        self.apply_conversion_outcome(task_id, path, Some(generation), outcome);
+        cx.notify();
+    }
+
+    pub(super) fn finish_drop_worker(&mut self, cx: &mut Context<Self>) {
+        self.drop_active_workers = self.drop_active_workers.saturating_sub(1);
+        self.maybe_wake_drop_workers(cx);
+        cx.notify();
+    }
+
     pub(super) fn cancel_batch_state(&mut self) {
         if let Some(ref token) = self.batch_cancel_token {
             token.store(true, Ordering::SeqCst);
@@ -862,17 +1190,10 @@ impl KindleStudio {
             );
         }
 
-        let drop_task_ids: std::collections::HashSet<u64> = {
-            let guard = match self.drop_queue.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            guard.iter().map(|j| j.task_id).collect()
-        };
         let remaining_queued_ids: Vec<u64> = self
             .tasks
             .iter()
-            .filter(|t| t.status == TaskStatus::Queued && !drop_task_ids.contains(&t.id))
+            .filter(|t| t.status == TaskStatus::Queued && t.origin == TaskOrigin::Batch(active_gen))
             .map(|t| t.id)
             .collect();
         for task_id in remaining_queued_ids {
@@ -937,6 +1258,25 @@ impl KindleStudio {
             return Err("Please select books to convert first.".into());
         }
 
+        let mut accepted_items: Vec<(PathBuf, PathBuf, String)> =
+            Vec::with_capacity(selected_items.len());
+        let mut skipped_duplicates = 0usize;
+        for (path, file_size_str) in selected_items {
+            let norm = normalize_conversion_path(&path);
+            if self.active_conversion_paths.contains(&norm)
+                || accepted_items
+                    .iter()
+                    .any(|(_, existing_norm, _)| existing_norm == &norm)
+            {
+                skipped_duplicates += 1;
+            } else {
+                accepted_items.push((path, norm, file_size_str));
+            }
+        }
+        if accepted_items.is_empty() {
+            return Err("Selected books are already queued or converting.".into());
+        }
+
         // Signal cancel on any stale prior token before bumping batch generation.
         if let Some(prev_token) = self.batch_cancel_token.take() {
             prev_token.store(true, Ordering::SeqCst);
@@ -944,12 +1284,19 @@ impl KindleStudio {
         self.batch_generation = self.batch_generation.wrapping_add(1);
         let run_generation = self.batch_generation;
 
-        let count = selected_items.len();
+        let count = accepted_items.len();
         self.status_message = Some((
-            format!(
-                "Starting bounded conversion of {} books (2 concurrent workers)...",
-                count
-            ),
+            if skipped_duplicates > 0 {
+                format!(
+                    "Starting bounded conversion of {} books (skipped {} already active)...",
+                    count, skipped_duplicates
+                )
+            } else {
+                format!(
+                    "Starting bounded conversion of {} books (2 concurrent workers)...",
+                    count
+                )
+            },
             false,
         ));
 
@@ -974,29 +1321,35 @@ impl KindleStudio {
             is_cancelled: false,
         });
 
+        let accepted_norms: std::collections::HashSet<PathBuf> = accepted_items
+            .iter()
+            .map(|(_, norm, _)| norm.clone())
+            .collect();
         for item in self.folder_state.items.iter_mut() {
-            if item.is_selected {
+            if item.is_selected && accepted_norms.contains(&normalize_conversion_path(&item.path)) {
                 item.status = LocalEpubStatus::InQueue;
             }
         }
         self.mark_folder_items_dirty();
 
         let mut queued_tasks = VecDeque::with_capacity(count);
-        for (path, file_size_str) in &selected_items {
+        for (path, norm, file_size_str) in accepted_items {
+            self.active_conversion_paths.insert(norm);
             let filename = path
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy()
                 .to_string();
             let task_id = self.allocate_task_id();
-            queued_tasks.push_back((task_id, path.clone()));
+            queued_tasks.push_back((task_id, path));
             self.push_task_bounded(ConversionTask {
                 id: task_id,
                 filename,
-                file_size_str: file_size_str.clone(),
+                file_size_str,
                 status: TaskStatus::Queued,
                 progress: 0.0,
                 word_wise: run_settings.word_wise,
+                origin: TaskOrigin::Batch(run_generation),
             });
         }
 
@@ -1045,6 +1398,8 @@ impl KindleStudio {
             let cancel = cancel_token.clone();
 
             cx.spawn(async move |this, cx| {
+                let mut worker_guard =
+                    BatchWorkerGuard::new(this.clone(), run_generation, cx.clone());
                 loop {
                     if cancel.load(Ordering::SeqCst) {
                         break;
@@ -1069,46 +1424,60 @@ impl KindleStudio {
                         .to_string();
 
                     let mut should_run = false;
-                    let _ = this.update(cx, |this, cx| {
-                        if cancel.load(Ordering::SeqCst) || this.batch_generation != run_generation
-                        {
-                            this.apply_conversion_outcome(
-                                task_id,
-                                &path_buf,
-                                Some(run_generation),
-                                ConversionOutcome::Cancelled,
-                            );
+                    if this
+                        .update(cx, |this, cx| {
+                            if cancel.load(Ordering::SeqCst)
+                                || this.batch_generation != run_generation
+                            {
+                                this.apply_conversion_outcome(
+                                    task_id,
+                                    &path_buf,
+                                    Some(run_generation),
+                                    ConversionOutcome::Cancelled,
+                                );
+                                cx.notify();
+                                return;
+                            }
+                            should_run = true;
+                            if let Some(t) = this.tasks.iter_mut().find(|t| t.id == task_id) {
+                                t.status = TaskStatus::Converting;
+                                t.progress = 0.05;
+                            }
+                            if let Some(ref mut bp) = this.folder_state.batch_progress {
+                                bp.active_tasks += 1;
+                                bp.current_filename = filename.clone();
+                                bp.current_stage = "Starting...".into();
+                            }
+                            if let Some(item) = this
+                                .folder_state
+                                .items
+                                .iter_mut()
+                                .find(|i| i.path == path_buf)
+                            {
+                                item.status = LocalEpubStatus::Processing {
+                                    stage: "Starting...".into(),
+                                    progress: 5,
+                                };
+                                this.mark_folder_items_dirty();
+                            }
                             cx.notify();
-                            return;
-                        }
-                        should_run = true;
-                        if let Some(t) = this.tasks.iter_mut().find(|t| t.id == task_id) {
-                            t.status = TaskStatus::Converting;
-                            t.progress = 0.05;
-                        }
-                        if let Some(ref mut bp) = this.folder_state.batch_progress {
-                            bp.active_tasks += 1;
-                            bp.current_filename = filename.clone();
-                            bp.current_stage = "Starting...".into();
-                        }
-                        if let Some(item) = this
-                            .folder_state
-                            .items
-                            .iter_mut()
-                            .find(|i| i.path == path_buf)
-                        {
-                            item.status = LocalEpubStatus::Processing {
-                                stage: "Starting...".into(),
-                                progress: 5,
-                            };
-                            this.mark_folder_items_dirty();
-                        }
-                        cx.notify();
-                    });
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
 
                     if !should_run {
                         break;
                     }
+
+                    let mut active_task_guard = ActiveTaskGuard::new(
+                        this.clone(),
+                        run_generation,
+                        task_id,
+                        path_buf.clone(),
+                        cx.clone(),
+                    );
 
                     let shared_progress = SharedConversionProgress::new();
                     let progress_for_poll = shared_progress.clone();
@@ -1159,35 +1528,31 @@ impl KindleStudio {
                         .await;
                     drop(progress_poller);
 
+                    active_task_guard.disarm();
                     let cancel_check = cancel.clone();
-                    let _ = this.update(cx, |this, cx| {
-                        if this.batch_generation == run_generation
-                            && let Some(ref mut bp) = this.folder_state.batch_progress
-                        {
-                            bp.active_tasks = bp.active_tasks.saturating_sub(1);
-                        }
-                        let outcome =
-                            resolve_batch_worker_outcome(cancel_check.load(Ordering::SeqCst), res);
-                        this.apply_conversion_outcome(
-                            task_id,
-                            &path_buf,
-                            Some(run_generation),
-                            outcome,
-                        );
-                        cx.notify();
-                    });
+                    if this
+                        .update(cx, |this, cx| {
+                            let outcome = resolve_batch_worker_outcome(
+                                cancel_check.load(Ordering::SeqCst),
+                                res,
+                            );
+                            this.finish_active_batch_task(
+                                run_generation,
+                                task_id,
+                                &path_buf,
+                                outcome,
+                                cx,
+                            );
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
 
+                worker_guard.disarm();
                 let _ = this.update(cx, |this, cx| {
-                    if this.batch_generation == run_generation {
-                        this.batch_active_workers = this.batch_active_workers.saturating_sub(1);
-                        if this.batch_active_workers == 0 {
-                            this.batch_cancel_token = None;
-                            this.batch_queue = None;
-                        }
-                        this.maybe_wake_drop_workers(cx);
-                        cx.notify();
-                    }
+                    this.finish_batch_worker(run_generation, cx);
                 });
             })
             .detach();
@@ -1208,13 +1573,16 @@ impl KindleStudio {
         if self.is_batch_active() {
             return Err("Cannot start single conversion while batch conversion is active.".into());
         }
-        if self.folder_state.items.iter().any(|i| {
-            i.path == path
-                && matches!(
-                    i.status,
-                    LocalEpubStatus::InQueue | LocalEpubStatus::Processing { .. }
-                )
-        }) {
+        let norm = normalize_conversion_path(path);
+        if self.active_conversion_paths.contains(&norm)
+            || self.folder_state.items.iter().any(|i| {
+                i.path == path
+                    && matches!(
+                        i.status,
+                        LocalEpubStatus::InQueue | LocalEpubStatus::Processing { .. }
+                    )
+            })
+        {
             return Err("Book conversion is already in progress.".into());
         }
 
@@ -1310,7 +1678,13 @@ impl KindleStudio {
         }
 
         let mut prepared = Vec::with_capacity(items.len());
+        let mut skipped_duplicates = 0usize;
         for (path, size_opt) in items {
+            let norm = normalize_conversion_path(&path);
+            if !self.active_conversion_paths.insert(norm) {
+                skipped_duplicates += 1;
+                continue;
+            }
             let filename = path
                 .file_name()
                 .unwrap_or_default()
@@ -1325,12 +1699,30 @@ impl KindleStudio {
                 status: TaskStatus::Queued,
                 progress: 0.0,
                 word_wise: run_settings.word_wise,
+                origin: TaskOrigin::Drop,
             });
             prepared.push(DropJob {
                 task_id,
                 path,
                 settings: run_settings.clone(),
             });
+        }
+
+        if skipped_duplicates > 0 {
+            self.status_message = Some((
+                if prepared.is_empty() {
+                    "Skipped duplicate EPUB already queued or converting.".to_string()
+                } else {
+                    format!(
+                        "Skipped {} duplicate EPUB(s) already in progress.",
+                        skipped_duplicates
+                    )
+                },
+                false,
+            ));
+        }
+        if prepared.is_empty() {
+            return Ok(0);
         }
 
         let queue_len = {
@@ -1412,6 +1804,7 @@ impl KindleStudio {
         for _ in 0..count {
             let q = self.drop_queue.clone();
             cx.spawn(async move |this, cx| {
+                let mut worker_guard = DropWorkerGuard::new(this.clone(), cx.clone());
                 loop {
                     let next_job = {
                         let mut guard = match q.lock() {
@@ -1427,15 +1820,23 @@ impl KindleStudio {
 
                     let mut current_device = DeviceStatus::default();
                     let mut refresh_gen = 0u64;
-                    let _ = this.update(cx, |this, cx| {
-                        current_device = this.device.clone();
-                        refresh_gen = this.device_refresh_generation;
-                        if let Some(t) = this.tasks.iter_mut().find(|t| t.id == job.task_id) {
-                            t.status = TaskStatus::Converting;
-                            t.progress = 0.05;
-                        }
-                        cx.notify();
-                    });
+                    if this
+                        .update(cx, |this, cx| {
+                            current_device = this.device.clone();
+                            refresh_gen = this.device_refresh_generation;
+                            if let Some(t) = this.tasks.iter_mut().find(|t| t.id == job.task_id) {
+                                t.status = TaskStatus::Converting;
+                                t.progress = 0.05;
+                            }
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+
+                    let mut drop_job_guard =
+                        DropJobGuard::new(this.clone(), job.task_id, job.path.clone(), cx.clone());
 
                     let shared_progress = SharedConversionProgress::new();
                     let progress_for_poll = shared_progress.clone();
@@ -1496,36 +1897,41 @@ impl KindleStudio {
                         .await;
                     drop(progress_poller);
 
-                    let _ = this.update(cx, |this, cx| {
-                        if let Some(size_str) = size_str_opt
-                            && let Some(t) = this.tasks.iter_mut().find(|t| t.id == job.task_id)
-                            && t.file_size_str == "Pending..."
-                        {
-                            t.file_size_str = size_str;
-                        }
-                        let mut needs_device_file_refresh = false;
-                        if let Some(dev) = detected_device
-                            && this.should_apply_drop_detected_device(&dev, refresh_gen)
-                        {
-                            this.device = dev;
-                            needs_device_file_refresh = true;
-                        }
-                        let outcome = match res {
-                            Ok(r) => ConversionOutcome::Finished(r),
-                            Err(err) => ConversionOutcome::Failed(err),
-                        };
-                        this.apply_conversion_outcome(job.task_id, &job.path, None, outcome);
-                        if needs_device_file_refresh {
-                            this.refresh_device_internal(false, cx);
-                        }
-                        cx.notify();
-                    });
+                    drop_job_guard.disarm();
+                    if this
+                        .update(cx, |this, cx| {
+                            if let Some(size_str) = size_str_opt
+                                && let Some(t) = this.tasks.iter_mut().find(|t| t.id == job.task_id)
+                                && t.file_size_str == "Pending..."
+                            {
+                                t.file_size_str = size_str;
+                            }
+                            let mut needs_device_file_refresh = false;
+                            if let Some(dev) = detected_device
+                                && this.should_apply_drop_detected_device(&dev, refresh_gen)
+                            {
+                                this.device = dev;
+                                needs_device_file_refresh = true;
+                            }
+                            let outcome = match res {
+                                Ok(r) => ConversionOutcome::Finished(r),
+                                Err(err) => ConversionOutcome::Failed(err),
+                            };
+                            this.apply_conversion_outcome(job.task_id, &job.path, None, outcome);
+                            if needs_device_file_refresh {
+                                this.refresh_device_internal(false, cx);
+                            }
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
 
+                worker_guard.disarm();
                 let _ = this.update(cx, |this, cx| {
-                    this.drop_active_workers = this.drop_active_workers.saturating_sub(1);
-                    this.maybe_wake_drop_workers(cx);
-                    cx.notify();
+                    this.finish_drop_worker(cx);
                 });
             })
             .detach();
@@ -1603,8 +2009,8 @@ mod tests {
     use super::KindleStudio;
     use crate::state::{
         ConversionOutcome, ConversionResult, ConversionSettings, ConversionTask, DeviceStatus,
-        EpubSortField, KindleFile, LocalEpubItem, LocalEpubStatus, SortDirection, TaskStatus,
-        collect_incoming_epub_paths,
+        EpubSortField, KindleFile, LocalEpubItem, LocalEpubStatus, SortDirection, TaskOrigin,
+        TaskStatus, collect_incoming_epub_paths,
     };
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -1734,6 +2140,7 @@ mod tests {
             status: TaskStatus::Converting,
             progress: 0.5,
             word_wise: true,
+            origin: TaskOrigin::Batch(1),
         });
         assert!(studio.try_begin_eject().is_err());
 
@@ -2488,6 +2895,7 @@ mod tests {
             status: TaskStatus::Converting,
             progress: 0.4,
             word_wise: false,
+            origin: TaskOrigin::Drop,
         });
         assert!(!studio.decide_tab_switch_refresh(StudioTab::Explorer, after_cooldown));
         assert_eq!(studio.tab, StudioTab::Explorer);
@@ -2632,6 +3040,7 @@ mod tests {
             status: TaskStatus::Queued,
             progress: 0.0,
             word_wise: true,
+            origin: TaskOrigin::Batch(4),
         });
 
         let epoch0 = studio.folder_data_epoch;
@@ -2767,6 +3176,7 @@ mod tests {
             status: TaskStatus::Converting,
             progress: 0.75,
             word_wise: false,
+            origin: TaskOrigin::Drop,
         });
 
         assert!(studio.apply_conversion_progress(
@@ -2845,6 +3255,7 @@ mod tests {
                 status,
                 progress: 1.0,
                 word_wise: false,
+                origin: TaskOrigin::Drop,
             });
         }
 
@@ -2864,6 +3275,7 @@ mod tests {
                 status,
                 progress,
                 word_wise: true,
+                origin: TaskOrigin::Drop,
             });
         }
 
@@ -2914,5 +3326,328 @@ mod tests {
             !studio.tasks.iter().any(|t| t.id == 51),
             "Task 51 should be evicted when active task 1001 transitions to completed"
         );
+    }
+
+    #[test]
+    fn test_cancel_batch_does_not_cancel_popped_drop_task() {
+        let mut studio = KindleStudio::new_for_test();
+        studio.batch_generation = 1;
+        studio.push_task_bounded(ConversionTask {
+            id: 10,
+            filename: "BatchBook.epub".into(),
+            file_size_str: "1 MB".into(),
+            status: TaskStatus::Queued,
+            progress: 0.0,
+            word_wise: true,
+            origin: TaskOrigin::Batch(1),
+        });
+        // Simulate a DropJob popped from drop_queue before transitioning to Converting
+        studio.push_task_bounded(ConversionTask {
+            id: 11,
+            filename: "DropBook.epub".into(),
+            file_size_str: "2 MB".into(),
+            status: TaskStatus::Queued,
+            progress: 0.0,
+            word_wise: true,
+            origin: TaskOrigin::Drop,
+        });
+
+        studio.cancel_batch_state();
+
+        let batch_task = studio.tasks.iter().find(|t| t.id == 10).unwrap();
+        assert!(matches!(batch_task.status, TaskStatus::Failed(_)));
+
+        let drop_task = studio.tasks.iter().find(|t| t.id == 11).unwrap();
+        assert_eq!(
+            drop_task.status,
+            TaskStatus::Queued,
+            "Popped drop task must NOT be cancelled by cancel_batch_state"
+        );
+    }
+
+    #[test]
+    fn test_duplicate_inflight_path_deduplicated_across_batch_and_drop() {
+        let temp = tempfile::tempdir().unwrap();
+        let epub_a = temp.path().join("BookA.epub");
+        let epub_b = temp.path().join("BookB.epub");
+        std::fs::write(&epub_a, b"EPUB_A").unwrap();
+        std::fs::write(&epub_b, b"EPUB_B").unwrap();
+
+        let mut studio = KindleStudio::new_for_test();
+        studio.folder_state.items = vec![dummy_item(1, epub_a.clone(), true)];
+
+        let prep = studio.try_prepare_batch_run(false).unwrap();
+        assert_eq!(studio.tasks.len(), 1);
+
+        // Attempting to enqueue the same EPUB via drop queue or single convert must skip/reject it
+        let to_spawn = studio
+            .enqueue_drop_jobs_state(vec![(epub_a.clone(), None)], ConversionSettings::default())
+            .unwrap();
+        assert_eq!(to_spawn, 0);
+        assert_eq!(studio.tasks.len(), 1);
+        assert!(studio.status_message.is_some());
+        assert!(studio.try_prepare_single_convert(&epub_a, false).is_err());
+
+        // Distinct EPUB via drop queue is accepted
+        let spawned_b = studio
+            .enqueue_drop_jobs_state(vec![(epub_b.clone(), None)], ConversionSettings::default())
+            .unwrap();
+        assert_eq!(spawned_b, 1);
+        assert_eq!(studio.tasks.len(), 2);
+
+        // Duplicate drop of BookB is skipped
+        let dup_b = studio
+            .enqueue_drop_jobs_state(vec![(epub_b.clone(), None)], ConversionSettings::default())
+            .unwrap();
+        assert_eq!(dup_b, 0);
+        assert_eq!(studio.tasks.len(), 2);
+
+        // Completing BookA removes it from active_conversion_paths so re-enqueue works
+        let task_a_id = studio
+            .tasks
+            .iter()
+            .find(|t| t.filename == "BookA.epub")
+            .unwrap()
+            .id;
+        studio.apply_conversion_outcome(
+            task_a_id,
+            &epub_a,
+            Some(prep.run_generation),
+            ConversionOutcome::Cancelled,
+        );
+        studio.batch_active_workers = 0;
+        studio.batch_cancel_token = None;
+        studio.batch_queue = None;
+        let re_spawn = studio
+            .enqueue_drop_jobs_state(vec![(epub_a.clone(), None)], ConversionSettings::default())
+            .unwrap();
+        assert!(re_spawn >= 1);
+        assert_eq!(studio.tasks.len(), 3);
+
+        // Failing BookA also clears active_conversion_paths so re-enqueue works
+        let task_a2_id = studio.tasks[0].id;
+        studio.apply_conversion_outcome(
+            task_a2_id,
+            &epub_a,
+            None,
+            ConversionOutcome::Failed("mock failure".into()),
+        );
+        assert!(
+            studio
+                .enqueue_drop_jobs_state(
+                    vec![(epub_a.clone(), None)],
+                    ConversionSettings::default()
+                )
+                .is_ok()
+        );
+        assert_eq!(studio.tasks.len(), 4);
+
+        // Finishing BookA also clears active_conversion_paths
+        let task_a3_id = studio.tasks[0].id;
+        studio.apply_conversion_outcome(
+            task_a3_id,
+            &epub_a,
+            None,
+            ConversionOutcome::Finished(ConversionResult {
+                output_path: temp.path().join("BookA.kfx"),
+                total_bytes: 512,
+                synced_to_device: false,
+                synced_device_path: None,
+                sync_error: None,
+                word_wise_glosses: None,
+                word_wise_error: None,
+                sdr_error: None,
+            }),
+        );
+        assert!(studio.try_prepare_single_convert(&epub_a, false).is_ok());
+    }
+
+    #[test]
+    fn test_manual_refresh_coalescing_and_eject_clears_pending_refresh() {
+        let mut studio = KindleStudio::new_for_test();
+        studio.device = DeviceStatus {
+            connected: true,
+            model: "Kindle".into(),
+            path: Some(PathBuf::from("/kindle/documents")),
+            root_path: Some(PathBuf::from("/kindle")),
+            used_gb: 1.0,
+            total_gb: 8.0,
+        };
+
+        let gen1 = studio.try_begin_refresh_state(false).unwrap();
+        assert_eq!(studio.active_refresh_generation, Some(gen1));
+        assert!(studio.device_refresh_in_flight);
+
+        // Background tab switch (clear_status=false) while in-flight does NOT set pending_manual_refresh
+        assert!(studio.try_begin_refresh_state(false).is_none());
+        assert!(!studio.pending_manual_refresh);
+
+        // Manual refresh (clear_status=true) while in-flight sets pending_manual_refresh
+        assert!(studio.try_begin_refresh_state(true).is_none());
+        assert!(studio.pending_manual_refresh);
+
+        // Beginning eject clears in-flight refresh state and pending_manual_refresh
+        studio.try_begin_eject().unwrap();
+        assert!(studio.eject_in_progress);
+        assert!(!studio.device_refresh_in_flight);
+        assert!(!studio.pending_manual_refresh);
+        assert!(studio.active_refresh_generation.is_none());
+        assert!(studio.try_begin_refresh_state(true).is_none());
+    }
+
+    #[test]
+    fn test_select_folder_guard_preserves_current_folder_during_batch() {
+        let mut studio = KindleStudio::new_for_test();
+        let orig_dir = PathBuf::from("/books/original");
+        let new_dir = PathBuf::from("/books/new_folder");
+        studio.folder_state.current_folder = Some(orig_dir.clone());
+        studio.folder_state.items = vec![dummy_item(1, orig_dir.join("A.epub"), true)];
+
+        let _prep = studio.try_prepare_batch_run(false).unwrap();
+        let err = studio
+            .try_set_selected_folder(new_dir)
+            .expect_err("select_folder must be rejected while batch conversion is active");
+        assert!(err.contains("conversion is in progress"));
+        assert_eq!(studio.folder_state.current_folder, Some(orig_dir));
+    }
+
+    #[test]
+    fn test_sync_bumps_device_refresh_generation_rejecting_stale_refresh() {
+        let mut studio = KindleStudio::new_for_test();
+        studio.device = DeviceStatus {
+            connected: true,
+            model: "Kindle".into(),
+            path: Some(PathBuf::from("/kindle/documents")),
+            root_path: Some(PathBuf::from("/kindle")),
+            used_gb: 1.0,
+            total_gb: 8.0,
+        };
+        let stale_gen = studio.try_begin_refresh_state(false).unwrap();
+        assert!(studio.device_refresh_in_flight);
+
+        // Manual refresh while in-flight coalesces into pending_manual_refresh
+        assert!(studio.try_begin_refresh_state(true).is_none());
+        assert!(studio.pending_manual_refresh);
+
+        // Sync finishes and bumps device_refresh_generation
+        studio.push_task_bounded(ConversionTask {
+            id: 50,
+            filename: "Synced.epub".into(),
+            file_size_str: "1 MB".into(),
+            status: TaskStatus::Syncing,
+            progress: 0.95,
+            word_wise: false,
+            origin: TaskOrigin::Drop,
+        });
+        studio.apply_conversion_outcome(
+            50,
+            Path::new("/books/Synced.epub"),
+            None,
+            ConversionOutcome::Finished(ConversionResult {
+                output_path: PathBuf::from("/books/Synced.kfx"),
+                total_bytes: 2048,
+                synced_to_device: true,
+                synced_device_path: Some(PathBuf::from("/kindle/documents/Synced.kfx")),
+                sync_error: None,
+                word_wise_glosses: None,
+                word_wise_error: None,
+                sdr_error: None,
+            }),
+        );
+        assert!(studio.device_refresh_generation > stale_gen);
+
+        // Stale refresh completing afterwards must be rejected and preserve newly synced file
+        assert!(!studio.apply_device_refresh_result(
+            stale_gen,
+            studio.device.clone(),
+            Vec::new(),
+            false,
+        ));
+        assert_eq!(studio.files.len(), 1);
+        assert_eq!(studio.files[0].name, "Synced.kfx");
+    }
+
+    #[test]
+    fn test_delete_updates_folder_item_status_from_on_device() {
+        let temp = tempfile::tempdir().unwrap();
+        let epub_unconverted = temp.path().join("OnlyDevice.epub");
+        let epub_local_kfx = temp.path().join("AlsoLocal.epub");
+        let local_kfx = temp.path().join("AlsoLocal.kfx");
+        std::fs::write(&epub_unconverted, b"EPUB1").unwrap();
+        std::fs::write(&epub_local_kfx, b"EPUB2").unwrap();
+        std::fs::write(&local_kfx, b"KFX2").unwrap();
+
+        let dev_path_1 = PathBuf::from("/kindle/documents/OnlyDevice.kfx");
+        let dev_path_2 = PathBuf::from("/kindle/documents/AlsoLocal.kfx");
+
+        let mut studio = KindleStudio::new_for_test();
+        studio.device = DeviceStatus {
+            connected: true,
+            model: "Kindle Paperwhite".into(),
+            path: Some(PathBuf::from("/kindle/documents")),
+            root_path: Some(PathBuf::from("/kindle")),
+            used_gb: 2.0,
+            total_gb: 8.0,
+        };
+        studio.files = vec![
+            KindleFile {
+                name: "OnlyDevice.kfx".into(),
+                title: "OnlyDevice".into(),
+                author: "Author".into(),
+                format: "KFX".into(),
+                size_formatted: "1 MB".into(),
+                size_bytes: 1024,
+                modified: "Just now".into(),
+                modified_timestamp: 10,
+                full_path: dev_path_1.clone(),
+                has_word_wise: false,
+                has_sdr: true,
+            },
+            KindleFile {
+                name: "AlsoLocal.kfx".into(),
+                title: "AlsoLocal".into(),
+                author: "Author".into(),
+                format: "KFX".into(),
+                size_formatted: "1 MB".into(),
+                size_bytes: 1024,
+                modified: "Just now".into(),
+                modified_timestamp: 10,
+                full_path: dev_path_2.clone(),
+                has_word_wise: false,
+                has_sdr: true,
+            },
+        ];
+        let mut item1 = dummy_item(1, epub_unconverted, false);
+        item1.status = LocalEpubStatus::OnDevice;
+        let mut item2 = dummy_item(2, epub_local_kfx, false);
+        item2.status = LocalEpubStatus::OnDevice;
+        studio.folder_state.items = vec![item1, item2];
+
+        let gen_before = studio.device_refresh_generation;
+        let updated_dev = DeviceStatus {
+            used_gb: 1.5,
+            ..studio.device.clone()
+        };
+        studio.apply_device_delete_success(&dev_path_1, "OnlyDevice.kfx", updated_dev);
+        assert!(studio.device_refresh_generation > gen_before);
+        assert_eq!(
+            studio.folder_state.items[0].status,
+            LocalEpubStatus::Unconverted
+        );
+        assert_eq!(
+            studio.folder_state.items[1].status,
+            LocalEpubStatus::OnDevice
+        );
+        assert!((studio.device.used_gb - 1.5).abs() < 1e-6);
+
+        // Deleting second book transitions to ConvertedLocal (because local .kfx exists),
+        // and disconnected new_device updates studio.device.connected to false.
+        studio.apply_device_delete_success(&dev_path_2, "AlsoLocal.kfx", DeviceStatus::default());
+        assert_eq!(
+            studio.folder_state.items[1].status,
+            LocalEpubStatus::ConvertedLocal
+        );
+        assert!(!studio.device.connected);
+        assert!(studio.files.is_empty());
     }
 }
