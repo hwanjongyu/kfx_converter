@@ -449,17 +449,22 @@ pub struct ResourceAsset {
 }
 
 impl ResourceAsset {
-    /// Returns `true` iff this asset is a supported raster image MIME type
+    /// Returns `true` iff `mime_type` is a supported raster image MIME type
     /// (`image/*` excluding vector `image/svg+xml`). Excludes `font/*` and other non-raster assets.
-    pub fn is_supported_raster_image(&self) -> bool {
-        let mime = self
-            .mime_type
+    pub fn is_supported_raster_mime(mime_type: &str) -> bool {
+        let mime = mime_type
             .split(';')
             .next()
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
         mime.starts_with("image/") && !mime.contains("svg")
+    }
+
+    /// Returns `true` iff this asset is a supported raster image MIME type
+    /// (`image/*` excluding vector `image/svg+xml`). Excludes `font/*` and other non-raster assets.
+    pub fn is_supported_raster_image(&self) -> bool {
+        Self::is_supported_raster_mime(&self.mime_type)
     }
 }
 

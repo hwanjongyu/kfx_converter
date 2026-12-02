@@ -13,6 +13,7 @@ use crate::symbols::KfxSymbol;
 pub const KFX_MAGIC: &[u8; 4] = b"CONT";
 pub const KFX_ENTITY_MAGIC: &[u8; 4] = b"ENTY";
 pub const MAX_CONTAINER_INFO_BYTES: u32 = 64 * 1024;
+pub const MAX_ENTY_HEADER_LEN: usize = 64 * 1024;
 
 #[derive(Error, Debug)]
 pub enum ContainerError {
@@ -370,13 +371,30 @@ impl KfxContainer {
                     header_len, chunk_len
                 )));
             }
+            if header_len > MAX_ENTY_HEADER_LEN {
+                return Err(ContainerError::CorruptedHeader(format!(
+                    "ENTY chunk header length ({}) exceeds {} byte safety limit",
+                    header_len, MAX_ENTY_HEADER_LEN
+                )));
+            }
             if header_len > 10 {
                 let mut hdr_buf = vec![0u8; header_len - 10];
                 self.reader.read_exact(&mut hdr_buf)?;
-                let mut reader = crate::ion::IonReader::new(&hdr_buf);
+                let mut reader = crate::ion::IonReader::with_max_nodes(&hdr_buf, 1024);
                 let hdr_val = reader.decode_value().map_err(|e| {
                     ContainerError::CorruptedHeader(format!("Malformed ENTY Ion header: {}", e))
                 })?;
+                reader.skip_nop_pads_to_end().map_err(|e| {
+                    ContainerError::CorruptedHeader(format!(
+                        "Malformed ENTY Ion header trailing bytes: {}",
+                        e
+                    ))
+                })?;
+                if !reader.is_empty() {
+                    return Err(ContainerError::CorruptedHeader(
+                        "Trailing non-NOP bytes in ENTY Ion header".into(),
+                    ));
+                }
                 let fields = match hdr_val {
                     IonValue::Struct(fields) => fields,
                     IonValue::Annotated(_, inner) => match *inner {
@@ -984,5 +1002,110 @@ mod tests {
             opened.read_chunk(&opened.chunks[0].clone()),
             Err(ContainerError::CorruptedHeader(_))
         ));
+    }
+
+    #[test]
+    fn test_read_chunk_rejects_oversized_enty_header() {
+        let header_len = (MAX_ENTY_HEADER_LEN as u32) + 1;
+        let payload_len = 8u32;
+        let total_chunk_len = (header_len + payload_len) as u64;
+
+        // Create a sparse file large enough so file_len bounds pass, testing the
+        // MAX_ENTY_HEADER_LEN check before any hdr_buf allocation occurs.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"CONT");
+        raw.write_u16::<LittleEndian>(2).unwrap();
+        raw.write_u32::<LittleEndian>(18 + 24).unwrap();
+        raw.write_u32::<LittleEndian>(18 + 24).unwrap();
+        raw.write_u32::<LittleEndian>(0).unwrap();
+        raw.write_u32::<LittleEndian>(852).unwrap();
+        raw.write_u32::<LittleEndian>(260).unwrap();
+        raw.write_u64::<LittleEndian>(0).unwrap();
+        raw.write_u64::<LittleEndian>(total_chunk_len).unwrap();
+        // ENTY prefix with oversized header_len
+        raw.extend_from_slice(b"ENTY");
+        raw.write_u16::<LittleEndian>(1).unwrap();
+        raw.write_u32::<LittleEndian>(header_len).unwrap();
+
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        {
+            let mut file = tmp.as_file();
+            file.write_all(&raw).unwrap();
+            file.set_len((18 + 24) as u64 + total_chunk_len).unwrap();
+        }
+
+        let mut opened = KfxContainer::open(tmp.path()).unwrap();
+        let err = opened
+            .read_chunk(&opened.chunks[0].clone())
+            .expect_err("Oversized ENTY header_len must be rejected");
+        assert!(
+            matches!(err, ContainerError::CorruptedHeader(ref msg) if msg.contains("safety limit")),
+            "Expected CorruptedHeader mentioning safety limit, got {:?}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_read_chunk_rejects_enty_header_node_budget_and_trailing_bytes() {
+        let wrap_enty_chunk = |hdr_ion: &[u8], payload: &[u8]| -> Vec<u8> {
+            let header_len = 10 + hdr_ion.len() as u32;
+            let mut enty = Vec::new();
+            enty.extend_from_slice(b"ENTY");
+            enty.write_u16::<LittleEndian>(1).unwrap();
+            enty.write_u32::<LittleEndian>(header_len).unwrap();
+            enty.extend_from_slice(hdr_ion);
+            enty.extend_from_slice(payload);
+
+            let mut raw = Vec::new();
+            raw.extend_from_slice(b"CONT");
+            raw.write_u16::<LittleEndian>(2).unwrap();
+            raw.write_u32::<LittleEndian>(18 + 24).unwrap();
+            raw.write_u32::<LittleEndian>(18 + 24).unwrap();
+            raw.write_u32::<LittleEndian>(0).unwrap();
+            raw.write_u32::<LittleEndian>(852).unwrap();
+            raw.write_u32::<LittleEndian>(260).unwrap();
+            raw.write_u64::<LittleEndian>(0).unwrap();
+            raw.write_u64::<LittleEndian>(enty.len() as u64).unwrap();
+            raw.extend_from_slice(&enty);
+            raw
+        };
+
+        // 1. Trailing non-NOP byte in ENTY header is rejected
+        let mut hdr_trailing = crate::ion::ENTY_HEADER_ION.to_vec();
+        hdr_trailing.push(0x20); // Int(0)
+        let raw_trailing = wrap_enty_chunk(&hdr_trailing, b"DATA");
+        let mut tmp_trailing = tempfile::NamedTempFile::new().unwrap();
+        tmp_trailing.write_all(&raw_trailing).unwrap();
+        let mut opened_trailing = KfxContainer::open(tmp_trailing.path()).unwrap();
+        assert!(matches!(
+            opened_trailing.read_chunk(&opened_trailing.chunks[0].clone()),
+            Err(ContainerError::CorruptedHeader(ref msg)) if msg.contains("Trailing non-NOP")
+        ));
+
+        // 2. ENTY header within 64 KiB exceeding 1024-node Ion budget is rejected
+        let mut hdr_many_nodes = vec![0xBE];
+        let (len_b, len_n) = crate::ion::encode_varuint_buf(1025);
+        hdr_many_nodes.extend_from_slice(&len_b[..len_n]);
+        hdr_many_nodes.extend(std::iter::repeat_n(0x0F, 1025));
+        let raw_many = wrap_enty_chunk(&hdr_many_nodes, b"DATA");
+        let mut tmp_many = tempfile::NamedTempFile::new().unwrap();
+        tmp_many.write_all(&raw_many).unwrap();
+        let mut opened_many = KfxContainer::open(tmp_many.path()).unwrap();
+        assert!(matches!(
+            opened_many.read_chunk(&opened_many.chunks[0].clone()),
+            Err(ContainerError::CorruptedHeader(ref msg)) if msg.contains("node budget")
+        ));
+
+        // 3. Valid ENTY header with trailing 1-byte NOP pad (0x00) is accepted
+        let mut hdr_nop = crate::ion::ENTY_HEADER_ION.to_vec();
+        hdr_nop.push(0x00);
+        let raw_ok = wrap_enty_chunk(&hdr_nop, b"HELLO");
+        let mut tmp_ok = tempfile::NamedTempFile::new().unwrap();
+        tmp_ok.write_all(&raw_ok).unwrap();
+        let mut opened_ok = KfxContainer::open(tmp_ok.path()).unwrap();
+        assert_eq!(
+            opened_ok.read_chunk(&opened_ok.chunks[0].clone()).unwrap(),
+            b"HELLO"
+        );
     }
 }

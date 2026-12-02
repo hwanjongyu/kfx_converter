@@ -74,6 +74,8 @@ fn ensure_safe_log_dir(parent: &Path) -> Result<(), ()> {
         return Ok(());
     }
 
+    crate::storage::reject_symlink_ancestors_chain(parent).map_err(|_| ())?;
+
     #[cfg(unix)]
     let verify_unix_temp_dir = |dir: &Path, meta: &std::fs::Metadata| -> Result<(), ()> {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -572,7 +574,21 @@ impl ConversionPipeline {
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty());
             while let Some(parent) = current {
-                if is_real_dir(parent.join("documents"))
+                let is_inside_exact_documents = effective_output
+                    .strip_prefix(parent)
+                    .ok()
+                    .and_then(|rel| rel.components().next())
+                    == Some(std::path::Component::Normal(std::ffi::OsStr::new(
+                        "documents",
+                    )));
+                let has_exact_lowercase_documents = is_inside_exact_documents
+                    && is_real_dir(parent.join("documents"))
+                    && std::fs::read_dir(parent)
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .any(|e| e.file_name() == std::ffi::OsStr::new("documents"));
+                if has_exact_lowercase_documents
                     && (is_real_dir(parent.join("system")) || is_real_dir(parent.join(".system")))
                 {
                     return Some(parent.to_path_buf());
@@ -1182,5 +1198,84 @@ mod tests {
             log_text
         );
         assert!(log_text.contains("SYNC ok synced_kfx_path="));
+    }
+
+    #[test]
+    fn test_auto_deploy_ignores_home_documents_and_dot_system_on_same_filesystem() {
+        let temp = tempfile::tempdir().unwrap();
+        let host_kindle_mounted = KindleSync::detect_kindle_root().is_some();
+
+        // Case 1: Output outside `documents/` (e.g. `Downloads/book.kfx`) alongside `documents/` and `.system/`
+        let home_outside = temp.path().join("home_outside");
+        let downloads_dir = home_outside.join("Downloads");
+        let lower_docs_dir = home_outside.join("documents");
+        std::fs::create_dir_all(&downloads_dir).unwrap();
+        std::fs::create_dir_all(&lower_docs_dir).unwrap();
+        std::fs::create_dir_all(home_outside.join(".system")).unwrap();
+
+        let epub1 = temp.path().join("outside.epub");
+        create_test_epub(&epub1);
+        let out_downloads = downloads_dir.join("book.kfx");
+        let options = ConversionOptions {
+            content_type: "EBOK".into(),
+            word_wise: false,
+            auto_deploy: true,
+            device_root: None,
+        };
+        let report1 = ConversionPipeline::run_with_log_path(
+            &epub1,
+            Some(&out_downloads),
+            &options,
+            None,
+            None::<fn(f32, &str)>,
+        )
+        .expect("Conversion to Downloads/ with auto_deploy=true must succeed locally");
+
+        assert!(out_downloads.is_file());
+        assert!(!lower_docs_dir.join("book.kfx").exists());
+        assert!(!home_outside.join("amazon-cover-bug").exists());
+        assert!(
+            report1
+                .synced_device_path
+                .as_ref()
+                .is_none_or(|p| !p.starts_with(&home_outside)),
+            "Output in Downloads/ must never treat home_outside as a Kindle root: {:?}",
+            report1.synced_device_path
+        );
+        if !host_kindle_mounted {
+            assert!(!report1.synced_to_device);
+        }
+
+        // Case 2: Output in capitalized `Documents/book.kfx` alongside `.system/` on the same filesystem
+        let home_cap = temp.path().join("home_capitalized");
+        let cap_docs_dir = home_cap.join("Documents");
+        std::fs::create_dir_all(&cap_docs_dir).unwrap();
+        std::fs::create_dir_all(home_cap.join(".system")).unwrap();
+
+        let epub2 = temp.path().join("capitalized.epub");
+        create_test_epub(&epub2);
+        let out_cap_docs = cap_docs_dir.join("book.kfx");
+        let report2 = ConversionPipeline::run_with_log_path(
+            &epub2,
+            Some(&out_cap_docs),
+            &options,
+            None,
+            None::<fn(f32, &str)>,
+        )
+        .expect("Conversion to capitalized Documents/ with auto_deploy=true must succeed locally");
+
+        assert!(out_cap_docs.is_file());
+        assert!(!home_cap.join("amazon-cover-bug").exists());
+        assert!(
+            report2
+                .synced_device_path
+                .as_ref()
+                .is_none_or(|p| !p.starts_with(&home_cap)),
+            "Capitalized Documents/ alongside .system/ must not be treated as a Kindle root: {:?}",
+            report2.synced_device_path
+        );
+        if !host_kindle_mounted {
+            assert!(!report2.synced_to_device);
+        }
     }
 }

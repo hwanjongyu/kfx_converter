@@ -742,6 +742,78 @@ fn build_device_info(root: PathBuf, documents_dir: PathBuf, model_hint: &str) ->
     }
 }
 
+/// Verifies that `path` resides on a mounted external/Kindle filesystem (rather than an ordinary
+/// directory on the host root filesystem).
+pub(crate) fn is_mounted_kindle_root(path: &Path) -> bool {
+    if crate::storage::is_mtp_path(path) {
+        return true;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(mounts) = std::fs::read_to_string("/proc/mounts") {
+            let canon_target = std::fs::canonicalize(path).ok();
+            for line in mounts.lines() {
+                let mut parts = line.split_whitespace();
+                if let (Some(_raw_dev), Some(raw_mount)) = (parts.next(), parts.next()) {
+                    let mount = unescape_proc_mounts_field(raw_mount);
+                    let mount_path = Path::new(&mount);
+                    if mount_path == path {
+                        return true;
+                    }
+                    if let (Some(ct), Ok(cm)) = (&canon_target, std::fs::canonicalize(mount_path))
+                        && ct == &cm
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        use std::os::unix::fs::MetadataExt;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+            && let Ok(meta) = std::fs::symlink_metadata(path)
+            && !meta.file_type().is_symlink()
+            && meta.file_type().is_dir()
+            && let Ok(parent_meta) = std::fs::metadata(parent)
+        {
+            return meta.dev() != parent_meta.dev();
+        }
+        false
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+            && let Ok(meta) = std::fs::symlink_metadata(path)
+            && !meta.file_type().is_symlink()
+            && meta.file_type().is_dir()
+            && let Ok(parent_meta) = std::fs::metadata(parent)
+        {
+            return meta.dev() != parent_meta.dev();
+        }
+        false
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide` is a valid NUL-terminated UTF-16 path.
+        unsafe { GetDriveTypeW(wide.as_ptr()) == DRIVE_REMOVABLE }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 /// Detects connected Kindle root directory and metadata (GVFS MTP or USB UMS mount).
 pub fn detect_device_info() -> Option<KindleDeviceInfo> {
     let env_override = std::env::var_os("KINDLE_ROOT")
@@ -941,6 +1013,9 @@ pub(crate) fn detect_device_info_with_override(
 
     for (cand, label_hint) in candidates {
         if cand.is_dir() {
+            if !is_mounted_kindle_root(&cand) {
+                continue;
+            }
             let doc_path = cand.join("documents");
             // Confirm it has either documents directory or system directory (typical Kindle layout)
             if doc_path.is_dir() || cand.join("system").is_dir() || cand.join(".system").is_dir() {
@@ -1752,5 +1827,23 @@ mod tests {
         let (used_sat, total_sat) = compute_storage_gb(4096, 100, 200);
         assert_eq!(used_sat, 0.0);
         assert!(total_sat > 0.0);
+    }
+
+    #[test]
+    fn test_unmounted_local_kindle_dir_not_detected_as_device() {
+        let temp = tempfile::tempdir().unwrap();
+        let fake_kindle = temp.path().join("Kindle");
+        std::fs::create_dir_all(fake_kindle.join("documents")).unwrap();
+        std::fs::create_dir_all(fake_kindle.join("system")).unwrap();
+        std::fs::write(
+            fake_kindle.join("system").join("version.txt"),
+            b"Kindle Paperwhite",
+        )
+        .unwrap();
+
+        assert!(
+            !is_mounted_kindle_root(&fake_kindle),
+            "Plain local directory on the same filesystem must not be detected as mounted Kindle"
+        );
     }
 }
