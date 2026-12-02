@@ -271,6 +271,104 @@ fn parse_decimal_wide(s: &str) -> Option<(bool, Vec<u8>, i32)> {
     Some((is_neg, le_bytes, exp))
 }
 
+#[inline]
+fn varuint_len(val: u64) -> usize {
+    if val == 0 {
+        1
+    } else {
+        let bits = 64 - val.leading_zeros() as usize;
+        bits.div_ceil(7)
+    }
+}
+
+#[inline]
+fn typed_encoded_len(payload_len: usize) -> usize {
+    if payload_len < 14 {
+        1 + payload_len
+    } else {
+        1 + varuint_len(payload_len as u64) + payload_len
+    }
+}
+
+fn decimal_payload_len(s: &str) -> usize {
+    let Some((_, mag_bytes, exp)) = parse_decimal_wide(s) else {
+        return 1;
+    };
+    if mag_bytes.is_empty() {
+        return 1;
+    }
+    let (_, exp_len) = encode_varint_buf(exp as i64);
+    let needs_sign_byte = (mag_bytes[0] & 0x80) != 0;
+    exp_len + mag_bytes.len() + usize::from(needs_sign_byte)
+}
+
+fn collect_container_sizes(val: &IonValue, sizes: &mut Vec<usize>) -> usize {
+    match val {
+        IonValue::Null | IonValue::Bool(_) => 1,
+        IonValue::Int(n) => {
+            if *n == 0 {
+                1
+            } else {
+                let mag = if *n >= 0 { *n as u64 } else { n.unsigned_abs() };
+                let (_, len) = IonWriter::int_to_big_endian_buf(mag);
+                typed_encoded_len(len)
+            }
+        }
+        IonValue::Float(f) => {
+            if *f == 0.0 && !f.is_sign_negative() {
+                1
+            } else {
+                9
+            }
+        }
+        IonValue::Decimal(s) => typed_encoded_len(decimal_payload_len(s)),
+        IonValue::String(s) => typed_encoded_len(s.len()),
+        IonValue::Symbol(sid) => {
+            if *sid == 0 {
+                1
+            } else {
+                let (_, len) = IonWriter::int_to_big_endian_buf(*sid as u64);
+                typed_encoded_len(len)
+            }
+        }
+        IonValue::Blob(b) => typed_encoded_len(b.len()),
+        IonValue::List(items) => {
+            let slot = sizes.len();
+            sizes.push(0);
+            let mut payload_len = 0usize;
+            for item in items {
+                payload_len += collect_container_sizes(item, sizes);
+            }
+            sizes[slot] = payload_len;
+            typed_encoded_len(payload_len)
+        }
+        IonValue::Struct(fields) => {
+            let slot = sizes.len();
+            sizes.push(0);
+            let mut payload_len = 0usize;
+            for (sid, v) in fields {
+                payload_len += varuint_len(*sid as u64) + collect_container_sizes(v, sizes);
+            }
+            sizes[slot] = payload_len;
+            typed_encoded_len(payload_len)
+        }
+        IonValue::Annotated(ann, inner) => {
+            if ann.is_empty() {
+                collect_container_sizes(inner, sizes)
+            } else {
+                let slot = sizes.len();
+                sizes.push(0);
+                let ann_bytes_len: usize = ann.iter().map(|&a| varuint_len(a as u64)).sum();
+                let ann_len_count = varuint_len(ann_bytes_len as u64);
+                let payload_len =
+                    ann_len_count + ann_bytes_len + collect_container_sizes(inner, sizes);
+                sizes[slot] = payload_len;
+                typed_encoded_len(payload_len)
+            }
+        }
+    }
+}
+
 impl IonWriter {
     /// Creates a new empty `IonWriter`.
     pub fn new() -> Self {
@@ -299,7 +397,8 @@ impl IonWriter {
         self.buf.extend_from_slice(&ION_BVM);
     }
 
-    /// Serializes an `IonValue` into binary Ion.
+    /// Serializes an `IonValue` into binary Ion in a single forward pass with exact
+    /// container headers (zero intermediate `copy_within` shifts).
     pub fn write_value(&mut self, val: &IonValue) {
         match val {
             IonValue::Null => self.buf.push(0x0F),
@@ -308,8 +407,7 @@ impl IonWriter {
                 if *n >= 0 {
                     self.write_posint(*n as u64);
                 } else {
-                    let mag = n.unsigned_abs();
-                    self.write_negint(mag);
+                    self.write_negint(n.unsigned_abs());
                 }
             }
             IonValue::Float(f) => self.write_float(*f),
@@ -317,10 +415,113 @@ impl IonWriter {
             IonValue::String(s) => self.write_string(s),
             IonValue::Symbol(sid) => self.write_symbol(*sid),
             IonValue::Blob(b) => self.write_blob(b),
-            IonValue::List(items) => self.write_list(items),
-            IonValue::Struct(fields) => self.write_struct(fields),
-            IonValue::Annotated(ann, inner) => self.write_annotated_value(ann, inner),
+            IonValue::Annotated(ann, inner) if ann.is_empty() => self.write_value(inner),
+            IonValue::List(_) | IonValue::Struct(_) | IonValue::Annotated(_, _) => {
+                let mut sizes = Vec::new();
+                let total_len = collect_container_sizes(val, &mut sizes);
+                self.buf.reserve(total_len);
+                let mut size_idx = 0usize;
+                self.write_value_with_sizes(val, &sizes, &mut size_idx);
+                debug_assert_eq!(size_idx, sizes.len());
+            }
         }
+    }
+
+    fn write_value_with_sizes(&mut self, val: &IonValue, sizes: &[usize], size_idx: &mut usize) {
+        match val {
+            IonValue::Null => self.buf.push(0x0F),
+            IonValue::Bool(b) => self.buf.push(if *b { 0x11 } else { 0x10 }),
+            IonValue::Int(n) => {
+                if *n >= 0 {
+                    self.write_posint(*n as u64);
+                } else {
+                    self.write_negint(n.unsigned_abs());
+                }
+            }
+            IonValue::Float(f) => self.write_float(*f),
+            IonValue::Decimal(s) => self.write_decimal(s),
+            IonValue::String(s) => self.write_string(s),
+            IonValue::Symbol(sid) => self.write_symbol(*sid),
+            IonValue::Blob(b) => self.write_blob(b),
+            IonValue::List(items) => {
+                let payload_len = sizes[*size_idx];
+                *size_idx += 1;
+                self.write_container_header(0xB0, payload_len);
+                for item in items {
+                    self.write_value_with_sizes(item, sizes, size_idx);
+                }
+            }
+            IonValue::Struct(fields) => {
+                let payload_len = sizes[*size_idx];
+                *size_idx += 1;
+                self.write_container_header(0xD0, payload_len);
+                for (sid, v) in fields {
+                    let (sid_bytes, sid_len) = encode_varuint_buf(*sid as u64);
+                    self.buf.extend_from_slice(&sid_bytes[..sid_len]);
+                    self.write_value_with_sizes(v, sizes, size_idx);
+                }
+            }
+            IonValue::Annotated(ann, inner) => {
+                if ann.is_empty() {
+                    self.write_value_with_sizes(inner, sizes, size_idx);
+                } else {
+                    let payload_len = sizes[*size_idx];
+                    *size_idx += 1;
+                    self.write_annotated_with_sizes(ann, inner, payload_len, sizes, size_idx);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn write_container_header(&mut self, type_nibble: u8, payload_len: usize) {
+        if payload_len < 14 {
+            self.buf.push(type_nibble | (payload_len as u8));
+        } else {
+            self.buf.push(type_nibble | 0x0E);
+            let (len_bytes, len_count) = encode_varuint_buf(payload_len as u64);
+            self.buf.extend_from_slice(&len_bytes[..len_count]);
+        }
+    }
+
+    fn write_annotated_with_sizes(
+        &mut self,
+        annotations: &[u32],
+        inner: &IonValue,
+        payload_len: usize,
+        sizes: &[usize],
+        size_idx: &mut usize,
+    ) {
+        let mut ann_stack = [0u8; 32];
+        let mut ann_stack_len = 0usize;
+        let mut ann_heap: Option<Vec<u8>> = None;
+
+        for &ann in annotations {
+            let (sid_bytes, sid_len) = encode_varuint_buf(ann as u64);
+            if let Some(ref mut heap) = ann_heap {
+                heap.extend_from_slice(&sid_bytes[..sid_len]);
+            } else if ann_stack_len + sid_len <= ann_stack.len() {
+                ann_stack[ann_stack_len..ann_stack_len + sid_len]
+                    .copy_from_slice(&sid_bytes[..sid_len]);
+                ann_stack_len += sid_len;
+            } else {
+                let mut heap = Vec::with_capacity(ann_stack_len + sid_len + 16);
+                heap.extend_from_slice(&ann_stack[..ann_stack_len]);
+                heap.extend_from_slice(&sid_bytes[..sid_len]);
+                ann_heap = Some(heap);
+            }
+        }
+
+        let ann_slice: &[u8] = match ann_heap {
+            Some(ref heap) => heap.as_slice(),
+            None => &ann_stack[..ann_stack_len],
+        };
+        let (ann_len_bytes, ann_len_count) = encode_varuint_buf(ann_slice.len() as u64);
+
+        self.write_container_header(0xE0, payload_len);
+        self.buf.extend_from_slice(&ann_len_bytes[..ann_len_count]);
+        self.buf.extend_from_slice(ann_slice);
+        self.write_value_with_sizes(inner, sizes, size_idx);
     }
 
     /// Serializes an Ion Decimal (type 5) with VarInt exponent and sign-magnitude coefficient.
@@ -366,37 +567,16 @@ impl IonWriter {
             self.write_value(val);
             return;
         }
-        let mut ann_stack = [0u8; 32];
-        let mut ann_stack_len = 0usize;
-        let mut ann_heap: Option<Vec<u8>> = None;
-
-        for &ann in annotations {
-            let (sid_bytes, sid_len) = encode_varuint_buf(ann as u64);
-            if let Some(ref mut heap) = ann_heap {
-                heap.extend_from_slice(&sid_bytes[..sid_len]);
-            } else if ann_stack_len + sid_len <= ann_stack.len() {
-                ann_stack[ann_stack_len..ann_stack_len + sid_len]
-                    .copy_from_slice(&sid_bytes[..sid_len]);
-                ann_stack_len += sid_len;
-            } else {
-                let mut heap = Vec::with_capacity(ann_stack_len + sid_len + 16);
-                heap.extend_from_slice(&ann_stack[..ann_stack_len]);
-                heap.extend_from_slice(&sid_bytes[..sid_len]);
-                ann_heap = Some(heap);
-            }
-        }
-
-        let ann_slice: &[u8] = match ann_heap {
-            Some(ref heap) => heap.as_slice(),
-            None => &ann_stack[..ann_stack_len],
-        };
-        let (ann_len_bytes, ann_len_count) = encode_varuint_buf(ann_slice.len() as u64);
-
-        self.write_container_in_place(0xE0, |w| {
-            w.buf.extend_from_slice(&ann_len_bytes[..ann_len_count]);
-            w.buf.extend_from_slice(ann_slice);
-            w.write_value(val);
-        });
+        let mut sizes = Vec::new();
+        let inner_len = collect_container_sizes(val, &mut sizes);
+        let ann_bytes_len: usize = annotations.iter().map(|&a| varuint_len(a as u64)).sum();
+        let ann_len_count = varuint_len(ann_bytes_len as u64);
+        let payload_len = ann_len_count + ann_bytes_len + inner_len;
+        let total_len = typed_encoded_len(payload_len);
+        self.buf.reserve(total_len);
+        let mut size_idx = 0usize;
+        self.write_annotated_with_sizes(annotations, val, payload_len, &sizes, &mut size_idx);
+        debug_assert_eq!(size_idx, sizes.len());
     }
 
     fn write_float(&mut self, val: f64) {
@@ -437,48 +617,6 @@ impl IonWriter {
         }
         let (bytes, len) = Self::int_to_big_endian_buf(sid as u64);
         self.write_typed_bytes(0x70, &bytes[..len]);
-    }
-
-    fn write_container_in_place<F>(&mut self, type_nibble: u8, write_body: F)
-    where
-        F: FnOnce(&mut Self),
-    {
-        let header_start = self.buf.len();
-        self.buf.push(0);
-        let payload_start = header_start + 1;
-        write_body(self);
-        let payload_end = self.buf.len();
-        let payload_len = payload_end - payload_start;
-        if payload_len < 14 {
-            self.buf[header_start] = type_nibble | (payload_len as u8);
-        } else {
-            let (len_bytes, len_count) = encode_varuint_buf(payload_len as u64);
-            self.buf[header_start] = type_nibble | 0x0E;
-            self.buf.resize(payload_end + len_count, 0);
-            self.buf
-                .copy_within(payload_start..payload_end, payload_start + len_count);
-            self.buf[payload_start..payload_start + len_count]
-                .copy_from_slice(&len_bytes[..len_count]);
-        }
-    }
-
-    fn write_list(&mut self, items: &[IonValue]) {
-        self.write_container_in_place(0xB0, |w| {
-            for item in items {
-                w.write_value(item);
-            }
-        });
-    }
-
-    fn write_struct(&mut self, fields: &[(u32, IonValue)]) {
-        self.write_container_in_place(0xD0, |w| {
-            for (sid, val) in fields {
-                // Field SID as VarUInt
-                let (sid_bytes, sid_len) = encode_varuint_buf(*sid as u64);
-                w.buf.extend_from_slice(&sid_bytes[..sid_len]);
-                w.write_value(val);
-            }
-        });
     }
 
     fn write_typed_bytes(&mut self, type_nibble: u8, payload: &[u8]) {
@@ -1867,5 +2005,81 @@ mod tests {
             "Unexpected error: {:?}",
             err
         );
+    }
+
+    #[test]
+    fn test_ion_writer_single_pass_byte_exact_and_no_shift() {
+        // Verify single-pass pre-sized serialization produces exact Ion 1.0 binary bytes
+        // for containers < 14 bytes, == 14 bytes, >> 14 bytes, nested structs/lists/annotations,
+        // and round-trips through IonReader without length mismatches.
+        let mut long_list = Vec::new();
+        for i in 0..50 {
+            long_list.push(IonValue::Struct(vec![
+                (155, IonValue::Int(900 + i)),
+                (
+                    142,
+                    IonValue::List(vec![IonValue::Struct(vec![
+                        (143, IonValue::Int(0)),
+                        (144, IonValue::Int(5)),
+                        (157, IonValue::Symbol(852)),
+                    ])]),
+                ),
+                (145, IonValue::String(format!("Paragraph payload #{i}"))),
+            ]));
+        }
+
+        let val = IonValue::Annotated(
+            vec![259, 900],
+            Box::new(IonValue::Struct(vec![
+                (176, IonValue::Symbol(853)),
+                (146, IonValue::List(long_list)),
+                (19, IonValue::Float(-0.0)),
+                (20, IonValue::Float(0.0)),
+                (21, IonValue::Decimal("1.2500e-2".to_string())),
+                (22, IonValue::Blob(vec![0xAA; 20])),
+                (23, IonValue::Null),
+                (24, IonValue::Bool(true)),
+                (25, IonValue::Int(i64::MIN)),
+            ])),
+        );
+
+        let mut writer = IonWriter::new();
+        writer.write_bvm();
+        writer.write_value(&val);
+        let bytes = writer.into_bytes();
+
+        let mut reader = IonReader::new(&bytes);
+        let decoded = reader.decode_all().expect("Must decode cleanly");
+        assert_eq!(decoded.len(), 1);
+        assert!(reader.is_empty());
+
+        // Also check exact length prediction matches written bytes
+        let mut sizes = Vec::new();
+        let predicted = collect_container_sizes(&val, &mut sizes);
+        assert_eq!(ION_BVM.len() + predicted, bytes.len());
+
+        // Boundary check: 13-byte vs 14-byte container payloads and empty Annotated
+        for n_items in [0usize, 13, 14, 127, 128] {
+            let boundary_val = IonValue::Annotated(
+                vec![],
+                Box::new(IonValue::List(vec![IonValue::Null; n_items])),
+            );
+            let mut w = IonWriter::new();
+            w.write_bvm();
+            w.write_value(&boundary_val);
+            let out = w.into_bytes();
+
+            let mut s = Vec::new();
+            let pred = collect_container_sizes(&boundary_val, &mut s);
+            assert_eq!(
+                ION_BVM.len() + pred,
+                out.len(),
+                "Length mismatch for n_items={n_items}"
+            );
+
+            let mut r = IonReader::new(&out);
+            let dec = r.decode_all().expect("Boundary list must decode");
+            assert_eq!(dec, vec![IonValue::List(vec![IonValue::Null; n_items])]);
+        }
     }
 }

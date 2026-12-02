@@ -66,6 +66,7 @@ impl StyleKeyRef for BorrowedStyleKey<'_> {
 
 type StyleTokenCache = HashMap<OwnedStyleKey, Vec<String>>;
 type StyleDeclCache = HashMap<OwnedStyleKey, String>;
+type StyleParsedDeclCache = HashMap<OwnedStyleKey, Arc<[(Cow<'static, str>, String)]>>;
 
 /// Element-level CSS style cache to avoid redundant cascade evaluations,
 /// regex matching, and string allocations on recurring HTML elements.
@@ -74,6 +75,7 @@ pub struct ElementStyleCache {
     style_cache: RefCell<StyleTokenCache>,
     first_letter_cache: RefCell<StyleTokenCache>,
     decl_cache: RefCell<StyleDeclCache>,
+    parsed_decl_cache: RefCell<StyleParsedDeclCache>,
 }
 
 impl ElementStyleCache {
@@ -152,11 +154,39 @@ impl ElementStyleCache {
         resolved
     }
 
+    /// Resolves or retrieves cached pre-tokenized declaration slices for `(tag, class_attr)`
+    /// before merging with an element's inline `style="..."` attribute.
+    pub fn get_or_resolve_decls<F>(
+        &self,
+        tag: &str,
+        class_attr: Option<&str>,
+        resolve: F,
+    ) -> Arc<[(Cow<'static, str>, String)]>
+    where
+        F: FnOnce(&str, Option<&str>) -> Vec<(Cow<'static, str>, String)>,
+    {
+        let lookup = BorrowedStyleKey(tag, class_attr);
+        if let Some(cached) = self
+            .parsed_decl_cache
+            .borrow()
+            .get(&lookup as &dyn StyleKeyRef)
+        {
+            return Arc::clone(cached);
+        }
+        let resolved: Arc<[(Cow<'static, str>, String)]> = resolve(tag, class_attr).into();
+        self.parsed_decl_cache.borrow_mut().insert(
+            OwnedStyleKey(tag.to_string(), class_attr.map(|s| s.to_string())),
+            Arc::clone(&resolved),
+        );
+        resolved
+    }
+
     /// Clears the cached entries.
     pub fn clear(&self) {
         self.style_cache.borrow_mut().clear();
         self.first_letter_cache.borrow_mut().clear();
         self.decl_cache.borrow_mut().clear();
+        self.parsed_decl_cache.borrow_mut().clear();
     }
 }
 
@@ -603,12 +633,12 @@ impl<'a> CssCascade<'a> {
         self.base.has_link_pseudo || self.overlay.is_some_and(|ov| ov.has_link_pseudo)
     }
 
-    fn resolve_layered(
+    fn collect_sorted_matched_rules(
         &self,
         tag: &str,
         class_attr: Option<&str>,
         pseudo: SelectorPseudo,
-    ) -> String {
+    ) -> Vec<((usize, usize), u8, usize, &'a CssRule)> {
         let is_empty_for_pseudo = |sheet: &CssStylesheet| {
             sheet.rules.is_empty()
                 || (pseudo == SelectorPseudo::FirstLetter && !sheet.has_first_letter)
@@ -618,7 +648,7 @@ impl<'a> CssCascade<'a> {
         let base_empty = is_empty_for_pseudo(self.base);
         let overlay_empty = self.overlay.is_none_or(is_empty_for_pseudo);
         if base_empty && overlay_empty {
-            return String::new();
+            return Vec::new();
         }
 
         let classes = ElementClasses::from_attr(class_attr);
@@ -631,12 +661,22 @@ impl<'a> CssCascade<'a> {
         if !overlay_empty && let Some(ov) = self.overlay {
             ov.collect_matching_rules(tag, class_slice, pseudo, 1, &mut matched);
         }
-        if matched.is_empty() {
-            return String::new();
-        }
         if matched.len() > 1 {
             matched.sort_by_key(|(spec, tier, order, _)| (*spec, *tier, *order));
             matched.dedup_by_key(|(_, tier, order, _)| (*tier, *order));
+        }
+        matched
+    }
+
+    fn resolve_layered(
+        &self,
+        tag: &str,
+        class_attr: Option<&str>,
+        pseudo: SelectorPseudo,
+    ) -> String {
+        let matched = self.collect_sorted_matched_rules(tag, class_attr, pseudo);
+        if matched.is_empty() {
+            return String::new();
         }
 
         let total_len: usize = matched
@@ -670,6 +710,35 @@ impl<'a> CssCascade<'a> {
         out
     }
 
+    fn resolve_decls_layered(
+        &self,
+        tag: &str,
+        class_attr: Option<&str>,
+        pseudo: SelectorPseudo,
+    ) -> Vec<(Cow<'static, str>, String)> {
+        let matched = self.collect_sorted_matched_rules(tag, class_attr, pseudo);
+        if matched.is_empty() {
+            return Vec::new();
+        }
+        let total_decls: usize = matched.iter().map(|(_, _, _, r)| r.decls.len()).sum();
+        let mut out = Vec::with_capacity(total_decls);
+        for (_, _, _, r) in &matched {
+            for (p, v, imp) in r.decls.iter() {
+                if !*imp {
+                    out.push((p.clone(), v.clone()));
+                }
+            }
+        }
+        for (_, _, _, r) in &matched {
+            for (p, v, imp) in r.decls.iter() {
+                if *imp {
+                    out.push((p.clone(), v.clone()));
+                }
+            }
+        }
+        out
+    }
+
     /// Returns cascaded declarations for an element across `base` and optional `overlay`.
     pub fn declarations_for(&self, tag: &str, class_attr: Option<&str>) -> String {
         self.resolve_layered(tag, class_attr, SelectorPseudo::None)
@@ -688,6 +757,42 @@ impl<'a> CssCascade<'a> {
     /// Returns cascaded `:visited` declarations across `base` and optional `overlay`.
     pub fn link_visited_declarations_for(&self, tag: &str, class_attr: Option<&str>) -> String {
         self.resolve_layered(tag, class_attr, SelectorPseudo::Visited)
+    }
+
+    /// Returns pre-tokenized cascaded declarations for an element without string re-serialization.
+    pub fn decls_for(
+        &self,
+        tag: &str,
+        class_attr: Option<&str>,
+    ) -> Vec<(Cow<'static, str>, String)> {
+        self.resolve_decls_layered(tag, class_attr, SelectorPseudo::None)
+    }
+
+    /// Returns pre-tokenized cascaded `::first-letter` declarations without string re-serialization.
+    pub fn first_letter_decls_for(
+        &self,
+        tag: &str,
+        class_attr: Option<&str>,
+    ) -> Vec<(Cow<'static, str>, String)> {
+        self.resolve_decls_layered(tag, class_attr, SelectorPseudo::FirstLetter)
+    }
+
+    /// Returns pre-tokenized cascaded `:link` declarations without string re-serialization.
+    pub fn link_unvisited_decls_for(
+        &self,
+        tag: &str,
+        class_attr: Option<&str>,
+    ) -> Vec<(Cow<'static, str>, String)> {
+        self.resolve_decls_layered(tag, class_attr, SelectorPseudo::Link)
+    }
+
+    /// Returns pre-tokenized cascaded `:visited` declarations without string re-serialization.
+    pub fn link_visited_decls_for(
+        &self,
+        tag: &str,
+        class_attr: Option<&str>,
+    ) -> Vec<(Cow<'static, str>, String)> {
+        self.resolve_decls_layered(tag, class_attr, SelectorPseudo::Visited)
     }
 }
 

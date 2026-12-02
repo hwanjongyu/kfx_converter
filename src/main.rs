@@ -35,7 +35,7 @@ struct Args {
     output: Option<PathBuf>,
 
     /// Inspect / dump KFX container metadata and chunks
-    #[arg(short, long)]
+    #[arg(short, long, conflicts_with_all = ["output", "sync"])]
     inspect: bool,
 
     /// Automatically synchronize converted book to connected Kindle device
@@ -65,8 +65,9 @@ struct Args {
     content_type: CliContentType,
 }
 
-/// Folds space-separated `-w true|false` and `--word-wise true|false` pairs into `=...`
-/// before Clap parsing while leaving `-w book.epub` and arguments after `--` untouched.
+/// Normalizes `-w true|false`, `--word-wise true|false`, `=`-joined case variants
+/// (`--word-wise=FALSE`, `-w=TRUE`), and combined short flags (`-sw false`) before Clap
+/// parsing while skipping option values (`-o`, `-c`) and arguments after `--`.
 fn normalize_cli_args<I, S>(args: I) -> Vec<OsString>
 where
     I: IntoIterator<Item = S>,
@@ -76,10 +77,17 @@ where
     let mut out = Vec::with_capacity(raw.len());
     let mut i = 0usize;
     let mut after_double_dash = false;
+    let mut skip_next_value = false;
 
     while i < raw.len() {
         let cur = &raw[i];
         if i == 0 || after_double_dash {
+            out.push(cur.clone());
+            i += 1;
+            continue;
+        }
+        if skip_next_value {
+            skip_next_value = false;
             out.push(cur.clone());
             i += 1;
             continue;
@@ -91,17 +99,89 @@ where
             continue;
         }
 
-        if let Some(flag_str) = cur.to_str()
-            && (flag_str == "-w" || flag_str == "--word-wise")
-            && let Some(next) = raw.get(i + 1).and_then(|s| s.to_str())
-            && (next.eq_ignore_ascii_case("true") || next.eq_ignore_ascii_case("false"))
-        {
-            let mut combined = OsString::from(flag_str);
-            combined.push("=");
-            combined.push(next.to_ascii_lowercase());
-            out.push(combined);
-            i += 2;
-            continue;
+        if let Some(flag_str) = cur.to_str() {
+            if let Some((flag, val)) = flag_str.split_once('=') {
+                if val.eq_ignore_ascii_case("true") || val.eq_ignore_ascii_case("false") {
+                    if flag == "-w" || flag == "--word-wise" {
+                        out.push(OsString::from(format!(
+                            "{}={}",
+                            flag,
+                            val.to_ascii_lowercase()
+                        )));
+                        i += 1;
+                        continue;
+                    }
+                    if let Some(short_body) = flag.strip_prefix('-')
+                        && !short_body.starts_with('-')
+                        && short_body.len() >= 2
+                        && short_body.ends_with('w')
+                        && short_body[..short_body.len() - 1]
+                            .bytes()
+                            .all(|b| matches!(b, b'i' | b's'))
+                    {
+                        out.push(OsString::from(format!(
+                            "-{}",
+                            &short_body[..short_body.len() - 1]
+                        )));
+                        out.push(OsString::from(format!("-w={}", val.to_ascii_lowercase())));
+                        i += 1;
+                        continue;
+                    }
+                }
+                out.push(cur.clone());
+                i += 1;
+                continue;
+            }
+
+            if matches!(flag_str, "-o" | "--output" | "-c" | "--content-type") {
+                skip_next_value = true;
+                out.push(cur.clone());
+                i += 1;
+                continue;
+            }
+
+            if (flag_str == "-w" || flag_str == "--word-wise")
+                && let Some(next) = raw.get(i + 1).and_then(|s| s.to_str())
+                && (next.eq_ignore_ascii_case("true") || next.eq_ignore_ascii_case("false"))
+            {
+                let mut combined = OsString::from(flag_str);
+                combined.push("=");
+                combined.push(next.to_ascii_lowercase());
+                out.push(combined);
+                i += 2;
+                continue;
+            }
+
+            if let Some(short_body) = flag_str.strip_prefix('-')
+                && !short_body.starts_with('-')
+                && short_body.len() >= 2
+            {
+                let bytes = short_body.as_bytes();
+                let mut handled_bundle = false;
+                for (idx, &b) in bytes.iter().enumerate() {
+                    if b == b'o' || b == b'c' {
+                        if idx + 1 == bytes.len() {
+                            skip_next_value = true;
+                        }
+                        break;
+                    }
+                    if b == b'w'
+                        && idx + 1 == bytes.len()
+                        && bytes[..idx].iter().all(|&p| matches!(p, b'i' | b's'))
+                        && let Some(next) = raw.get(i + 1).and_then(|s| s.to_str())
+                        && (next.eq_ignore_ascii_case("true") || next.eq_ignore_ascii_case("false"))
+                    {
+                        out.push(OsString::from(format!("-{}", &short_body[..idx])));
+                        out.push(OsString::from(format!("-w={}", next.to_ascii_lowercase())));
+                        i += 2;
+                        handled_bundle = true;
+                        break;
+                    }
+                }
+                if handled_bundle {
+                    continue;
+                }
+            }
         }
 
         out.push(cur.clone());
@@ -111,8 +191,38 @@ where
     out
 }
 
+fn parse_cli_args<I, S>(args: I) -> Result<Args, clap::Error>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<OsString>,
+{
+    use clap::{CommandFactory, FromArgMatches, parser::ValueSource};
+
+    let mut cmd = Args::command();
+    let matches = cmd.try_get_matches_from_mut(normalize_cli_args(args))?;
+    let parsed = Args::from_arg_matches(&matches)?;
+    if parsed.inspect {
+        if matches.value_source("word_wise") == Some(ValueSource::CommandLine) {
+            return Err(cmd.error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "the argument '--inspect' cannot be used with '--word-wise'",
+            ));
+        }
+        if matches.value_source("content_type") == Some(ValueSource::CommandLine) {
+            return Err(cmd.error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "the argument '--inspect' cannot be used with '--content-type'",
+            ));
+        }
+    }
+    Ok(parsed)
+}
+
 fn main() {
-    let args = Args::parse_from(normalize_cli_args(std::env::args_os()));
+    let args = match parse_cli_args(std::env::args_os()) {
+        Ok(a) => a,
+        Err(e) => e.exit(),
+    };
 
     println!("=== Rust KFX Converter v{} ===", env!("CARGO_PKG_VERSION"));
     println!("Target: {:?}", args.input);
@@ -190,9 +300,9 @@ fn main() {
                 if let Some(err) = &report.sdr_error {
                     eprintln!("Warning: Companion .sdr sidecar deployment failed: {err}");
                 }
-                if report.word_wise_error.is_none()
-                    && report.sdr_error.is_none()
+                if report.word_wise_kll_emitted
                     && let Some(gloss_count) = report.word_wise_glosses
+                    && gloss_count > 0
                 {
                     println!(
                         "  [ENHANCEMENT] Word Wise sidecar generated ({} glosses)",
@@ -208,25 +318,21 @@ fn main() {
                     }
                 } else if args.sync {
                     if let Some(err) = report.sync_error {
-                        eprintln!("-> [SYNC WARNING] Failed to transfer to device: {}", err);
+                        eprintln!("-> [SYNC ERROR] Failed to transfer to device: {}", err);
                     } else if let Some(usb) =
                         kfx_converter::KindleSync::probe_unmounted_usb_kindle()
                     {
                         eprintln!(
-                            "-> [SYNC NOTICE] Amazon Kindle USB hardware (1949:{}, '{}') detected, but no active filesystem mount was found.",
+                            "-> [SYNC ERROR] Amazon Kindle USB hardware (1949:{}, '{}') detected, but no active filesystem mount was found.",
                             usb.product_id, usb.product_name
                         );
                         eprintln!(
                             "-> [TIP] In headless Linux or Docker, mount with 'jmtpfs /media/Kindle' or specify 'KINDLE_ROOT=/path/to/mount'."
                         );
                     } else {
-                        println!("-> [SYNC NOTICE] No Kindle device detected (USB / MTP).");
+                        eprintln!("-> [SYNC ERROR] No Kindle device detected (USB / MTP).");
                     }
-                } else if let Some(root) = kfx_converter::KindleSync::detect_kindle_root() {
-                    println!(
-                        "-> [TIP] Connected Kindle detected at {:?}. Use '--sync' ('-s') to automatically install with lockscreen cover thumbnails.",
-                        root
-                    );
+                    std::process::exit(1);
                 }
             }
             Err(e) => {
@@ -318,5 +424,57 @@ mod tests {
             .is_err(),
             "Invalid content type must fail at parse time"
         );
+    }
+
+    #[test]
+    fn test_normalize_cli_args_equals_case_combined_short_and_value_skip() {
+        let eq_upper_false =
+            parse_cli_args(["kfx-conv", "book.epub", "--word-wise=FALSE"]).unwrap();
+        assert!(!eq_upper_false.word_wise);
+
+        let short_eq_false = parse_cli_args(["kfx-conv", "book.epub", "-w=FALSE"]).unwrap();
+        assert!(!short_eq_false.word_wise);
+
+        let eq_upper_true = parse_cli_args(["kfx-conv", "book.epub", "--word-wise=TRUE"]).unwrap();
+        assert!(eq_upper_true.word_wise);
+
+        let combined_sw = parse_cli_args(["kfx-conv", "book.epub", "-sw", "FALSE"]).unwrap();
+        assert!(combined_sw.sync);
+        assert!(!combined_sw.word_wise);
+
+        // `-o -w` treats `-w` as `-o`'s output path, NOT as a word-wise flag
+        let norm_skip = normalize_cli_args(["kfx-conv", "-o", "-w", "false", "book.epub"]);
+        assert_eq!(
+            norm_skip,
+            vec![
+                OsString::from("kfx-conv"),
+                OsString::from("-o"),
+                OsString::from("-w"),
+                OsString::from("false"),
+                OsString::from("book.epub"),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_cli_inspect_conflicts() {
+        let ok = parse_cli_args(["kfx-conv", "book.kfx", "--inspect"])
+            .expect("plain --inspect must succeed");
+        assert!(ok.inspect);
+
+        for bad in [
+            vec!["kfx-conv", "book.kfx", "--inspect", "-o", "out.kfx"],
+            vec!["kfx-conv", "book.kfx", "--inspect", "--sync"],
+            vec!["kfx-conv", "book.kfx", "--inspect", "-c", "PDOC"],
+            vec!["kfx-conv", "book.kfx", "--inspect", "-w", "false"],
+            vec!["kfx-conv", "book.kfx", "--inspect", "--word-wise"],
+        ] {
+            let err = parse_cli_args(bad.clone()).expect_err("Conflicting flags must fail");
+            assert_eq!(
+                err.exit_code(),
+                2,
+                "Expected Clap conflict exit code 2 for {bad:?}"
+            );
+        }
     }
 }

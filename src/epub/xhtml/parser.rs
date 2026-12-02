@@ -15,7 +15,7 @@ use super::{
 };
 use crate::css::{CssCascade, ElementStyleCache};
 use crate::epub::archive::decode_percent;
-use crate::epub::css_style::sanitize_link_state_css;
+use crate::epub::css_style::{sanitize_css_decls, sanitize_link_state_decls};
 use crate::epub::ruby::RubyState;
 use crate::ir::{Block, TextSpan};
 
@@ -205,25 +205,20 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
         }
         let tag_str = String::from_utf8_lossy(tag);
         if let Some(inline) = inline_style {
-            let decls = self.style_cache.get_or_resolve_declarations(
-                &tag_str,
-                class_attr.as_deref(),
-                |t, c| self.css.declarations_for(t, c),
-            );
-            if decls.is_empty() {
-                sanitize_css_style(&inline)
-            } else {
-                let combined = format!("{}; {}", decls, inline);
-                sanitize_css_style(&combined)
-            }
+            let decls =
+                self.style_cache
+                    .get_or_resolve_decls(&tag_str, class_attr.as_deref(), |t, c| {
+                        self.css.decls_for(t, c)
+                    });
+            sanitize_css_decls(&decls, Some(&inline))
         } else {
             self.style_cache
                 .get_or_resolve_style(&tag_str, class_attr.as_deref(), |t, c| {
-                    let decls = self.css.declarations_for(t, c);
+                    let decls = self.css.decls_for(t, c);
                     if decls.is_empty() {
                         Vec::new()
                     } else {
-                        sanitize_css_style(&decls)
+                        sanitize_css_decls(&decls, None)
                     }
                 })
         }
@@ -241,11 +236,11 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
         let tag_str = String::from_utf8_lossy(tag);
         self.style_cache
             .get_or_resolve_first_letter(&tag_str, class_attr.as_deref(), |t, c| {
-                let decls = self.css.first_letter_declarations_for(t, c);
+                let decls = self.css.first_letter_decls_for(t, c);
                 if decls.is_empty() {
                     Vec::new()
                 } else {
-                    sanitize_css_style(&decls)
+                    sanitize_css_decls(&decls, None)
                 }
             })
     }
@@ -1680,20 +1675,18 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                 if href.is_some() && self.css.has_link_pseudo() {
                     let unvisited = self
                         .css
-                        .link_unvisited_declarations_for("a", class_attr.as_deref());
+                        .link_unvisited_decls_for("a", class_attr.as_deref());
                     if !unvisited.is_empty() {
                         push_unique_tokens(
                             &mut css_tokens,
-                            sanitize_link_state_css(&unvisited, "link_unvisited_"),
+                            sanitize_link_state_decls(&unvisited, "link_unvisited_"),
                         );
                     }
-                    let visited = self
-                        .css
-                        .link_visited_declarations_for("a", class_attr.as_deref());
+                    let visited = self.css.link_visited_decls_for("a", class_attr.as_deref());
                     if !visited.is_empty() {
                         push_unique_tokens(
                             &mut css_tokens,
-                            sanitize_link_state_css(&visited, "link_visited_"),
+                            sanitize_link_state_decls(&visited, "link_visited_"),
                         );
                     }
                 }

@@ -857,33 +857,48 @@ impl BookIR {
     /// This prevents Kindle reader KPPMainApp (Hermes JS/KUX) from hitting the 240MB pmond memory ceiling.
     /// Also rewrites `toc` and `page_list` targets so navigation remains intact after fragmentation.
     pub fn fragment_large_sections(&mut self, max_chars: usize, max_blocks: usize) {
+        let mut per_section: Vec<(bool, Vec<usize>)> = Vec::with_capacity(self.sections.len());
+        let mut any_fragmented = false;
+
+        for section in &self.sections {
+            if section.blocks.is_empty() {
+                per_section.push((false, Vec::new()));
+                continue;
+            }
+            let mut block_chars = Vec::with_capacity(section.blocks.len());
+            let mut total_chars = 0usize;
+            let mut has_forced_break = false;
+            for b in &section.blocks {
+                let c = b.char_count();
+                total_chars = total_chars.saturating_add(c);
+                block_chars.push(c);
+                if b.has_page_break_before() || b.has_page_break_after() {
+                    has_forced_break = true;
+                }
+            }
+            let needs_split =
+                has_forced_break || total_chars > max_chars || section.blocks.len() > max_blocks;
+            if needs_split {
+                any_fragmented = true;
+            }
+            per_section.push((needs_split, block_chars));
+        }
+
+        if !any_fragmented {
+            return;
+        }
+
         let mut new_sections = Vec::new();
         let mut sec_orig_ids: Vec<String> = Vec::new();
         let mut section_first_part_map: HashMap<String, String> = HashMap::new();
         let mut anchor_part_map: HashMap<(String, String), String> = HashMap::new();
+        let mut actually_split = false;
 
-        for section in std::mem::take(&mut self.sections) {
-            if section.blocks.is_empty() {
-                sec_orig_ids.push(section.id.clone());
-                new_sections.push(section);
-                continue;
-            }
-
-            let total_chars: usize = section.blocks.iter().map(|b| b.char_count()).sum();
-            let has_forced_break = section
-                .blocks
-                .iter()
-                .any(|b| b.has_page_break_before() || b.has_page_break_after());
-
-            if !has_forced_break && total_chars <= max_chars && section.blocks.len() <= max_blocks {
-                // Not fragmented: map anchors directly (first occurrence wins for synthetic IDs)
-                for block in &section.blocks {
-                    for anchor in collect_block_anchors(block, true) {
-                        anchor_part_map
-                            .entry((section.id.clone(), anchor))
-                            .or_insert_with(|| section.id.clone());
-                    }
-                }
+        for (section, (needs_split, cached_chars)) in std::mem::take(&mut self.sections)
+            .into_iter()
+            .zip(per_section)
+        {
+            if !needs_split {
                 sec_orig_ids.push(section.id.clone());
                 new_sections.push(section);
                 continue;
@@ -895,8 +910,7 @@ impl BookIR {
             let orig_id = section.id.clone();
             let orig_title = section.title.clone();
 
-            for block in section.blocks {
-                let block_chars = block.char_count();
+            for (block, block_chars) in section.blocks.into_iter().zip(cached_chars) {
                 let is_forced_break = block.has_page_break_before()
                     || (!current_blocks.is_empty()
                         && current_blocks
@@ -944,11 +958,13 @@ impl BookIR {
                 } else {
                     format!("{} (part {})", orig_title, part_idx)
                 };
-                for b in &current_blocks {
-                    for anchor in collect_block_anchors(b, true) {
-                        anchor_part_map
-                            .entry((orig_id.clone(), anchor))
-                            .or_insert_with(|| final_id.clone());
+                if part_idx > 1 {
+                    for b in &current_blocks {
+                        for anchor in collect_block_anchors(b, true) {
+                            anchor_part_map
+                                .entry((orig_id.clone(), anchor))
+                                .or_insert_with(|| final_id.clone());
+                        }
                     }
                 }
                 sec_orig_ids.push(orig_id.clone());
@@ -960,10 +976,15 @@ impl BookIR {
             }
 
             if part_idx > 1 {
+                actually_split = true;
                 section_first_part_map.insert(orig_id.clone(), format!("{}_p1", orig_id));
             }
         }
         self.sections = new_sections;
+
+        if !actually_split {
+            return;
+        }
 
         // Update TOC references
         fn update_toc_items(
@@ -1077,42 +1098,48 @@ impl BookIR {
     ///
     /// Guarantees that any returned ID points to an existing supported raster image resource in `self.resources`.
     pub fn resolve_cover_resource_id(&self) -> Option<String> {
-        let mut sorted_keys: Vec<&String> = self.resources.keys().collect();
-        sorted_keys.sort();
-
-        let find_image_key = |pred: &dyn Fn(&str) -> bool| -> Option<String> {
-            sorted_keys
-                .iter()
-                .copied()
-                .find(|k| {
-                    self.resources
-                        .get(*k)
-                        .is_some_and(|v| v.is_supported_raster_image() && pred(k))
-                })
-                .cloned()
-        };
-
         // 1. Explicit metadata cover_image_id
-        self.metadata
+        if let Some(id) = self
+            .metadata
             .cover_image_id
             .as_deref()
             .filter(|id| !id.trim().is_empty())
-            .and_then(|id| self.resolve_resource_key(id))
-            // 2. First image block in the first section
-            .or_else(|| {
-                self.sections.first().and_then(|s| {
-                    s.blocks.iter().find_map(|b| match b {
-                        Block::Image { resource_id, .. } => self.resolve_resource_key(resource_id),
-                        _ => None,
-                    })
-                })
+            && let Some(resolved) = self.resolve_resource_key(id)
+        {
+            return Some(resolved);
+        }
+
+        // 2. First image block in the first section
+        if let Some(first_sec) = self.sections.first()
+            && let Some(resolved) = first_sec.blocks.iter().find_map(|b| match b {
+                Block::Image { resource_id, .. } => self.resolve_resource_key(resource_id),
+                _ => None,
             })
-            // 3. Any raster image resource with a key containing "cover"
-            .or_else(|| find_image_key(&|k| k.to_lowercase().contains("cover")))
-            // 4. Any raster image resource with a key containing "thumb"
-            .or_else(|| find_image_key(&|k| k.to_lowercase().contains("thumb")))
-            // 5. Fallback: First raster image resource in the entire book
-            .or_else(|| find_image_key(&|_| true))
+        {
+            return Some(resolved);
+        }
+
+        // Tiers 3..5: deterministic lexicographically smallest key matching cover / thumb / any raster
+        let mut best_cover: Option<&String> = None;
+        let mut best_thumb: Option<&String> = None;
+        let mut best_any: Option<&String> = None;
+
+        for (k, v) in &self.resources {
+            if !v.is_supported_raster_image() {
+                continue;
+            }
+            if best_any.is_none_or(|b| k < b) {
+                best_any = Some(k);
+            }
+            let lc = k.to_lowercase();
+            if lc.contains("cover") && best_cover.is_none_or(|b| k < b) {
+                best_cover = Some(k);
+            } else if lc.contains("thumb") && best_thumb.is_none_or(|b| k < b) {
+                best_thumb = Some(k);
+            }
+        }
+
+        best_cover.or(best_thumb).or(best_any).cloned()
     }
 
     fn normalize_resource_path(raw: &str) -> String {
@@ -1134,40 +1161,47 @@ impl BookIR {
         if norm_target.is_empty() {
             return None;
         }
-        let mut keys: Vec<&String> = self
-            .resources
-            .iter()
-            .filter_map(|(k, v)| v.is_supported_raster_image().then_some(k))
-            .collect();
-        keys.sort();
-
-        for key in &keys {
-            if Self::normalize_resource_path(key) == norm_target {
-                return Some((*key).clone());
-            }
-        }
-        for key in &keys {
-            if Self::normalize_resource_path(key).eq_ignore_ascii_case(&norm_target) {
-                return Some((*key).clone());
-            }
-        }
         let target_file = Path::new(&norm_target)
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("");
-        if !target_file.is_empty() {
-            for key in &keys {
-                let norm_key = Self::normalize_resource_path(key);
+
+        let mut best_exact_norm: Option<&String> = None;
+        let mut best_lc_norm: Option<&String> = None;
+        let mut best_lc_file: Option<&String> = None;
+
+        for (key, asset) in &self.resources {
+            if !asset.is_supported_raster_image() {
+                continue;
+            }
+            let norm_key = Self::normalize_resource_path(key);
+            if norm_key == norm_target {
+                if best_exact_norm.is_none_or(|b| key < b) {
+                    best_exact_norm = Some(key);
+                }
+                continue;
+            }
+            if norm_key.eq_ignore_ascii_case(&norm_target) {
+                if best_lc_norm.is_none_or(|b| key < b) {
+                    best_lc_norm = Some(key);
+                }
+                continue;
+            }
+            if !target_file.is_empty() {
                 let key_file = Path::new(&norm_key)
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("");
-                if !key_file.is_empty() && key_file.eq_ignore_ascii_case(target_file) {
-                    return Some((*key).clone());
+                if !key_file.is_empty()
+                    && key_file.eq_ignore_ascii_case(target_file)
+                    && best_lc_file.is_none_or(|b| key < b)
+                {
+                    best_lc_file = Some(key);
                 }
             }
         }
-        None
+
+        best_exact_norm.or(best_lc_norm).or(best_lc_file).cloned()
     }
 
     fn first_section_contains_cover(&self, cover_res_id: &str) -> bool {
@@ -1424,6 +1458,81 @@ fn collect_block_anchors(block: &Block, include_block_ids: bool) -> Vec<String> 
 #[cfg_attr(not(test), allow(dead_code))]
 fn extract_anchors_from_block(block: &Block) -> Vec<String> {
     collect_block_anchors(block, false)
+}
+
+/// Pre-built O(1) lookup index for resolving `Block::Image.resource_id` against `BookIR::resources`
+/// while preserving deterministic lexicographical canonical tie-breaking.
+#[derive(Debug, Default)]
+pub(crate) struct ResourceKeyIndex {
+    exact_supported: std::collections::HashSet<String>,
+    by_norm: HashMap<String, String>,
+    by_lc_norm: HashMap<String, String>,
+    by_lc_file: HashMap<String, String>,
+}
+
+impl ResourceKeyIndex {
+    pub(crate) fn build(resources: &HashMap<String, ResourceAsset>) -> Self {
+        let mut keys: Vec<&String> = resources
+            .iter()
+            .filter_map(|(k, v)| v.is_supported_raster_image().then_some(k))
+            .collect();
+        keys.sort();
+
+        let mut index = Self {
+            exact_supported: std::collections::HashSet::with_capacity(keys.len()),
+            by_norm: HashMap::with_capacity(keys.len()),
+            by_lc_norm: HashMap::with_capacity(keys.len()),
+            by_lc_file: HashMap::with_capacity(keys.len()),
+        };
+
+        for key in keys {
+            index.exact_supported.insert(key.clone());
+            let norm_key = BookIR::normalize_resource_path(key);
+            if !norm_key.is_empty() {
+                let lc_norm = norm_key.to_ascii_lowercase();
+                if let Some(file) = Path::new(&norm_key).file_name().and_then(|n| n.to_str())
+                    && !file.is_empty()
+                {
+                    index
+                        .by_lc_file
+                        .entry(file.to_ascii_lowercase())
+                        .or_insert_with(|| key.clone());
+                }
+                index.by_norm.entry(norm_key).or_insert_with(|| key.clone());
+                index
+                    .by_lc_norm
+                    .entry(lc_norm)
+                    .or_insert_with(|| key.clone());
+            }
+        }
+        index
+    }
+
+    pub(crate) fn resolve(&self, resource_id: &str) -> Option<String> {
+        if self.exact_supported.contains(resource_id) {
+            return Some(resource_id.to_string());
+        }
+        let norm_target = BookIR::normalize_resource_path(resource_id);
+        if norm_target.is_empty() {
+            return None;
+        }
+        if let Some(k) = self.by_norm.get(&norm_target) {
+            return Some(k.clone());
+        }
+        if let Some(k) = self.by_lc_norm.get(&norm_target.to_ascii_lowercase()) {
+            return Some(k.clone());
+        }
+        let target_file = Path::new(&norm_target)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        if !target_file.is_empty()
+            && let Some(k) = self.by_lc_file.get(&target_file.to_ascii_lowercase())
+        {
+            return Some(k.clone());
+        }
+        None
+    }
 }
 
 #[cfg(test)]
@@ -3064,5 +3173,121 @@ mod tests {
         assert_eq!(book.sections_with_cover().len(), 1);
         book.ensure_cover_section();
         assert_eq!(book.sections.len(), 1);
+    }
+
+    #[test]
+    fn test_fragment_large_sections_fast_path_equivalence() {
+        let mut book = BookIR::default();
+        book.sections.push(Section {
+            id: "sec1".to_string(),
+            title: "Chapter 1".to_string(),
+            blocks: vec![
+                Block::Paragraph {
+                    id: "p1".to_string(),
+                    spans: vec![TextSpan {
+                        text: "Link to anchor".to_string(),
+                        href: Some("sec2#a1".to_string()),
+                        anchor_id: Some("top1".to_string()),
+                        ..Default::default()
+                    }],
+                    style: None,
+                },
+                Block::Paragraph {
+                    id: "p2".to_string(),
+                    spans: vec![TextSpan {
+                        text: "Self link".to_string(),
+                        href: Some("#top1".to_string()),
+                        ..Default::default()
+                    }],
+                    style: None,
+                },
+            ],
+        });
+        book.sections.push(Section {
+            id: "sec2".to_string(),
+            title: "Chapter 2".to_string(),
+            blocks: vec![Block::Paragraph {
+                id: "p3".to_string(),
+                spans: vec![TextSpan {
+                    text: "Target".to_string(),
+                    anchor_id: Some("a1".to_string()),
+                    ..Default::default()
+                }],
+                style: None,
+            }],
+        });
+        book.toc.push(TocItem {
+            title: "Ch 2".to_string(),
+            target_section: "sec2".to_string(),
+            target_anchor: Some("a1".to_string()),
+            children: Vec::new(),
+        });
+        book.page_list.push(PageEntry {
+            page_number: "1".to_string(),
+            target_section: "sec1".to_string(),
+            target_anchor: Some("top1".to_string()),
+        });
+
+        // Fast-path: no section exceeds limits
+        book.fragment_large_sections(DEFAULT_MAX_SECTION_CHARS, DEFAULT_MAX_SECTION_BLOCKS);
+        assert_eq!(book.sections.len(), 2);
+        assert_eq!(book.sections[0].id, "sec1");
+        assert_eq!(book.sections[1].id, "sec2");
+        if let Block::Paragraph { spans, .. } = &book.sections[0].blocks[0] {
+            assert_eq!(spans[0].href.as_deref(), Some("sec2#a1"));
+        } else {
+            panic!("expected paragraph");
+        }
+        if let Block::Paragraph { spans, .. } = &book.sections[0].blocks[1] {
+            assert_eq!(spans[0].href.as_deref(), Some("#top1"));
+        } else {
+            panic!("expected paragraph");
+        }
+        assert_eq!(book.toc[0].target_section, "sec2");
+        assert_eq!(book.page_list[0].target_section, "sec1");
+    }
+
+    #[test]
+    fn test_resource_key_index_parity() {
+        let mut book = BookIR::default();
+        for id in [
+            "OEBPS/Images/cover.jpg",
+            "OEBPS/Images/my cover.png",
+            "OEBPS/Images/Sub/Logo.JPG",
+            "fonts/font.ttf",
+        ] {
+            let mime = if id.ends_with(".ttf") {
+                "font/ttf"
+            } else if id.ends_with(".png") {
+                "image/png"
+            } else {
+                "image/jpeg"
+            };
+            book.resources.insert(
+                id.to_string(),
+                ResourceAsset {
+                    id: id.to_string(),
+                    mime_type: mime.to_string(),
+                    data: vec![1, 2, 3],
+                },
+            );
+        }
+
+        let index = ResourceKeyIndex::build(&book.resources);
+        for query in [
+            "OEBPS/Images/cover.jpg",
+            "./OEBPS/Text/../Images/my%20cover.png",
+            "oebps/images/sub/logo.jpg",
+            "Logo.JPG",
+            "fonts/font.ttf",
+            "missing.png",
+            "",
+        ] {
+            assert_eq!(
+                index.resolve(query),
+                book.resolve_resource_key(query),
+                "ResourceKeyIndex mismatch for query {query:?}"
+            );
+        }
     }
 }

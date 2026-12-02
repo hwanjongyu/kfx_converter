@@ -1,32 +1,51 @@
 //! CSS style declaration sanitizer and token converter for EPUB formatting.
 
-/// Performs a last-wins merge of CSS declarations in O(N), preserving first-seen property order.
-fn merge_css_declarations(style_str: &str) -> Vec<(std::borrow::Cow<'static, str>, String)> {
-    let mut merged: Vec<(std::borrow::Cow<'static, str>, String)> = Vec::new();
+/// Performs a last-wins merge of pre-tokenized CSS declarations plus an optional inline
+/// `style="..."` string in O(N), preserving first-seen property order.
+fn merge_css_decls_with_inline(
+    decls: &[(std::borrow::Cow<'static, str>, String)],
+    inline: Option<&str>,
+) -> Vec<(std::borrow::Cow<'static, str>, String)> {
+    let mut merged: Vec<(std::borrow::Cow<'static, str>, String)> = Vec::with_capacity(decls.len());
     let mut prop_indices: std::collections::HashMap<std::borrow::Cow<'static, str>, usize> =
-        std::collections::HashMap::new();
-    for declaration in crate::css::split_declarations_quote_aware(style_str) {
-        let decl = declaration.trim();
-        if decl.is_empty() {
-            continue;
+        std::collections::HashMap::with_capacity(decls.len());
+
+    for (p, val) in decls {
+        let v = val.to_ascii_lowercase();
+        if let Some(&idx) = prop_indices.get(p) {
+            merged[idx].1 = v;
+        } else {
+            let idx = merged.len();
+            prop_indices.insert(p.clone(), idx);
+            merged.push((p.clone(), v));
         }
-        if let Some((prop, val)) = decl.split_once(':') {
-            let p_trim = prop.trim();
-            if p_trim.is_empty() {
+    }
+
+    if let Some(style_str) = inline {
+        for declaration in crate::css::split_declarations_quote_aware(style_str) {
+            let decl = declaration.trim();
+            if decl.is_empty() {
                 continue;
             }
-            let p_lc = p_trim.to_ascii_lowercase();
-            let p = crate::css::intern_css_property(&p_lc);
-            let v = crate::css::strip_css_important(val).to_ascii_lowercase();
-            if let Some(&idx) = prop_indices.get(&p) {
-                merged[idx].1 = v;
-            } else {
-                let idx = merged.len();
-                prop_indices.insert(p.clone(), idx);
-                merged.push((p, v));
+            if let Some((prop, val)) = decl.split_once(':') {
+                let p_trim = prop.trim();
+                if p_trim.is_empty() {
+                    continue;
+                }
+                let p_lc = p_trim.to_ascii_lowercase();
+                let p = crate::css::intern_css_property(&p_lc);
+                let v = crate::css::strip_css_important(val).to_ascii_lowercase();
+                if let Some(&idx) = prop_indices.get(&p) {
+                    merged[idx].1 = v;
+                } else {
+                    let idx = merged.len();
+                    prop_indices.insert(p.clone(), idx);
+                    merged.push((p, v));
+                }
             }
         }
     }
+
     merged
 }
 
@@ -39,7 +58,19 @@ fn merge_css_declarations(style_str: &str) -> Vec<(std::borrow::Cow<'static, str
 /// - Dark mode safety filtering (ignores pure black text color)
 /// - Font size ratio to bucket token conversion
 pub fn sanitize_css_style(style_str: &str) -> Vec<String> {
-    let merged = merge_css_declarations(style_str);
+    sanitize_css_decls(&[], Some(style_str))
+}
+
+/// Converts pre-tokenized stylesheet declarations plus an optional inline `style="..."`
+/// string directly into normalized BookIR style tokens without a serialize-reparse round-trip.
+pub fn sanitize_css_decls(
+    decls: &[(std::borrow::Cow<'static, str>, String)],
+    inline: Option<&str>,
+) -> Vec<String> {
+    if decls.is_empty() && inline.is_none_or(|s| s.trim().is_empty()) {
+        return Vec::new();
+    }
+    let merged = merge_css_decls_with_inline(decls, inline);
 
     let mut tokens = Vec::new();
     let mut floated = false;
@@ -420,9 +451,28 @@ pub fn parse_dark_mode_safe_rgb(raw: &str) -> Option<(u8, u8, u8)> {
 /// Converts cascaded `:link` or `:visited` CSS declarations into prefixed BookIR link-state
 /// style tokens (e.g. `link_unvisited_underline_none`, `link_visited_color_800080`).
 pub fn sanitize_link_state_css(decls: &str, prefix: &str) -> Vec<String> {
-    let merged = merge_css_declarations(decls);
+    let merged = merge_css_decls_with_inline(&[], Some(decls));
+    sanitize_link_state_merged(&merged, prefix)
+}
+
+/// Direct slice variant of [`sanitize_link_state_css`] avoiding string serialize-reparse.
+pub fn sanitize_link_state_decls(
+    decls: &[(std::borrow::Cow<'static, str>, String)],
+    prefix: &str,
+) -> Vec<String> {
+    if decls.is_empty() {
+        return Vec::new();
+    }
+    let merged = merge_css_decls_with_inline(decls, None);
+    sanitize_link_state_merged(&merged, prefix)
+}
+
+fn sanitize_link_state_merged(
+    merged: &[(std::borrow::Cow<'static, str>, String)],
+    prefix: &str,
+) -> Vec<String> {
     let mut tokens = Vec::new();
-    for (p, v) in &merged {
+    for (p, v) in merged {
         let p = p.as_ref();
         let v = v.as_str();
         match p {
@@ -576,6 +626,65 @@ mod tests {
                 "link_visited_weight_normal",
                 "link_visited_style_normal",
             ]
+        );
+    }
+
+    #[test]
+    fn test_sanitize_css_decls_parity_with_legacy_string_roundtrip() {
+        let mut base = crate::css::CssStylesheet::new();
+        base.add_css(
+            r#"
+            p { text-align: justify; color: #111111 !important; font-family: "Times; New", serif; }
+            p.lead { text-align: left; font-weight: 700; font-size: 1.25em; }
+            a:link { color: #0044AA !important; text-decoration: none; }
+            a:visited { color: #800080; text-decoration: underline; }
+            p.lead::first-letter { font-size: 2.5em; float: left; }
+            "#,
+        );
+        let mut overlay = crate::css::CssStylesheet::new();
+        overlay.add_css("p.lead { font-style: italic; color: #336699; }");
+        let cascade = crate::css::CssCascade::new(&base, Some(&overlay));
+
+        // 1. No inline style
+        let legacy_no_inline = sanitize_css_style(&cascade.declarations_for("p", Some("lead")));
+        let direct_no_inline = sanitize_css_decls(&cascade.decls_for("p", Some("lead")), None);
+        assert_eq!(direct_no_inline, legacy_no_inline);
+
+        // 2. With inline style overriding normal/important declarations
+        let inline = "text-align: center; font-weight: normal; color: #AA0000;";
+        let combined = format!(
+            "{}; {}",
+            cascade.declarations_for("p", Some("lead")),
+            inline
+        );
+        let legacy_with_inline = sanitize_css_style(&combined);
+        let direct_with_inline =
+            sanitize_css_decls(&cascade.decls_for("p", Some("lead")), Some(inline));
+        assert_eq!(direct_with_inline, legacy_with_inline);
+
+        // 3. ::first-letter parity
+        assert_eq!(
+            sanitize_css_decls(&cascade.first_letter_decls_for("p", Some("lead")), None),
+            sanitize_css_style(&cascade.first_letter_declarations_for("p", Some("lead")))
+        );
+
+        // 4. :link and :visited parity
+        assert_eq!(
+            sanitize_link_state_decls(
+                &cascade.link_unvisited_decls_for("a", None),
+                "link_unvisited_"
+            ),
+            sanitize_link_state_css(
+                &cascade.link_unvisited_declarations_for("a", None),
+                "link_unvisited_"
+            )
+        );
+        assert_eq!(
+            sanitize_link_state_decls(&cascade.link_visited_decls_for("a", None), "link_visited_"),
+            sanitize_link_state_css(
+                &cascade.link_visited_declarations_for("a", None),
+                "link_visited_"
+            )
         );
     }
 }

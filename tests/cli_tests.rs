@@ -511,3 +511,154 @@ fn test_cli_sdr_error_with_word_wise_disabled_reports_sdr_not_word_wise() {
         "Must NOT print Word Wise sidecar generated when -w false; stdout={stdout}"
     );
 }
+
+#[test]
+fn test_cli_non_english_omits_word_wise_generated_line() {
+    let temp = common::temp_dir();
+    let epub_path =
+        common::create_minimal_epub(temp.path(), "french.epub", "Livre Francais", "fr", false);
+    let target_kfx = temp.path().join("french.kfx");
+
+    let output = cli_cmd(temp.path())
+        .arg(&epub_path)
+        .arg("-o")
+        .arg(&target_kfx)
+        .output()
+        .expect("Failed to execute binary");
+
+    assert!(
+        output.status.success(),
+        "Non-English conversion must succeed; stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.contains("Word Wise sidecar generated"),
+        "Non-English book skipped .kll emission and must NOT print Word Wise sidecar generated; stdout={stdout}"
+    );
+}
+
+#[test]
+fn test_cli_inspect_with_output_returns_code_2() {
+    let temp = common::temp_dir();
+    let kfx_path = temp.path().join("sample.kfx");
+    common::create_valid_kfx(&kfx_path);
+
+    let output = cli_cmd(temp.path())
+        .arg(&kfx_path)
+        .arg("--inspect")
+        .arg("-o")
+        .arg(temp.path().join("out.kfx"))
+        .output()
+        .expect("Failed to execute binary");
+
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "--inspect -o must fail with Clap conflict exit code 2"
+    );
+}
+
+#[test]
+fn test_cli_sync_with_missing_device_exits_code_1() {
+    let temp = common::temp_dir();
+    let epub_path =
+        common::create_minimal_epub(temp.path(), "sync_fail.epub", "Sync Fail Book", "en", false);
+    let target_kfx = temp.path().join("sync_fail.kfx");
+    let nonexistent_kindle = temp.path().join("no_such_kindle_mount");
+
+    let output = cli_cmd(temp.path())
+        .env("KINDLE_ROOT", &nonexistent_kindle)
+        .env_remove("KINDLE_MOUNT_PATH")
+        .arg(&epub_path)
+        .arg("-o")
+        .arg(&target_kfx)
+        .arg("--sync")
+        .output()
+        .expect("Failed to execute binary");
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "--sync with nonexistent KINDLE_ROOT must exit with code 1; stdout={}, stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("[SYNC ERROR]"),
+        "Expected [SYNC ERROR] diagnostic on stderr, got: {stderr}"
+    );
+}
+
+#[test]
+fn test_cli_zero_gloss_english_omits_word_wise_generated_line() {
+    let temp = common::temp_dir();
+    let simple_xhtml = r#"<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head><title>Chapter 1</title></head>
+<body>
+  <p>The cat sat on the mat.</p>
+</body>
+</html>"#;
+    let epub_path = common::create_epub_with_xhtml(
+        temp.path(),
+        "zero_gloss.epub",
+        "Zero Gloss Book",
+        "en",
+        false,
+        simple_xhtml,
+    );
+    let target_kfx = temp.path().join("zero_gloss.kfx");
+
+    let output = cli_cmd(temp.path())
+        .arg(&epub_path)
+        .arg("-o")
+        .arg(&target_kfx)
+        .output()
+        .expect("Failed to execute binary");
+
+    assert!(
+        output.status.success(),
+        "0-gloss English conversion must succeed; stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.contains("Word Wise sidecar generated"),
+        "0-gloss English book skipped .kll emission and must NOT print Word Wise sidecar generated; stdout={stdout}"
+    );
+    assert!(
+        !stdout.contains("[SYNC"),
+        "Non-sync invocation must not probe or print sync status; stdout={stdout}"
+    );
+}
+
+#[test]
+fn test_cli_word_wise_equals_uppercase_false_and_short_equals_false() {
+    let temp = common::temp_dir();
+    let epub_path =
+        common::create_minimal_epub(temp.path(), "ww_eq.epub", "WW Eq Book", "en", false);
+
+    for (idx, flag) in ["--word-wise=FALSE", "-w=FALSE"].into_iter().enumerate() {
+        let target_kfx = temp.path().join(format!("ww_eq_{idx}.kfx"));
+        let output = cli_cmd(temp.path())
+            .arg(&epub_path)
+            .arg("-o")
+            .arg(&target_kfx)
+            .arg(flag)
+            .output()
+            .expect("Failed to execute binary");
+
+        assert!(
+            output.status.success(),
+            "{flag} must succeed; stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !stdout.contains("Word Wise sidecar generated"),
+            "{flag} must skip Word Wise generation; stdout={stdout}"
+        );
+    }
+}

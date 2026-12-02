@@ -1960,6 +1960,7 @@ impl<'a> KfxPackager<'a> {
 
         for (sec_idx, mut story) in pending_storylines.into_iter().enumerate() {
             let mut outbound_anchors: Vec<u32> = Vec::new();
+            let mut seen_outbound: HashSet<u32> = HashSet::new();
             let mut pending_notes: Vec<PendingNote> = Vec::new();
             let mut seen_notes: HashSet<(String, String)> = HashSet::new();
             let mut story_elements = Vec::with_capacity(story.elements.len());
@@ -1983,7 +1984,7 @@ impl<'a> KfxPackager<'a> {
                         continue;
                     };
 
-                    if !outbound_anchors.contains(&anchor_sym) {
+                    if seen_outbound.insert(anchor_sym) {
                         outbound_anchors.push(anchor_sym);
                     }
 
@@ -2043,7 +2044,7 @@ impl<'a> KfxPackager<'a> {
                 {
                     elem.elem_fields
                         .push((syms.link_to, IonValue::Symbol(anchor_sym)));
-                    if !outbound_anchors.contains(&anchor_sym) {
+                    if seen_outbound.insert(anchor_sym) {
                         outbound_anchors.push(anchor_sym);
                     }
                 }
@@ -2165,6 +2166,7 @@ impl<'a> KfxPackager<'a> {
     ) -> (Vec<SectionPackData>, HashSet<u32>) {
         let (mut section_data, pending_storylines, mut used_styles) =
             self.build_storylines_and_sections_pass1(symbols, styles);
+        self.section_target_index = super::navigation::SectionTargetIndex::build(&section_data);
         self.build_links_and_finalize_storylines(
             symbols,
             styles,

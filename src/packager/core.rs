@@ -29,6 +29,8 @@ pub struct KfxPackager<'a> {
     pub(crate) global_anchor_targets: HashMap<String, (u32, usize, usize)>,
     pub(crate) section_pid_starts: HashMap<u32, usize>,
     pub(crate) resource_symbols: HashMap<String, AllocatedResourceSym>,
+    pub(crate) resource_key_index: crate::ir::ResourceKeyIndex,
+    pub(crate) section_target_index: super::navigation::SectionTargetIndex,
     pub(crate) has_native_tables: bool,
 }
 
@@ -58,6 +60,7 @@ impl<'a> KfxPackager<'a> {
         let sections = book.sections_with_cover();
         let toc = book.toc.clone();
         let page_list = book.page_list.clone();
+        let resource_key_index = crate::ir::ResourceKeyIndex::build(&book.resources);
 
         Self {
             book,
@@ -76,6 +79,8 @@ impl<'a> KfxPackager<'a> {
             global_anchor_targets: HashMap::new(),
             section_pid_starts: HashMap::new(),
             resource_symbols: HashMap::new(),
+            resource_key_index,
+            section_target_index: super::navigation::SectionTargetIndex::default(),
             has_native_tables: false,
         }
     }
@@ -86,7 +91,7 @@ impl<'a> KfxPackager<'a> {
     }
 
     pub(crate) fn resolve_resource_key(&self, resource_id: &str) -> Option<String> {
-        self.book.resolve_resource_key(resource_id)
+        self.resource_key_index.resolve(resource_id)
     }
 
     pub fn container_id(&self) -> &str {
@@ -146,6 +151,7 @@ impl<'a> KfxPackager<'a> {
         self.global_anchor_targets.clear();
         self.section_pid_starts.clear();
         self.resource_symbols.clear();
+        self.section_target_index = super::navigation::SectionTargetIndex::default();
         self.has_native_tables = false;
         let mut symbols = LocalSymbols::new();
 

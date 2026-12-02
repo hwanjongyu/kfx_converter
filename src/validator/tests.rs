@@ -332,28 +332,69 @@ fn test_validator_catches_missing_style_fragment() {
 
 #[test]
 fn test_validator_recursion_depth_limit() {
-    // Build a deeply nested Ion structure (70 levels deep, within IonReader's 128 limit but exceeding validator's 64 limit)
-    let mut cur = IonValue::Int(42);
-    for _ in 0..70 {
-        cur = IonValue::List(vec![cur]);
+    // 1. 128 nested IonValue::List levels (within both IonReader's 128 limit and MAX_VALIDATOR_DEPTH 128) passes validate()
+    let mut cur_128 = IonValue::Int(42);
+    for _ in 0..128 {
+        cur_128 = IonValue::List(vec![cur_128]);
     }
-
-    let mut w = IonWriter::new();
-    w.write_bvm();
-    w.write_value(&cur);
-
-    let entities = vec![KfxEntity {
+    let mut w128 = IonWriter::new();
+    w128.write_bvm();
+    w128.write_value(&cur_128);
+    let ent_128 = vec![KfxEntity {
         entity_id: 1000,
         chunk_type: 259,
-        data: w.into_bytes(),
+        data: w128.into_bytes(),
     }];
+    KfxPreflightValidator::new(&ent_128, None)
+        .validate()
+        .expect("128 nested levels must succeed with MAX_VALIDATOR_DEPTH = 128");
 
-    let validator = KfxPreflightValidator::new(&entities, None);
+    // 2. Root struct wrapping 128 IonValue::List levels (129 levels total) exceeds depth 128:
+    // IonReader rejects during validate(), and walk_value hits RecursionLimitExceeded { depth: 129, max: 128 }.
+    let root_129 = IonValue::Struct(vec![(1, cur_128)]);
+    let mut w129 = IonWriter::new();
+    w129.write_bvm();
+    w129.write_value(&root_129);
+    let ent_129 = KfxEntity {
+        entity_id: 1000,
+        chunk_type: 259,
+        data: w129.into_bytes(),
+    };
+    let validator = KfxPreflightValidator::new(std::slice::from_ref(&ent_129), None);
     let err = validator.validate().unwrap_err();
-    assert!(matches!(
-        err,
-        ValidationError::RecursionLimitExceeded { depth: 65, max: 64 }
-    ));
+    assert!(
+        matches!(err, ValidationError::Ion { .. }),
+        "IonReader must reject 129-level nested entity, got {err:?}"
+    );
+
+    let empty_map = HashMap::new();
+    let empty_set = HashSet::new();
+    let empty_lens = HashMap::new();
+    let empty_i64_set = HashSet::new();
+    let empty_eid_lens = HashMap::new();
+    let empty_sec_refs = HashMap::new();
+    let empty_ext_raw = HashMap::new();
+    let mut ctx = WalkContext {
+        entity_map: &empty_map,
+        defined_eids: &empty_set,
+        content_segment_utf16_lens: &empty_lens,
+        internal_eids: &empty_i64_set,
+        eid_text_utf16_lens: &empty_eid_lens,
+        section_storyline_resource_refs: &empty_sec_refs,
+        ext_res_to_raw: &empty_ext_raw,
+        saw_contains: false,
+        ref_count: 0,
+    };
+    let walk_err = validator
+        .walk_value(&root_129, &ent_129, &mut ctx, 0)
+        .unwrap_err();
+    assert_eq!(
+        walk_err,
+        ValidationError::RecursionLimitExceeded {
+            depth: 129,
+            max: 128
+        }
+    );
 }
 
 #[test]
@@ -434,6 +475,8 @@ fn test_validator_rejects_uninterned_165_and_singleton_in_cem_and_bad_145() {
     w_res.write_value(&IonValue::Struct(vec![
         (175, IonValue::Symbol(res_sym)),
         (165, IonValue::String("resource/img1".to_string())),
+        (SYM_FORMAT, IonValue::Symbol(SYM_JPG)),
+        (SYM_MIME, IonValue::String("image/jpeg".to_string())),
     ]));
     let res_entities = vec![KfxEntity {
         entity_id: res_sym,
@@ -1443,6 +1486,25 @@ fn test_validator_p1_11_required_singletons_609_and_181_contains() {
             IonValue::Symbol(story_sym),
         )])),
     });
+    // Populate valid $264 position_map and $265 position_id_map for the section so validate()
+    // reaches validate_container()'s missing-$609 check cleanly.
+    for ent in &mut with_sec {
+        if ent.chunk_type == SYM_POSITION_MAP {
+            ent.data = encode(&IonValue::List(vec![IonValue::Struct(vec![
+                (SYM_SECTION_NAME, IonValue::Symbol(sec_sym)),
+                (SYM_CONTAINS, IonValue::List(vec![IonValue::Int(900)])),
+            ])]));
+        } else if ent.chunk_type == SYM_POSITION_ID_MAP {
+            ent.data = encode(&IonValue::Struct(vec![(
+                SYM_CONTAINS,
+                IonValue::List(vec![IonValue::Struct(vec![
+                    (SYM_SECTION_NAME, IonValue::Symbol(sec_sym)),
+                    (SYM_PID, IonValue::Int(0)),
+                    (SYM_LENGTH, IonValue::Int(1)),
+                ])]),
+            )]));
+        }
+    }
     assert!(matches!(
         KfxPreflightValidator::new(&with_sec, Some(&symbols)).validate_container(),
         Err(ValidationError::MissingRequiredEntity {
@@ -1746,6 +1808,7 @@ fn test_validator_p1_11_strict_eids_utf16_bounds_magic_dims_and_section_dep_pari
             (SYM_RESOURCE_NAME, IonValue::Symbol(res_sym)),
             (SYM_LOCATION, IonValue::String("resource/fig_1".to_string())),
             (SYM_FORMAT, IonValue::Symbol(SYM_JPG)),
+            (SYM_MIME, IonValue::String("image/jpeg".to_string())),
         ])),
     };
     assert!(matches!(
@@ -1770,6 +1833,7 @@ fn test_validator_p1_11_strict_eids_utf16_bounds_magic_dims_and_section_dep_pari
             (SYM_RESOURCE_NAME, IonValue::Symbol(res_sym)),
             (SYM_LOCATION, IonValue::String("resource/fig_1".to_string())),
             (SYM_FORMAT, IonValue::Symbol(SYM_JPG)),
+            (SYM_MIME, IonValue::String("image/jpeg".to_string())),
         ])),
     };
     assert!(matches!(
@@ -1790,6 +1854,7 @@ fn test_validator_p1_11_strict_eids_utf16_bounds_magic_dims_and_section_dep_pari
             (SYM_RESOURCE_NAME, IonValue::Symbol(res_sym)),
             (SYM_LOCATION, IonValue::String("resource/fig_1".to_string())),
             (SYM_FORMAT, IonValue::Symbol(SYM_JPG)),
+            (SYM_MIME, IonValue::String("image/jpeg".to_string())),
             (SYM_RESOURCE_WIDTH, IonValue::Int(1)),
             (SYM_RESOURCE_HEIGHT, IonValue::Int(1)),
         ])),
@@ -2080,6 +2145,7 @@ fn test_validator_rejects_truncated_raster_raw_media_with_or_without_dims() {
                     IonValue::String("resource/res_trunc".to_string()),
                 ),
                 (SYM_FORMAT, IonValue::Symbol(fmt_sym)),
+                (SYM_MIME, IonValue::String("image/jpeg".to_string())),
             ])),
         };
         let res_no_dims =
@@ -2107,6 +2173,7 @@ fn test_validator_rejects_truncated_raster_raw_media_with_or_without_dims() {
                     IonValue::String("resource/res_trunc".to_string()),
                 ),
                 (SYM_FORMAT, IonValue::Symbol(fmt_sym)),
+                (SYM_MIME, IonValue::String("image/jpeg".to_string())),
                 (SYM_RESOURCE_WIDTH, IonValue::Int(100)),
                 (SYM_RESOURCE_HEIGHT, IonValue::Int(100)),
             ])),
@@ -2125,4 +2192,706 @@ fn test_validator_rejects_truncated_raster_raw_media_with_or_without_dims() {
             "{label} with $422/$423 must fail on SYM_FORMAT, got {res_with_dims:?}"
         );
     }
+}
+
+#[test]
+fn test_validator_p2_1_malformed_field_types_and_backdrop_style_name() {
+    let encode = |val: &IonValue| {
+        let mut w = IonWriter::new();
+        w.write_bvm();
+        w.write_value(val);
+        w.into_bytes()
+    };
+
+    let mut symbols = LocalSymbols::new();
+    let sec_sym = symbols.intern("c_sec_1");
+    let story_sym = symbols.intern("c_sec_1-story");
+    let missing_style_sym = symbols.intern("style_missing");
+
+    // 1. $170 sections non-List and non-Symbol item
+    let meta_bad_type = KfxEntity {
+        entity_id: SINGLETON_ID,
+        chunk_type: SYM_METADATA,
+        data: encode(&IonValue::Struct(vec![(SYM_SECTIONS, IonValue::Int(123))])),
+    };
+    assert!(matches!(
+        KfxPreflightValidator::new(&[meta_bad_type], Some(&symbols)).validate(),
+        Err(ValidationError::IllegalField {
+            chunk_type: SYM_METADATA,
+            field_id: SYM_SECTIONS,
+            ..
+        })
+    ));
+
+    let meta_bad_item = KfxEntity {
+        entity_id: SINGLETON_ID,
+        chunk_type: SYM_METADATA,
+        data: encode(&IonValue::Struct(vec![(
+            SYM_SECTIONS,
+            IonValue::List(vec![IonValue::String("c_sec_1".to_string())]),
+        )])),
+    };
+    assert!(matches!(
+        KfxPreflightValidator::new(&[meta_bad_item], Some(&symbols)).validate(),
+        Err(ValidationError::IllegalField {
+            chunk_type: SYM_METADATA,
+            field_id: SYM_SECTIONS,
+            ..
+        })
+    ));
+
+    // 2. $174 section_name non-Symbol
+    let sec_bad_174 = KfxEntity {
+        entity_id: sec_sym,
+        chunk_type: SYM_SECTION,
+        data: encode(&IonValue::Struct(vec![(
+            SYM_SECTION_NAME,
+            IonValue::String("c_sec_1".to_string()),
+        )])),
+    };
+    assert!(matches!(
+        KfxPreflightValidator::new(&[sec_bad_174], Some(&symbols)).validate(),
+        Err(ValidationError::IllegalField {
+            chunk_type: SYM_SECTION,
+            field_id: SYM_SECTION_NAME,
+            ..
+        })
+    ));
+
+    // 3. $142 style_events non-List
+    let story_bad_142 = KfxEntity {
+        entity_id: story_sym,
+        chunk_type: SYM_STORYLINE,
+        data: encode(&IonValue::Struct(vec![(
+            SYM_STYLE_EVENTS,
+            IonValue::Struct(vec![]),
+        )])),
+    };
+    assert!(matches!(
+        KfxPreflightValidator::new(&[story_bad_142], Some(&symbols)).validate(),
+        Err(ValidationError::IllegalField {
+            chunk_type: SYM_STORYLINE,
+            field_id: SYM_STYLE_EVENTS,
+            ..
+        })
+    ));
+
+    // 4. $392 nav_containers non-List and non-Symbol item
+    let nav_bad_type = KfxEntity {
+        entity_id: SINGLETON_ID,
+        chunk_type: SYM_BOOK_NAVIGATION,
+        data: encode(&IonValue::Struct(vec![(
+            SYM_NAV_CONTAINERS,
+            IonValue::Int(1),
+        )])),
+    };
+    assert!(matches!(
+        KfxPreflightValidator::new(&[nav_bad_type], Some(&symbols)).validate(),
+        Err(ValidationError::IllegalField {
+            chunk_type: SYM_BOOK_NAVIGATION,
+            field_id: SYM_NAV_CONTAINERS,
+            ..
+        })
+    ));
+
+    let nav_bad_item = KfxEntity {
+        entity_id: SINGLETON_ID,
+        chunk_type: SYM_BOOK_NAVIGATION,
+        data: encode(&IonValue::Struct(vec![(
+            SYM_NAV_CONTAINERS,
+            IonValue::List(vec![IonValue::Int(99)]),
+        )])),
+    };
+    assert!(matches!(
+        KfxPreflightValidator::new(&[nav_bad_item], Some(&symbols)).validate(),
+        Err(ValidationError::IllegalField {
+            chunk_type: SYM_BOOK_NAVIGATION,
+            field_id: SYM_NAV_CONTAINERS,
+            ..
+        })
+    ));
+
+    // 5. $246 target_position non-Struct and missing $155
+    let nav_bad_246 = KfxEntity {
+        entity_id: SINGLETON_ID,
+        chunk_type: SYM_BOOK_NAVIGATION,
+        data: encode(&IonValue::Struct(vec![(
+            SYM_TARGET_POSITION,
+            IonValue::Int(42),
+        )])),
+    };
+    assert!(matches!(
+        KfxPreflightValidator::new(&[nav_bad_246], Some(&symbols)).validate(),
+        Err(ValidationError::IllegalField {
+            chunk_type: SYM_BOOK_NAVIGATION,
+            field_id: SYM_TARGET_POSITION,
+            ..
+        })
+    ));
+
+    let nav_missing_155 = KfxEntity {
+        entity_id: SINGLETON_ID,
+        chunk_type: SYM_BOOK_NAVIGATION,
+        data: encode(&IonValue::Struct(vec![(
+            SYM_TARGET_POSITION,
+            IonValue::Struct(vec![(SYM_OFFSET, IonValue::Int(0))]),
+        )])),
+    };
+    assert!(matches!(
+        KfxPreflightValidator::new(&[nav_missing_155], Some(&symbols)).validate(),
+        Err(ValidationError::IllegalField {
+            chunk_type: SYM_BOOK_NAVIGATION,
+            field_id: SYM_TARGET_POSITION,
+            ..
+        })
+    ));
+
+    // 6. $253 entity_dependencies non-List and non-Symbol inside $254/$255
+    let cem_bad_253 = KfxEntity {
+        entity_id: SINGLETON_ID,
+        chunk_type: SYM_CONTAINER_ENTITY_MAP,
+        data: encode(&IonValue::Struct(vec![
+            (SYM_CONTAINS, IonValue::List(vec![])),
+            (SYM_ENTITY_DEPENDENCIES, IonValue::Struct(vec![])),
+        ])),
+    };
+    assert!(matches!(
+        KfxPreflightValidator::new(&[cem_bad_253], Some(&symbols)).validate(),
+        Err(ValidationError::IllegalField {
+            chunk_type: SYM_CONTAINER_ENTITY_MAP,
+            field_id: SYM_ENTITY_DEPENDENCIES,
+            ..
+        })
+    ));
+
+    let cem_bad_255_item = KfxEntity {
+        entity_id: SINGLETON_ID,
+        chunk_type: SYM_CONTAINER_ENTITY_MAP,
+        data: encode(&IonValue::Struct(vec![
+            (SYM_CONTAINS, IonValue::List(vec![])),
+            (
+                SYM_OPTIONAL_DEPENDENCIES,
+                IonValue::List(vec![IonValue::Int(7)]),
+            ),
+        ])),
+    };
+    assert!(matches!(
+        KfxPreflightValidator::new(&[cem_bad_255_item], Some(&symbols)).validate(),
+        Err(ValidationError::IllegalField {
+            chunk_type: SYM_CONTAINER_ENTITY_MAP,
+            field_id: SYM_OPTIONAL_DEPENDENCIES,
+            ..
+        })
+    ));
+
+    // 7. $429 backdrop_style reports "backdrop_style" (not "style")
+    let story_bad_backdrop = KfxEntity {
+        entity_id: story_sym,
+        chunk_type: SYM_STORYLINE,
+        data: encode(&IonValue::Struct(vec![(
+            SYM_BACKDROP_STYLE,
+            IonValue::Symbol(missing_style_sym),
+        )])),
+    };
+    let err = KfxPreflightValidator::new(&[story_bad_backdrop], Some(&symbols))
+        .validate()
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ValidationError::MissingFragment {
+                field_id: SYM_BACKDROP_STYLE,
+                ref field_name,
+                ..
+            } if field_name == "backdrop_style"
+        ),
+        "Expected MissingFragment with field_name='backdrop_style', got {err:?}"
+    );
+}
+
+#[test]
+fn test_validator_p2_1_external_resource_required_fields_multi_root_and_dup_eid() {
+    let encode = |val: &IonValue| {
+        let mut w = IonWriter::new();
+        w.write_bvm();
+        w.write_value(val);
+        w.into_bytes()
+    };
+
+    let mut symbols = LocalSymbols::new();
+    let res_sym = symbols.intern("res_1");
+    let raw_sym = symbols.intern("resource/res_1");
+    let sec_sym = symbols.intern("c_sec_1");
+    let story_sym = symbols.intern("c_sec_1-story");
+
+    let raw_ent = KfxEntity {
+        entity_id: raw_sym,
+        chunk_type: SYM_BC_RAW_MEDIA,
+        data: crate::enhancements::FALLBACK_PLACEHOLDER_JPEG.to_vec(),
+    };
+
+    // 1. Non-struct $164 rejected
+    let ext_non_struct = KfxEntity {
+        entity_id: res_sym,
+        chunk_type: SYM_EXTERNAL_RESOURCE,
+        data: encode(&IonValue::List(vec![])),
+    };
+    assert!(matches!(
+        KfxPreflightValidator::new(&[ext_non_struct], Some(&symbols)).validate(),
+        Err(ValidationError::IllegalField {
+            chunk_type: SYM_EXTERNAL_RESOURCE,
+            ..
+        })
+    ));
+
+    // 2. Missing $165 location rejected
+    let ext_missing_165 = KfxEntity {
+        entity_id: res_sym,
+        chunk_type: SYM_EXTERNAL_RESOURCE,
+        data: encode(&IonValue::Struct(vec![
+            (SYM_RESOURCE_NAME, IonValue::Symbol(res_sym)),
+            (SYM_FORMAT, IonValue::Symbol(SYM_JPG)),
+            (SYM_MIME, IonValue::String("image/jpeg".to_string())),
+        ])),
+    };
+    assert!(matches!(
+        KfxPreflightValidator::new(&[ext_missing_165], Some(&symbols)).validate(),
+        Err(ValidationError::IllegalField {
+            chunk_type: SYM_EXTERNAL_RESOURCE,
+            field_id: SYM_LOCATION,
+            ..
+        })
+    ));
+
+    // 3. Missing $166 mime rejected
+    let ext_missing_166 = KfxEntity {
+        entity_id: res_sym,
+        chunk_type: SYM_EXTERNAL_RESOURCE,
+        data: encode(&IonValue::Struct(vec![
+            (SYM_RESOURCE_NAME, IonValue::Symbol(res_sym)),
+            (SYM_LOCATION, IonValue::String("resource/res_1".to_string())),
+            (SYM_FORMAT, IonValue::Symbol(SYM_JPG)),
+            (SYM_RESOURCE_WIDTH, IonValue::Int(1)),
+            (SYM_RESOURCE_HEIGHT, IonValue::Int(1)),
+        ])),
+    };
+    assert!(matches!(
+        KfxPreflightValidator::new(&[ext_missing_166, raw_ent.clone()], Some(&symbols)).validate(),
+        Err(ValidationError::IllegalField {
+            chunk_type: SYM_EXTERNAL_RESOURCE,
+            field_id: SYM_MIME,
+            ..
+        })
+    ));
+
+    // 3b. Missing $175 resource_name rejected
+    let ext_missing_175 = KfxEntity {
+        entity_id: res_sym,
+        chunk_type: SYM_EXTERNAL_RESOURCE,
+        data: encode(&IonValue::Struct(vec![
+            (SYM_LOCATION, IonValue::String("resource/res_1".to_string())),
+            (SYM_FORMAT, IonValue::Symbol(SYM_JPG)),
+            (SYM_MIME, IonValue::String("image/jpeg".to_string())),
+        ])),
+    };
+    assert!(matches!(
+        KfxPreflightValidator::new(&[ext_missing_175, raw_ent.clone()], Some(&symbols)).validate(),
+        Err(ValidationError::IllegalField {
+            chunk_type: SYM_EXTERNAL_RESOURCE,
+            field_id: SYM_RESOURCE_NAME,
+            ..
+        })
+    ));
+
+    // 3c. Missing $161 format rejected
+    let ext_missing_161 = KfxEntity {
+        entity_id: res_sym,
+        chunk_type: SYM_EXTERNAL_RESOURCE,
+        data: encode(&IonValue::Struct(vec![
+            (SYM_RESOURCE_NAME, IonValue::Symbol(res_sym)),
+            (SYM_LOCATION, IonValue::String("resource/res_1".to_string())),
+            (SYM_MIME, IonValue::String("image/jpeg".to_string())),
+        ])),
+    };
+    assert!(matches!(
+        KfxPreflightValidator::new(&[ext_missing_161, raw_ent], Some(&symbols)).validate(),
+        Err(ValidationError::IllegalField {
+            chunk_type: SYM_EXTERNAL_RESOURCE,
+            field_id: SYM_FORMAT,
+            ..
+        })
+    ));
+
+    // 4. Multi-root Ion entity rejected (root_values.len() == 2)
+    let mut w_multi = IonWriter::new();
+    w_multi.write_bvm();
+    w_multi.write_value(&IonValue::Struct(vec![]));
+    w_multi.write_value(&IonValue::Struct(vec![]));
+    let multi_ent = KfxEntity {
+        entity_id: SINGLETON_ID,
+        chunk_type: SYM_METADATA,
+        data: w_multi.into_bytes(),
+    };
+    assert!(matches!(
+        KfxPreflightValidator::new(&[multi_ent], Some(&symbols)).validate(),
+        Err(ValidationError::Ion { .. })
+    ));
+
+    // 5. Duplicate internal $155 EID across section & storyline rejected
+    let sec_dup = KfxEntity {
+        entity_id: sec_sym,
+        chunk_type: SYM_SECTION,
+        data: encode(&IonValue::Struct(vec![
+            (SYM_SECTION_NAME, IonValue::Symbol(sec_sym)),
+            (SYM_STORY_NAME, IonValue::Symbol(story_sym)),
+            (SYM_ID, IonValue::Int(950)),
+        ])),
+    };
+    let story_dup = KfxEntity {
+        entity_id: story_sym,
+        chunk_type: SYM_STORYLINE,
+        data: encode(&IonValue::Struct(vec![
+            (SYM_STORY_NAME, IonValue::Symbol(story_sym)),
+            (
+                SYM_CONTENT_LIST,
+                IonValue::List(vec![IonValue::Struct(vec![(SYM_ID, IonValue::Int(950))])]),
+            ),
+        ])),
+    };
+    assert!(matches!(
+        KfxPreflightValidator::new(&[sec_dup, story_dup], Some(&symbols)).validate(),
+        Err(ValidationError::IllegalField {
+            chunk_type: SYM_STORYLINE,
+            field_id: SYM_ID,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn test_validator_p2_1_position_maps_and_bidirectional_cem_254() {
+    let encode = |val: &IonValue| {
+        let mut w = IonWriter::new();
+        w.write_bvm();
+        w.write_value(val);
+        w.into_bytes()
+    };
+
+    let mut symbols = LocalSymbols::new();
+    let sec_sym = symbols.intern("c_sec_1");
+    let story_sym = symbols.intern("c_sec_1-story");
+    let res_sym = symbols.intern("fig_1");
+    let raw_sym = symbols.intern("resource/fig_1");
+
+    let sec_ent = KfxEntity {
+        entity_id: sec_sym,
+        chunk_type: SYM_SECTION,
+        data: encode(&IonValue::Struct(vec![
+            (SYM_SECTION_NAME, IonValue::Symbol(sec_sym)),
+            (SYM_STORY_NAME, IonValue::Symbol(story_sym)),
+            (SYM_ID, IonValue::Int(950)),
+        ])),
+    };
+    let story_ent = KfxEntity {
+        entity_id: story_sym,
+        chunk_type: SYM_STORYLINE,
+        data: encode(&IonValue::Struct(vec![
+            (SYM_STORY_NAME, IonValue::Symbol(story_sym)),
+            (
+                SYM_CONTENT_LIST,
+                IonValue::List(vec![IonValue::Struct(vec![
+                    (SYM_ID, IonValue::Int(951)),
+                    (SYM_RESOURCE_NAME, IonValue::Symbol(res_sym)),
+                ])]),
+            ),
+        ])),
+    };
+    let ext_ent = KfxEntity {
+        entity_id: res_sym,
+        chunk_type: SYM_EXTERNAL_RESOURCE,
+        data: encode(&IonValue::Struct(vec![
+            (SYM_RESOURCE_NAME, IonValue::Symbol(res_sym)),
+            (SYM_LOCATION, IonValue::String("resource/fig_1".to_string())),
+            (SYM_FORMAT, IonValue::Symbol(SYM_JPG)),
+            (SYM_MIME, IonValue::String("image/jpeg".to_string())),
+            (SYM_RESOURCE_WIDTH, IonValue::Int(1)),
+            (SYM_RESOURCE_HEIGHT, IonValue::Int(1)),
+        ])),
+    };
+    let raw_ent = KfxEntity {
+        entity_id: raw_sym,
+        chunk_type: SYM_BC_RAW_MEDIA,
+        data: crate::enhancements::FALLBACK_PLACEHOLDER_JPEG.to_vec(),
+    };
+
+    // 1. Dangling EID and malformed types in $264 position_map rejected
+    let pos_map_non_list = KfxEntity {
+        entity_id: SINGLETON_ID,
+        chunk_type: SYM_POSITION_MAP,
+        data: encode(&IonValue::Struct(vec![(SYM_CONTAINS, IonValue::Int(1))])),
+    };
+    assert!(matches!(
+        KfxPreflightValidator::new(
+            &[
+                sec_ent.clone(),
+                story_ent.clone(),
+                ext_ent.clone(),
+                raw_ent.clone(),
+                pos_map_non_list
+            ],
+            Some(&symbols)
+        )
+        .validate(),
+        Err(ValidationError::IllegalField {
+            chunk_type: SYM_POSITION_MAP,
+            ..
+        })
+    ));
+
+    let pos_map_bad_contains = KfxEntity {
+        entity_id: SINGLETON_ID,
+        chunk_type: SYM_POSITION_MAP,
+        data: encode(&IonValue::List(vec![IonValue::Struct(vec![
+            (SYM_SECTION_NAME, IonValue::Symbol(sec_sym)),
+            (SYM_CONTAINS, IonValue::Int(950)),
+        ])])),
+    };
+    assert!(matches!(
+        KfxPreflightValidator::new(
+            &[
+                sec_ent.clone(),
+                story_ent.clone(),
+                ext_ent.clone(),
+                raw_ent.clone(),
+                pos_map_bad_contains
+            ],
+            Some(&symbols)
+        )
+        .validate(),
+        Err(ValidationError::IllegalField {
+            chunk_type: SYM_POSITION_MAP,
+            field_id: SYM_CONTAINS,
+            ..
+        })
+    ));
+
+    let pos_map_dangling = KfxEntity {
+        entity_id: SINGLETON_ID,
+        chunk_type: SYM_POSITION_MAP,
+        data: encode(&IonValue::List(vec![IonValue::Struct(vec![
+            (SYM_SECTION_NAME, IonValue::Symbol(sec_sym)),
+            (
+                SYM_CONTAINS,
+                IonValue::List(vec![IonValue::Int(950), IonValue::Int(99999)]),
+            ),
+        ])])),
+    };
+    assert!(matches!(
+        KfxPreflightValidator::new(
+            &[
+                sec_ent.clone(),
+                story_ent.clone(),
+                ext_ent.clone(),
+                raw_ent.clone(),
+                pos_map_dangling
+            ],
+            Some(&symbols)
+        )
+        .validate(),
+        Err(ValidationError::IllegalField {
+            chunk_type: SYM_POSITION_MAP,
+            field_id: SYM_CONTAINS,
+            ..
+        })
+    ));
+
+    // 2. Non-monotonic PID and dangling EID in $265 position_id_map rejected
+    let pid_map_non_mono = KfxEntity {
+        entity_id: SINGLETON_ID,
+        chunk_type: SYM_POSITION_ID_MAP,
+        data: encode(&IonValue::Struct(vec![(
+            SYM_CONTAINS,
+            IonValue::List(vec![
+                IonValue::Struct(vec![
+                    (SYM_SECTION_NAME, IonValue::Symbol(sec_sym)),
+                    (SYM_PID, IonValue::Int(10)),
+                    (SYM_LENGTH, IonValue::Int(5)),
+                ]),
+                IonValue::Struct(vec![
+                    (SYM_SECTION_NAME, IonValue::Symbol(sec_sym)),
+                    (SYM_PID, IonValue::Int(5)),
+                    (SYM_LENGTH, IonValue::Int(5)),
+                ]),
+            ]),
+        )])),
+    };
+    assert!(matches!(
+        KfxPreflightValidator::new(
+            &[
+                sec_ent.clone(),
+                story_ent.clone(),
+                ext_ent.clone(),
+                raw_ent.clone(),
+                pid_map_non_mono
+            ],
+            Some(&symbols)
+        )
+        .validate(),
+        Err(ValidationError::IllegalField {
+            chunk_type: SYM_POSITION_ID_MAP,
+            field_id: SYM_PID,
+            ..
+        })
+    ));
+
+    let pid_map_dangling_eid = KfxEntity {
+        entity_id: SINGLETON_ID,
+        chunk_type: SYM_POSITION_ID_MAP,
+        data: encode(&IonValue::Struct(vec![(
+            SYM_CONTAINS,
+            IonValue::List(vec![IonValue::Struct(vec![
+                (SYM_SECTION_NAME, IonValue::Symbol(sec_sym)),
+                (SYM_PID, IonValue::Int(0)),
+                (SYM_EID, IonValue::Int(99999)),
+            ])]),
+        )])),
+    };
+    assert!(matches!(
+        KfxPreflightValidator::new(
+            &[
+                sec_ent.clone(),
+                story_ent.clone(),
+                ext_ent.clone(),
+                raw_ent.clone(),
+                pid_map_dangling_eid
+            ],
+            Some(&symbols)
+        )
+        .validate(),
+        Err(ValidationError::IllegalField {
+            chunk_type: SYM_POSITION_ID_MAP,
+            field_id: SYM_EID,
+            ..
+        })
+    ));
+
+    // 3. Dangling EID in $609 section_position_id_map rejected
+    let spidm_dangling = KfxEntity {
+        entity_id: sec_sym,
+        chunk_type: SYM_SECTION_POSITION_ID_MAP,
+        data: encode(&IonValue::Struct(vec![
+            (SYM_SECTION_NAME, IonValue::Symbol(sec_sym)),
+            (
+                SYM_CONTAINS,
+                IonValue::List(vec![
+                    IonValue::List(vec![IonValue::Int(0), IonValue::Int(950)]),
+                    IonValue::List(vec![IonValue::Int(1), IonValue::Int(99999)]),
+                    IonValue::List(vec![IonValue::Int(1), IonValue::Int(0)]),
+                ]),
+            ),
+        ])),
+    };
+    assert!(matches!(
+        KfxPreflightValidator::new(
+            &[
+                sec_ent.clone(),
+                story_ent.clone(),
+                ext_ent.clone(),
+                raw_ent.clone(),
+                spidm_dangling
+            ],
+            Some(&symbols)
+        )
+        .validate(),
+        Err(ValidationError::IllegalField {
+            chunk_type: SYM_SECTION_POSITION_ID_MAP,
+            field_id: SYM_EID,
+            ..
+        })
+    ));
+
+    // 4. Bidirectional CEM $254:
+    // 4a. Section storyline uses res_sym, but $253 omits section's $254 -> rejected
+    let cem_missing_sec_dep = KfxEntity {
+        entity_id: SINGLETON_ID,
+        chunk_type: SYM_CONTAINER_ENTITY_MAP,
+        data: encode(&IonValue::Struct(vec![
+            (
+                SYM_CONTAINS,
+                IonValue::List(vec![
+                    IonValue::Symbol(sec_sym),
+                    IonValue::Symbol(story_sym),
+                    IonValue::Symbol(res_sym),
+                    IonValue::Symbol(raw_sym),
+                ]),
+            ),
+            (
+                SYM_ENTITY_DEPENDENCIES,
+                IonValue::List(vec![IonValue::Struct(vec![
+                    (SYM_ID, IonValue::Symbol(res_sym)),
+                    (
+                        SYM_MANDATORY_DEPENDENCIES,
+                        IonValue::List(vec![IonValue::Symbol(raw_sym)]),
+                    ),
+                ])]),
+            ),
+        ])),
+    };
+    assert!(matches!(
+        KfxPreflightValidator::new(
+            &[
+                sec_ent.clone(),
+                story_ent.clone(),
+                ext_ent.clone(),
+                raw_ent.clone(),
+                cem_missing_sec_dep
+            ],
+            Some(&symbols)
+        )
+        .validate(),
+        Err(ValidationError::IllegalField {
+            chunk_type: SYM_CONTAINER_ENTITY_MAP,
+            field_id: SYM_MANDATORY_DEPENDENCIES,
+            ..
+        })
+    ));
+
+    // 4b. Section declares res_sym in $254, but $164 misses its $417 raw_sym in $254 -> rejected
+    let cem_missing_raw_dep = KfxEntity {
+        entity_id: SINGLETON_ID,
+        chunk_type: SYM_CONTAINER_ENTITY_MAP,
+        data: encode(&IonValue::Struct(vec![
+            (
+                SYM_CONTAINS,
+                IonValue::List(vec![
+                    IonValue::Symbol(sec_sym),
+                    IonValue::Symbol(story_sym),
+                    IonValue::Symbol(res_sym),
+                    IonValue::Symbol(raw_sym),
+                ]),
+            ),
+            (
+                SYM_ENTITY_DEPENDENCIES,
+                IonValue::List(vec![IonValue::Struct(vec![
+                    (SYM_ID, IonValue::Symbol(sec_sym)),
+                    (
+                        SYM_MANDATORY_DEPENDENCIES,
+                        IonValue::List(vec![IonValue::Symbol(res_sym)]),
+                    ),
+                ])]),
+            ),
+        ])),
+    };
+    assert!(matches!(
+        KfxPreflightValidator::new(
+            &[sec_ent, story_ent, ext_ent, raw_ent, cem_missing_raw_dep],
+            Some(&symbols)
+        )
+        .validate(),
+        Err(ValidationError::IllegalField {
+            chunk_type: SYM_CONTAINER_ENTITY_MAP,
+            field_id: SYM_MANDATORY_DEPENDENCIES,
+            ..
+        })
+    ));
 }
