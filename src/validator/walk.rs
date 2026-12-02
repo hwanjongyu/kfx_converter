@@ -8,6 +8,7 @@ pub(super) struct WalkContext<'a> {
     pub internal_eids: &'a HashSet<i64>,
     pub eid_text_utf16_lens: &'a HashMap<i64, usize>,
     pub section_storyline_resource_refs: &'a HashMap<u32, HashSet<u32>>,
+    pub ext_res_to_raw: &'a HashMap<u32, u32>,
     pub saw_contains: bool,
     pub ref_count: usize,
 }
@@ -121,10 +122,22 @@ impl<'a> KfxPreflightValidator<'a> {
                             self.validate_external_resource_location(referrer, fval, ctx)?;
                         }
 
-                        // $157 = style reference in storylines / elements, $429 = backdrop_style -> symbol referencing $157 (style)
-                        SYM_STYLE | SYM_BACKDROP_STYLE => {
+                        // $157 = style reference in storylines / elements -> symbol referencing $157 (style)
+                        SYM_STYLE => {
                             self.validate_symbol_fragment_ref(
                                 referrer, *fid, "style", SYM_STYLE, fval, ctx,
+                            )?;
+                        }
+
+                        // $429 = backdrop_style -> symbol referencing $157 (style)
+                        SYM_BACKDROP_STYLE => {
+                            self.validate_symbol_fragment_ref(
+                                referrer,
+                                *fid,
+                                "backdrop_style",
+                                SYM_STYLE,
+                                fval,
+                                ctx,
                             )?;
                         }
 
@@ -204,33 +217,54 @@ impl<'a> KfxPreflightValidator<'a> {
         fval: &IonValue,
         ctx: &WalkContext<'_>,
     ) -> Result<(), ValidationError> {
-        if let IonValue::List(container_items) = fval {
-            for item in container_items {
-                match item {
-                    IonValue::Symbol(target_sym) => {
-                        if *target_sym == 0
-                            || !ctx
-                                .entity_map
-                                .contains_key(&(SYM_NAV_CONTAINER, *target_sym))
-                        {
-                            return Err(ValidationError::MissingFragment {
-                                referrer_chunk: referrer.chunk_type,
-                                referrer_eid: referrer.entity_id,
-                                field_id: SYM_NAV_CONTAINERS,
-                                field_name: "nav_containers".to_string(),
-                                target_sym: *target_sym,
-                                target_name: self.resolve_symbol_name(*target_sym),
-                                expected_chunk: SYM_NAV_CONTAINER,
-                            });
-                        }
-                    }
-                    IonValue::Struct(_) | IonValue::Annotated(_, _) => {
-                        return Err(ValidationError::InlinedNavContainer {
+        let IonValue::List(container_items) = fval else {
+            return Err(ValidationError::IllegalField {
+                chunk_type: referrer.chunk_type,
+                eid: referrer.entity_id,
+                field_id: SYM_NAV_CONTAINERS,
+                field_name: "nav_containers".to_string(),
+                reason: format!(
+                    "Field 'nav_containers' ($392) must be a List, found {:?}",
+                    fval
+                ),
+            });
+        };
+        for item in container_items {
+            match item {
+                IonValue::Symbol(target_sym) => {
+                    if *target_sym == 0
+                        || !ctx
+                            .entity_map
+                            .contains_key(&(SYM_NAV_CONTAINER, *target_sym))
+                    {
+                        return Err(ValidationError::MissingFragment {
                             referrer_chunk: referrer.chunk_type,
                             referrer_eid: referrer.entity_id,
+                            field_id: SYM_NAV_CONTAINERS,
+                            field_name: "nav_containers".to_string(),
+                            target_sym: *target_sym,
+                            target_name: self.resolve_symbol_name(*target_sym),
+                            expected_chunk: SYM_NAV_CONTAINER,
                         });
                     }
-                    _ => {}
+                }
+                IonValue::Struct(_) | IonValue::Annotated(_, _) => {
+                    return Err(ValidationError::InlinedNavContainer {
+                        referrer_chunk: referrer.chunk_type,
+                        referrer_eid: referrer.entity_id,
+                    });
+                }
+                other => {
+                    return Err(ValidationError::IllegalField {
+                        chunk_type: referrer.chunk_type,
+                        eid: referrer.entity_id,
+                        field_id: SYM_NAV_CONTAINERS,
+                        field_name: "nav_containers".to_string(),
+                        reason: format!(
+                            "'nav_containers' ($392) items must be Symbols referencing $391 entities, found {:?}",
+                            other
+                        ),
+                    });
                 }
             }
         }
@@ -249,9 +283,20 @@ impl<'a> KfxPreflightValidator<'a> {
         match fval {
             IonValue::List(items) if field_id == SYM_SECTIONS => {
                 for item in items {
-                    if let IonValue::Symbol(target_sym) = item
-                        && (*target_sym == 0
-                            || !ctx.entity_map.contains_key(&(expected_chunk, *target_sym)))
+                    let IonValue::Symbol(target_sym) = item else {
+                        return Err(ValidationError::IllegalField {
+                            chunk_type: referrer.chunk_type,
+                            eid: referrer.entity_id,
+                            field_id,
+                            field_name: field_name.to_string(),
+                            reason: format!(
+                                "Field '{}' (${}) items must be Symbols referencing chunk_type {}, found {:?}",
+                                field_name, field_id, expected_chunk, item
+                            ),
+                        });
+                    };
+                    if *target_sym == 0
+                        || !ctx.entity_map.contains_key(&(expected_chunk, *target_sym))
                     {
                         return Err(ValidationError::MissingFragment {
                             referrer_chunk: referrer.chunk_type,
@@ -265,22 +310,39 @@ impl<'a> KfxPreflightValidator<'a> {
                     }
                 }
             }
-            IonValue::Symbol(target_sym)
-                if field_id != SYM_SECTIONS
-                    && (*target_sym == 0
-                        || !ctx.entity_map.contains_key(&(expected_chunk, *target_sym))) =>
-            {
-                return Err(ValidationError::MissingFragment {
-                    referrer_chunk: referrer.chunk_type,
-                    referrer_eid: referrer.entity_id,
+            IonValue::Symbol(target_sym) if field_id != SYM_SECTIONS => {
+                if *target_sym == 0 || !ctx.entity_map.contains_key(&(expected_chunk, *target_sym))
+                {
+                    return Err(ValidationError::MissingFragment {
+                        referrer_chunk: referrer.chunk_type,
+                        referrer_eid: referrer.entity_id,
+                        field_id,
+                        field_name: field_name.to_string(),
+                        target_sym: *target_sym,
+                        target_name: self.resolve_symbol_name(*target_sym),
+                        expected_chunk,
+                    });
+                }
+            }
+            other => {
+                return Err(ValidationError::IllegalField {
+                    chunk_type: referrer.chunk_type,
+                    eid: referrer.entity_id,
                     field_id,
                     field_name: field_name.to_string(),
-                    target_sym: *target_sym,
-                    target_name: self.resolve_symbol_name(*target_sym),
-                    expected_chunk,
+                    reason: format!(
+                        "Field '{}' (${}) must be a {}, found {:?}",
+                        field_name,
+                        field_id,
+                        if field_id == SYM_SECTIONS {
+                            "List of Symbols"
+                        } else {
+                            "Symbol"
+                        },
+                        other
+                    ),
                 });
             }
-            _ => {}
         }
         Ok(())
     }
@@ -339,7 +401,7 @@ impl<'a> KfxPreflightValidator<'a> {
             .find(|(k, _)| *k == SYM_INDEX)
             .map(|(_, v)| v)
         {
-            Some(IonValue::Int(idx)) if *idx >= 0 && (*idx as usize) < len => Ok(()),
+            Some(IonValue::Int(idx)) if usize::try_from(*idx).is_ok_and(|u| u < len) => Ok(()),
             other => Err(ValidationError::IllegalField {
                 chunk_type: SYM_STORYLINE,
                 eid: referrer.entity_id,
@@ -424,10 +486,25 @@ impl<'a> KfxPreflightValidator<'a> {
             return Ok(());
         }
         let IonValue::Struct(pos_fields) = fval else {
-            return Ok(());
+            return Err(ValidationError::IllegalField {
+                chunk_type: referrer.chunk_type,
+                eid: referrer.entity_id,
+                field_id: SYM_TARGET_POSITION,
+                field_name: "target_position".to_string(),
+                reason: format!(
+                    "Field 'target_position' ($246) must be a Struct, found {:?}",
+                    fval
+                ),
+            });
         };
         let Some((_, id_val)) = pos_fields.iter().find(|(k, _)| *k == SYM_ID) else {
-            return Ok(());
+            return Err(ValidationError::IllegalField {
+                chunk_type: referrer.chunk_type,
+                eid: referrer.entity_id,
+                field_id: SYM_TARGET_POSITION,
+                field_name: "target_position".to_string(),
+                reason: "Field 'target_position' ($246) missing required 'id' ($155)".to_string(),
+            });
         };
         let target_eid = match id_val {
             IonValue::Int(v) if *v >= i64::from(FIRST_LOCAL_SYMBOL_ID) => *v,
@@ -452,9 +529,20 @@ impl<'a> KfxPreflightValidator<'a> {
         }
         if let Some((_, off_val)) = pos_fields.iter().find(|(k, _)| *k == SYM_OFFSET) {
             match off_val {
-                IonValue::Int(off) if *off >= 0 => {
+                IonValue::Int(off) => {
+                    let off_usize =
+                        usize::try_from(*off).map_err(|_| ValidationError::IllegalField {
+                            chunk_type: referrer.chunk_type,
+                            eid: referrer.entity_id,
+                            field_id: SYM_OFFSET,
+                            field_name: "offset".to_string(),
+                            reason: format!(
+                                "Navigation target_position offset ($143) must be non-negative usize, found {}",
+                                off
+                            ),
+                        })?;
                     if let Some(&max_len) = ctx.eid_text_utf16_lens.get(&target_eid)
-                        && (*off as usize) > max_len
+                        && off_usize > max_len
                     {
                         return Err(ValidationError::IllegalField {
                             chunk_type: referrer.chunk_type,
@@ -567,114 +655,108 @@ impl<'a> KfxPreflightValidator<'a> {
             return Ok(());
         }
         let IonValue::List(dep_entries) = fval else {
-            return Ok(());
+            return Err(ValidationError::IllegalField {
+                chunk_type: SYM_CONTAINER_ENTITY_MAP,
+                eid: referrer.entity_id,
+                field_id: SYM_ENTITY_DEPENDENCIES,
+                field_name: "entity_dependencies".to_string(),
+                reason: format!(
+                    "'entity_dependencies' ($253) in container_entity_map ($419) must be a List, found {:?}",
+                    fval
+                ),
+            });
         };
+
+        let mut declared_sec_mand_deps: HashMap<u32, HashSet<u32>> = HashMap::new();
+        let mut declared_ext_mand_deps: HashMap<u32, HashSet<u32>> = HashMap::new();
+
         for entry in dep_entries {
             let IonValue::Struct(dfields) = entry else {
-                continue;
+                return Err(ValidationError::IllegalField {
+                    chunk_type: SYM_CONTAINER_ENTITY_MAP,
+                    eid: referrer.entity_id,
+                    field_id: SYM_ENTITY_DEPENDENCIES,
+                    field_name: "entity_dependencies".to_string(),
+                    reason: format!(
+                        "'entity_dependencies' ($253) entries must be Structs, found {:?}",
+                        entry
+                    ),
+                });
             };
-            let Some((_, IonValue::Symbol(src_sym))) = dfields.iter().find(|(k, _)| *k == SYM_ID)
-            else {
-                continue;
+            let src_sym = match dfields.iter().find(|(k, _)| *k == SYM_ID).map(|(_, v)| v) {
+                Some(IonValue::Symbol(s)) => *s,
+                other => {
+                    return Err(ValidationError::IllegalField {
+                        chunk_type: SYM_CONTAINER_ENTITY_MAP,
+                        eid: referrer.entity_id,
+                        field_id: SYM_ENTITY_DEPENDENCIES,
+                        field_name: "entity_dependencies".to_string(),
+                        reason: format!(
+                            "'entity_dependencies' ($253) entry requires Symbol 'id' ($155), found {:?}",
+                            other
+                        ),
+                    });
+                }
             };
-            if *src_sym == SINGLETON_ID || !ctx.defined_eids.contains(src_sym) {
+            if src_sym == SINGLETON_ID || !ctx.defined_eids.contains(&src_sym) {
                 return Err(ValidationError::MissingFragment {
                     referrer_chunk: referrer.chunk_type,
                     referrer_eid: referrer.entity_id,
                     field_id: SYM_ENTITY_DEPENDENCIES,
                     field_name: "entity_dependencies".to_string(),
-                    target_sym: *src_sym,
-                    target_name: self.resolve_symbol_name(*src_sym),
+                    target_sym: src_sym,
+                    target_name: self.resolve_symbol_name(src_sym),
                     expected_chunk: 0,
                 });
             }
 
-            let is_section = ctx.entity_map.contains_key(&(SYM_SECTION, *src_sym));
+            let is_section = ctx.entity_map.contains_key(&(SYM_SECTION, src_sym));
             let is_ext_res = ctx
                 .entity_map
-                .contains_key(&(SYM_EXTERNAL_RESOURCE, *src_sym));
+                .contains_key(&(SYM_EXTERNAL_RESOURCE, src_sym));
 
-            if is_section
-                && let Some(story_res_set) = ctx.section_storyline_resource_refs.get(src_sym)
+            if let Some((_, mand_val)) = dfields
+                .iter()
+                .find(|(k, _)| *k == SYM_MANDATORY_DEPENDENCIES)
             {
-                if let Some((_, IonValue::List(mand_syms))) = dfields
-                    .iter()
-                    .find(|(k, _)| *k == SYM_MANDATORY_DEPENDENCIES)
-                {
-                    for item in mand_syms {
-                        if let IonValue::Symbol(target_sym) = item
-                            && *target_sym != SINGLETON_ID
-                            && *target_sym != 0
-                            && ctx.defined_eids.contains(target_sym)
-                        {
-                            if !ctx
-                                .entity_map
-                                .contains_key(&(SYM_EXTERNAL_RESOURCE, *target_sym))
-                            {
-                                return Err(ValidationError::MissingFragment {
-                                    referrer_chunk: referrer.chunk_type,
-                                    referrer_eid: referrer.entity_id,
-                                    field_id: SYM_MANDATORY_DEPENDENCIES,
-                                    field_name: "mandatory_dependencies".to_string(),
-                                    target_sym: *target_sym,
-                                    target_name: self.resolve_symbol_name(*target_sym),
-                                    expected_chunk: SYM_EXTERNAL_RESOURCE,
-                                });
-                            }
-                            if !story_res_set.contains(target_sym) {
-                                return Err(ValidationError::IllegalField {
-                                    chunk_type: SYM_CONTAINER_ENTITY_MAP,
-                                    eid: referrer.entity_id,
-                                    field_id: SYM_MANDATORY_DEPENDENCIES,
-                                    field_name: "mandatory_dependencies".to_string(),
-                                    reason: format!(
-                                        "Section '{}' declares mandatory image dependency '{}' (${}) not referenced by its storyline",
-                                        self.resolve_symbol_name(*src_sym),
-                                        self.resolve_symbol_name(*target_sym),
-                                        target_sym
-                                    ),
-                                });
-                            }
-                        }
-                    }
-                }
-                if let Some((_, IonValue::List(opt_syms))) = dfields
-                    .iter()
-                    .find(|(k, _)| *k == SYM_OPTIONAL_DEPENDENCIES)
-                {
-                    for item in opt_syms {
-                        if let IonValue::Symbol(target_sym) = item
-                            && *target_sym != SINGLETON_ID
-                            && *target_sym != 0
-                            && ctx.defined_eids.contains(target_sym)
-                            && !ctx.entity_map.contains_key(&(SYM_ANCHOR, *target_sym))
-                        {
-                            return Err(ValidationError::MissingFragment {
-                                referrer_chunk: referrer.chunk_type,
-                                referrer_eid: referrer.entity_id,
-                                field_id: SYM_OPTIONAL_DEPENDENCIES,
-                                field_name: "optional_dependencies".to_string(),
-                                target_sym: *target_sym,
-                                target_name: self.resolve_symbol_name(*target_sym),
-                                expected_chunk: SYM_ANCHOR,
-                            });
-                        }
-                    }
-                }
-            } else if is_ext_res
-                && let Some((_, IonValue::List(mand_syms))) = dfields
-                    .iter()
-                    .find(|(k, _)| *k == SYM_MANDATORY_DEPENDENCIES)
-            {
+                let IonValue::List(mand_syms) = mand_val else {
+                    return Err(ValidationError::IllegalField {
+                        chunk_type: SYM_CONTAINER_ENTITY_MAP,
+                        eid: referrer.entity_id,
+                        field_id: SYM_MANDATORY_DEPENDENCIES,
+                        field_name: "mandatory_dependencies".to_string(),
+                        reason: format!(
+                            "'mandatory_dependencies' ($254) must be a List, found {:?}",
+                            mand_val
+                        ),
+                    });
+                };
                 for item in mand_syms {
-                    if let IonValue::Symbol(target_sym) = item
-                        && *target_sym != SINGLETON_ID
-                        && *target_sym != 0
-                        && ctx.defined_eids.contains(target_sym)
-                        && !ctx
-                            .entity_map
-                            .contains_key(&(SYM_BC_RAW_MEDIA, *target_sym))
-                    {
+                    let IonValue::Symbol(target_sym) = item else {
+                        return Err(ValidationError::IllegalField {
+                            chunk_type: SYM_CONTAINER_ENTITY_MAP,
+                            eid: referrer.entity_id,
+                            field_id: SYM_MANDATORY_DEPENDENCIES,
+                            field_name: "mandatory_dependencies".to_string(),
+                            reason: format!(
+                                "'mandatory_dependencies' ($254) items must be Symbols, found {:?}",
+                                item
+                            ),
+                        });
+                    };
+                    if *target_sym == SINGLETON_ID {
+                        return Err(ValidationError::IllegalField {
+                            chunk_type: SYM_CONTAINER_ENTITY_MAP,
+                            eid: referrer.entity_id,
+                            field_id: SYM_MANDATORY_DEPENDENCIES,
+                            field_name: "mandatory_dependencies".to_string(),
+                            reason: format!(
+                                "Singleton ID ${} must not appear in 'mandatory_dependencies' ($254)",
+                                SINGLETON_ID
+                            ),
+                        });
+                    }
+                    if *target_sym == 0 || !ctx.defined_eids.contains(target_sym) {
                         return Err(ValidationError::MissingFragment {
                             referrer_chunk: referrer.chunk_type,
                             referrer_eid: referrer.entity_id,
@@ -682,12 +764,181 @@ impl<'a> KfxPreflightValidator<'a> {
                             field_name: "mandatory_dependencies".to_string(),
                             target_sym: *target_sym,
                             target_name: self.resolve_symbol_name(*target_sym),
-                            expected_chunk: SYM_BC_RAW_MEDIA,
+                            expected_chunk: 0,
+                        });
+                    }
+                    if is_section {
+                        if !ctx
+                            .entity_map
+                            .contains_key(&(SYM_EXTERNAL_RESOURCE, *target_sym))
+                        {
+                            return Err(ValidationError::MissingFragment {
+                                referrer_chunk: referrer.chunk_type,
+                                referrer_eid: referrer.entity_id,
+                                field_id: SYM_MANDATORY_DEPENDENCIES,
+                                field_name: "mandatory_dependencies".to_string(),
+                                target_sym: *target_sym,
+                                target_name: self.resolve_symbol_name(*target_sym),
+                                expected_chunk: SYM_EXTERNAL_RESOURCE,
+                            });
+                        }
+                        if let Some(story_res_set) =
+                            ctx.section_storyline_resource_refs.get(&src_sym)
+                            && !story_res_set.contains(target_sym)
+                        {
+                            return Err(ValidationError::IllegalField {
+                                chunk_type: SYM_CONTAINER_ENTITY_MAP,
+                                eid: referrer.entity_id,
+                                field_id: SYM_MANDATORY_DEPENDENCIES,
+                                field_name: "mandatory_dependencies".to_string(),
+                                reason: format!(
+                                    "Section '{}' declares mandatory image dependency '{}' (${}) not referenced by its storyline",
+                                    self.resolve_symbol_name(src_sym),
+                                    self.resolve_symbol_name(*target_sym),
+                                    target_sym
+                                ),
+                            });
+                        }
+                        declared_sec_mand_deps
+                            .entry(src_sym)
+                            .or_default()
+                            .insert(*target_sym);
+                    } else if is_ext_res {
+                        if !ctx
+                            .entity_map
+                            .contains_key(&(SYM_BC_RAW_MEDIA, *target_sym))
+                        {
+                            return Err(ValidationError::MissingFragment {
+                                referrer_chunk: referrer.chunk_type,
+                                referrer_eid: referrer.entity_id,
+                                field_id: SYM_MANDATORY_DEPENDENCIES,
+                                field_name: "mandatory_dependencies".to_string(),
+                                target_sym: *target_sym,
+                                target_name: self.resolve_symbol_name(*target_sym),
+                                expected_chunk: SYM_BC_RAW_MEDIA,
+                            });
+                        }
+                        declared_ext_mand_deps
+                            .entry(src_sym)
+                            .or_default()
+                            .insert(*target_sym);
+                    }
+                }
+            }
+
+            if let Some((_, opt_val)) = dfields
+                .iter()
+                .find(|(k, _)| *k == SYM_OPTIONAL_DEPENDENCIES)
+            {
+                let IonValue::List(opt_syms) = opt_val else {
+                    return Err(ValidationError::IllegalField {
+                        chunk_type: SYM_CONTAINER_ENTITY_MAP,
+                        eid: referrer.entity_id,
+                        field_id: SYM_OPTIONAL_DEPENDENCIES,
+                        field_name: "optional_dependencies".to_string(),
+                        reason: format!(
+                            "'optional_dependencies' ($255) must be a List, found {:?}",
+                            opt_val
+                        ),
+                    });
+                };
+                for item in opt_syms {
+                    let IonValue::Symbol(target_sym) = item else {
+                        return Err(ValidationError::IllegalField {
+                            chunk_type: SYM_CONTAINER_ENTITY_MAP,
+                            eid: referrer.entity_id,
+                            field_id: SYM_OPTIONAL_DEPENDENCIES,
+                            field_name: "optional_dependencies".to_string(),
+                            reason: format!(
+                                "'optional_dependencies' ($255) items must be Symbols, found {:?}",
+                                item
+                            ),
+                        });
+                    };
+                    if *target_sym == SINGLETON_ID {
+                        return Err(ValidationError::IllegalField {
+                            chunk_type: SYM_CONTAINER_ENTITY_MAP,
+                            eid: referrer.entity_id,
+                            field_id: SYM_OPTIONAL_DEPENDENCIES,
+                            field_name: "optional_dependencies".to_string(),
+                            reason: format!(
+                                "Singleton ID ${} must not appear in 'optional_dependencies' ($255)",
+                                SINGLETON_ID
+                            ),
+                        });
+                    }
+                    if *target_sym == 0 || !ctx.defined_eids.contains(target_sym) {
+                        return Err(ValidationError::MissingFragment {
+                            referrer_chunk: referrer.chunk_type,
+                            referrer_eid: referrer.entity_id,
+                            field_id: SYM_OPTIONAL_DEPENDENCIES,
+                            field_name: "optional_dependencies".to_string(),
+                            target_sym: *target_sym,
+                            target_name: self.resolve_symbol_name(*target_sym),
+                            expected_chunk: 0,
+                        });
+                    }
+                    if is_section && !ctx.entity_map.contains_key(&(SYM_ANCHOR, *target_sym)) {
+                        return Err(ValidationError::MissingFragment {
+                            referrer_chunk: referrer.chunk_type,
+                            referrer_eid: referrer.entity_id,
+                            field_id: SYM_OPTIONAL_DEPENDENCIES,
+                            field_name: "optional_dependencies".to_string(),
+                            target_sym: *target_sym,
+                            target_name: self.resolve_symbol_name(*target_sym),
+                            expected_chunk: SYM_ANCHOR,
                         });
                     }
                 }
             }
         }
+
+        // Bidirectional completeness:
+        // 1) Every $164 referenced in a section's storyline must be declared in that section's $254
+        for (&sec_sym, story_res_set) in ctx.section_storyline_resource_refs {
+            for &res_sym in story_res_set {
+                if !declared_sec_mand_deps
+                    .get(&sec_sym)
+                    .is_some_and(|deps| deps.contains(&res_sym))
+                {
+                    return Err(ValidationError::IllegalField {
+                        chunk_type: SYM_CONTAINER_ENTITY_MAP,
+                        eid: referrer.entity_id,
+                        field_id: SYM_MANDATORY_DEPENDENCIES,
+                        field_name: "mandatory_dependencies".to_string(),
+                        reason: format!(
+                            "Section '{}' storyline references external_resource '{}' (${}) missing from container_entity_map ($419) mandatory_dependencies ($254)",
+                            self.resolve_symbol_name(sec_sym),
+                            self.resolve_symbol_name(res_sym),
+                            res_sym
+                        ),
+                    });
+                }
+            }
+        }
+
+        // 2) Every $164 external_resource must declare its $417 bcRawMedia in $254
+        for (&ext_sym, &raw_sym) in ctx.ext_res_to_raw {
+            if !declared_ext_mand_deps
+                .get(&ext_sym)
+                .is_some_and(|deps| deps.contains(&raw_sym))
+            {
+                return Err(ValidationError::IllegalField {
+                    chunk_type: SYM_CONTAINER_ENTITY_MAP,
+                    eid: referrer.entity_id,
+                    field_id: SYM_MANDATORY_DEPENDENCIES,
+                    field_name: "mandatory_dependencies".to_string(),
+                    reason: format!(
+                        "External resource '{}' (${}) is missing mandatory_dependencies ($254) entry for bcRawMedia '{}' (${})",
+                        self.resolve_symbol_name(ext_sym),
+                        ext_sym,
+                        self.resolve_symbol_name(raw_sym),
+                        raw_sym
+                    ),
+                });
+            }
+        }
+
         Ok(())
     }
 
@@ -701,13 +952,19 @@ impl<'a> KfxPreflightValidator<'a> {
         if referrer.chunk_type != SYM_CONTAINER_ENTITY_MAP {
             return Ok(());
         }
-        let IonValue::List(dep_syms) = fval else {
-            return Ok(());
-        };
         let fname = if fid == SYM_MANDATORY_DEPENDENCIES {
             "mandatory_dependencies"
         } else {
             "optional_dependencies"
+        };
+        let IonValue::List(dep_syms) = fval else {
+            return Err(ValidationError::IllegalField {
+                chunk_type: SYM_CONTAINER_ENTITY_MAP,
+                eid: referrer.entity_id,
+                field_id: fid,
+                field_name: fname.to_string(),
+                reason: format!("'{}' (${}) must be a List, found {:?}", fname, fid, fval),
+            });
         };
         for item in dep_syms {
             match item {
@@ -794,20 +1051,31 @@ impl<'a> KfxPreflightValidator<'a> {
         fval: &IonValue,
         ctx: &WalkContext<'_>,
     ) -> Result<(), ValidationError> {
-        if let IonValue::List(events) = fval {
-            let text_utf16_len =
-                Self::resolve_content_ref_utf16_len(fields, ctx.content_segment_utf16_lens)
-                    .or_else(|| {
-                        fields
-                            .iter()
-                            .find(|(k, _)| *k == SYM_ID)
-                            .and_then(|(_, v)| match v {
-                                IonValue::Int(eid) => ctx.eid_text_utf16_lens.get(eid).copied(),
-                                _ => None,
-                            })
-                    });
-            Self::validate_all_style_events(referrer, events, text_utf16_len)?;
-        }
+        let IonValue::List(events) = fval else {
+            return Err(ValidationError::IllegalField {
+                chunk_type: referrer.chunk_type,
+                eid: referrer.entity_id,
+                field_id: SYM_STYLE_EVENTS,
+                field_name: "style_events".to_string(),
+                reason: format!(
+                    "Field 'style_events' ($142) must be a List, found {:?}",
+                    fval
+                ),
+            });
+        };
+        let text_utf16_len =
+            Self::resolve_content_ref_utf16_len(fields, ctx.content_segment_utf16_lens).or_else(
+                || {
+                    fields
+                        .iter()
+                        .find(|(k, _)| *k == SYM_ID)
+                        .and_then(|(_, v)| match v {
+                            IonValue::Int(eid) => ctx.eid_text_utf16_lens.get(eid).copied(),
+                            _ => None,
+                        })
+                },
+            );
+        Self::validate_all_style_events(referrer, events, text_utf16_len)?;
         Ok(())
     }
 

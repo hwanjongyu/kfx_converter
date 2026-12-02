@@ -4,6 +4,117 @@ use super::{KfxPackager, SINGLETON_ID, SectionPackData, symbols::LocalSymbols};
 use crate::container::KfxEntity;
 use crate::ion::{IonValue, IonWriter};
 use crate::symbols::KfxSymbol;
+use std::collections::HashMap;
+
+/// Pre-built O(1) lookup index for `resolve_target_internal`, preserving deterministic
+/// first-section priority tie-breaking across raw IDs, names, normalized paths,
+/// `_pN` part suffixes, and case-insensitive filenames.
+#[derive(Debug, Default)]
+pub(crate) struct SectionTargetIndex {
+    section_count: usize,
+    first_sec_sym: Option<u32>,
+    last_sec_sym: Option<u32>,
+    exact_raw_or_name: HashMap<String, usize>,
+    exact_norm_raw: HashMap<String, usize>,
+    stripped_raw_or_name: HashMap<String, usize>,
+    stripped_norm_raw: HashMap<String, usize>,
+    lc_file_name: HashMap<String, usize>,
+    lc_stripped_file_name: HashMap<String, usize>,
+    norm_raw_ids: Vec<String>,
+    siblings_by_stripped_raw: HashMap<String, Vec<usize>>,
+    siblings_by_stripped_norm: HashMap<String, Vec<usize>>,
+    siblings_by_lc_stripped_file: HashMap<String, Vec<usize>>,
+}
+
+impl SectionTargetIndex {
+    pub(crate) fn build(section_data: &[SectionPackData]) -> Self {
+        let mut idx = Self {
+            section_count: section_data.len(),
+            first_sec_sym: section_data.first().map(|s| s.sec_sym_id),
+            last_sec_sym: section_data.last().map(|s| s.sec_sym_id),
+            exact_raw_or_name: HashMap::with_capacity(section_data.len() * 2),
+            exact_norm_raw: HashMap::with_capacity(section_data.len()),
+            stripped_raw_or_name: HashMap::with_capacity(section_data.len() * 2),
+            stripped_norm_raw: HashMap::with_capacity(section_data.len()),
+            lc_file_name: HashMap::with_capacity(section_data.len()),
+            lc_stripped_file_name: HashMap::with_capacity(section_data.len()),
+            norm_raw_ids: Vec::with_capacity(section_data.len()),
+            siblings_by_stripped_raw: HashMap::with_capacity(section_data.len()),
+            siblings_by_stripped_norm: HashMap::with_capacity(section_data.len()),
+            siblings_by_lc_stripped_file: HashMap::with_capacity(section_data.len()),
+        };
+
+        for (i, sec) in section_data.iter().enumerate() {
+            let norm_raw = KfxPackager::normalize_ir_path(&sec.raw_id);
+            let stripped_raw = strip_part_suffix(&sec.raw_id);
+            let stripped_name = strip_part_suffix(&sec.name);
+            let stripped_norm = strip_part_suffix(&norm_raw);
+
+            idx.exact_raw_or_name.entry(sec.raw_id.clone()).or_insert(i);
+            idx.exact_raw_or_name.entry(sec.name.clone()).or_insert(i);
+            if !norm_raw.is_empty() {
+                idx.exact_norm_raw.entry(norm_raw.clone()).or_insert(i);
+            }
+
+            idx.stripped_raw_or_name
+                .entry(stripped_raw.to_string())
+                .or_insert(i);
+            idx.stripped_raw_or_name
+                .entry(stripped_name.to_string())
+                .or_insert(i);
+            if !stripped_norm.is_empty() {
+                idx.stripped_norm_raw
+                    .entry(stripped_norm.to_string())
+                    .or_insert(i);
+            }
+
+            idx.siblings_by_stripped_raw
+                .entry(stripped_raw.to_string())
+                .or_default()
+                .push(i);
+            idx.siblings_by_stripped_norm
+                .entry(stripped_norm.to_string())
+                .or_default()
+                .push(i);
+
+            if let Some(fname) = std::path::Path::new(&norm_raw)
+                .file_name()
+                .and_then(|n| n.to_str())
+                && !fname.is_empty()
+            {
+                let lc_fname = fname.to_ascii_lowercase();
+                let lc_stripped = strip_part_suffix(fname).to_ascii_lowercase();
+                idx.lc_file_name.entry(lc_fname).or_insert(i);
+                idx.lc_stripped_file_name
+                    .entry(lc_stripped.clone())
+                    .or_insert(i);
+                idx.siblings_by_lc_stripped_file
+                    .entry(lc_stripped)
+                    .or_default()
+                    .push(i);
+            }
+
+            idx.norm_raw_ids.push(norm_raw);
+        }
+
+        idx
+    }
+
+    fn matches(&self, section_data: &[SectionPackData]) -> bool {
+        self.section_count == section_data.len()
+            && self.first_sec_sym == section_data.first().map(|s| s.sec_sym_id)
+            && self.last_sec_sym == section_data.last().map(|s| s.sec_sym_id)
+    }
+}
+
+#[inline]
+fn min_opt(a: Option<usize>, b: Option<usize>) -> Option<usize> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
 
 /// Strips trailing `_p<digits>` fragmentation suffix added by `BookIR::fragment_large_sections`.
 pub(crate) fn strip_part_suffix(s: &str) -> &str {
@@ -85,6 +196,14 @@ impl<'a> KfxPackager<'a> {
             }
         });
 
+        let owned_index;
+        let index: &SectionTargetIndex = if self.section_target_index.matches(section_data) {
+            &self.section_target_index
+        } else {
+            owned_index = SectionTargetIndex::build(section_data);
+            &owned_index
+        };
+
         if sec_part.is_empty()
             && let TargetResolveMode::HyperlinkStrict { source_raw_id } = mode
         {
@@ -99,13 +218,15 @@ impl<'a> KfxPackager<'a> {
             }
 
             let base_sec = strip_part_suffix(source_raw_id);
-            for sec in section_data {
-                if strip_part_suffix(&sec.raw_id) == base_sec
-                    && let Some(&target) = self
+            if let Some(siblings) = index.siblings_by_stripped_raw.get(base_sec) {
+                for &idx in siblings {
+                    let sec = &section_data[idx];
+                    if let Some(&target) = self
                         .anchor_targets
                         .get(&(sec.raw_id.clone(), anchor.clone()))
-                {
-                    return Some(target);
+                    {
+                        return Some(target);
+                    }
                 }
             }
 
@@ -121,65 +242,56 @@ impl<'a> KfxPackager<'a> {
             .unwrap_or("");
         let stripped_sec_file = strip_part_suffix(sec_file);
 
-        let matched_sec = section_data
-            .iter()
-            .find(|s| {
-                s.raw_id == sec_part
-                    || s.name == sec_part
-                    || (!norm_sec.is_empty() && Self::normalize_ir_path(&s.raw_id) == norm_sec)
-            })
-            .or_else(|| {
-                section_data.iter().find(|s| {
-                    strip_part_suffix(&s.raw_id) == stripped_sec_part
-                        || strip_part_suffix(&s.name) == stripped_sec_part
-                        || (!stripped_norm_sec.is_empty()
-                            && strip_part_suffix(&Self::normalize_ir_path(&s.raw_id))
-                                == stripped_norm_sec)
-                })
-            })
-            .or_else(|| {
-                if sec_file.is_empty() {
-                    None
-                } else {
-                    section_data
-                        .iter()
-                        .find(|s| {
-                            let s_norm = Self::normalize_ir_path(&s.raw_id);
-                            std::path::Path::new(&s_norm)
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .is_some_and(|f| f.eq_ignore_ascii_case(sec_file))
-                        })
-                        .or_else(|| {
-                            section_data.iter().find(|s| {
-                                let s_norm = Self::normalize_ir_path(&s.raw_id);
-                                std::path::Path::new(&s_norm)
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .is_some_and(|f| {
-                                        strip_part_suffix(f).eq_ignore_ascii_case(stripped_sec_file)
-                                    })
-                            })
-                        })
-                }
-            });
+        let matched_idx = min_opt(
+            index.exact_raw_or_name.get(sec_part).copied(),
+            (!norm_sec.is_empty())
+                .then(|| index.exact_norm_raw.get(&norm_sec).copied())
+                .flatten(),
+        )
+        .or_else(|| {
+            min_opt(
+                index.stripped_raw_or_name.get(stripped_sec_part).copied(),
+                (!stripped_norm_sec.is_empty())
+                    .then(|| index.stripped_norm_raw.get(stripped_norm_sec).copied())
+                    .flatten(),
+            )
+        })
+        .or_else(|| {
+            if sec_file.is_empty() {
+                None
+            } else {
+                index
+                    .lc_file_name
+                    .get(&sec_file.to_ascii_lowercase())
+                    .copied()
+                    .or_else(|| {
+                        index
+                            .lc_stripped_file_name
+                            .get(&stripped_sec_file.to_ascii_lowercase())
+                            .copied()
+                    })
+            }
+        });
+        let matched_sec = matched_idx.map(|i| &section_data[i]);
 
         if matches!(mode, TargetResolveMode::HyperlinkStrict { .. }) && matched_sec.is_none() {
             return None;
         }
 
         if let Some(ref anchor) = eff_anchor {
-            if let Some(sec) = matched_sec
-                && let Some(&target) = self
+            if let Some(idx) = matched_idx {
+                let sec = &section_data[idx];
+                if let Some(&target) = self
                     .anchor_targets
                     .get(&(sec.raw_id.clone(), anchor.clone()))
                     .or_else(|| self.anchor_targets.get(&(sec.name.clone(), anchor.clone())))
                     .or_else(|| {
                         self.anchor_targets
-                            .get(&(Self::normalize_ir_path(&sec.raw_id), anchor.clone()))
+                            .get(&(index.norm_raw_ids[idx].clone(), anchor.clone()))
                     })
-            {
-                return Some(target);
+                {
+                    return Some(target);
+                }
             }
 
             if let Some(&target) = self
@@ -190,39 +302,76 @@ impl<'a> KfxPackager<'a> {
                 return Some(target);
             }
 
-            let stripped_sec_part = strip_part_suffix(sec_part);
-            let stripped_norm_sec = strip_part_suffix(&norm_sec);
-            for sec in section_data {
-                let sec_norm_raw = Self::normalize_ir_path(&sec.raw_id);
-                if (strip_part_suffix(&sec.raw_id) == stripped_sec_part
-                    || (!stripped_norm_sec.is_empty()
-                        && strip_part_suffix(&sec_norm_raw) == stripped_norm_sec))
-                    && let Some(&target) = self
-                        .anchor_targets
-                        .get(&(sec.raw_id.clone(), anchor.clone()))
-                        .or_else(|| self.anchor_targets.get(&(sec.name.clone(), anchor.clone())))
-                        .or_else(|| self.anchor_targets.get(&(sec_norm_raw, anchor.clone())))
+            let list_a = index
+                .siblings_by_stripped_raw
+                .get(stripped_sec_part)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let list_b = if !stripped_norm_sec.is_empty() {
+                index
+                    .siblings_by_stripped_norm
+                    .get(stripped_norm_sec)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+            } else {
+                &[]
+            };
+            let mut ia = 0usize;
+            let mut ib = 0usize;
+            while ia < list_a.len() || ib < list_b.len() {
+                let idx = match (list_a.get(ia).copied(), list_b.get(ib).copied()) {
+                    (Some(a), Some(b)) if a < b => {
+                        ia += 1;
+                        a
+                    }
+                    (Some(a), Some(b)) if b < a => {
+                        ib += 1;
+                        b
+                    }
+                    (Some(a), Some(_)) => {
+                        ia += 1;
+                        ib += 1;
+                        a
+                    }
+                    (Some(a), None) => {
+                        ia += 1;
+                        a
+                    }
+                    (None, Some(b)) => {
+                        ib += 1;
+                        b
+                    }
+                    (None, None) => break,
+                };
+                let sec = &section_data[idx];
+                if let Some(&target) = self
+                    .anchor_targets
+                    .get(&(sec.raw_id.clone(), anchor.clone()))
+                    .or_else(|| self.anchor_targets.get(&(sec.name.clone(), anchor.clone())))
+                    .or_else(|| {
+                        self.anchor_targets
+                            .get(&(index.norm_raw_ids[idx].clone(), anchor.clone()))
+                    })
                 {
                     return Some(target);
                 }
             }
-            let stripped_sec_file = strip_part_suffix(sec_file);
-            if !stripped_sec_file.is_empty() {
-                for sec in section_data {
-                    let sec_norm_raw = Self::normalize_ir_path(&sec.raw_id);
-                    let sec_fname = std::path::Path::new(&sec_norm_raw)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("");
-                    if !sec_fname.is_empty()
-                        && strip_part_suffix(sec_fname).eq_ignore_ascii_case(stripped_sec_file)
-                        && let Some(&target) = self
-                            .anchor_targets
-                            .get(&(sec.raw_id.clone(), anchor.clone()))
-                            .or_else(|| {
-                                self.anchor_targets.get(&(sec.name.clone(), anchor.clone()))
-                            })
-                            .or_else(|| self.anchor_targets.get(&(sec_norm_raw, anchor.clone())))
+
+            if !stripped_sec_file.is_empty()
+                && let Some(siblings) = index
+                    .siblings_by_lc_stripped_file
+                    .get(&stripped_sec_file.to_ascii_lowercase())
+            {
+                for &idx in siblings {
+                    let sec = &section_data[idx];
+                    if let Some(&target) = self
+                        .anchor_targets
+                        .get(&(sec.raw_id.clone(), anchor.clone()))
+                        .or_else(|| self.anchor_targets.get(&(sec.name.clone(), anchor.clone())))
+                        .or_else(|| {
+                            self.anchor_targets
+                                .get(&(index.norm_raw_ids[idx].clone(), anchor.clone()))
+                        })
                     {
                         return Some(target);
                     }
@@ -548,5 +697,122 @@ impl<'a> KfxPackager<'a> {
             chunk_type: sym_book_navigation,
             data: nav_writer.into_bytes(),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::BookIR;
+
+    #[test]
+    fn test_section_target_index_parity() {
+        let section_data = vec![
+            SectionPackData {
+                raw_id: "OEBPS/Text/Ch1.xhtml_p1".to_string(),
+                name: "sec_1".to_string(),
+                sec_sym_id: 900,
+                story_sym_id: 910,
+                sec_eid: 1000,
+                block_info: vec![(1001, 10)],
+                outbound_anchors: Vec::new(),
+                used_resources: Vec::new(),
+            },
+            SectionPackData {
+                raw_id: "OEBPS/Text/Ch1.xhtml_p2".to_string(),
+                name: "sec_2".to_string(),
+                sec_sym_id: 901,
+                story_sym_id: 911,
+                sec_eid: 1010,
+                block_info: vec![(1011, 10)],
+                outbound_anchors: Vec::new(),
+                used_resources: Vec::new(),
+            },
+            SectionPackData {
+                raw_id: "OEBPS/Text/My%20Chapter.xhtml".to_string(),
+                name: "OEBPS/Text/Ch1.xhtml_p1".to_string(), // collides intentionally to test first-index tie-breaking
+                sec_sym_id: 902,
+                story_sym_id: 912,
+                sec_eid: 1020,
+                block_info: vec![(1021, 5)],
+                outbound_anchors: Vec::new(),
+                used_resources: Vec::new(),
+            },
+        ];
+
+        let book = BookIR::default();
+        let mut packager = KfxPackager::new(&book, "EBOK");
+        packager.section_pid_starts.insert(900, 0);
+        packager.section_pid_starts.insert(901, 11);
+        packager.section_pid_starts.insert(902, 22);
+        packager.anchor_targets.insert(
+            ("OEBPS/Text/Ch1.xhtml_p2".to_string(), "p2_a".to_string()),
+            (1011, 12, 3),
+        );
+        packager.anchor_targets.insert(
+            ("OEBPS/Text/My Chapter.xhtml".to_string(), "mc".to_string()),
+            (1021, 23, 1),
+        );
+        packager
+            .global_anchor_targets
+            .insert("glob".to_string(), (1001, 1, 0));
+
+        // Populate index once
+        packager.section_target_index = SectionTargetIndex::build(&section_data);
+
+        // Verify indexed lookups match expected targets & tie-breaking
+        assert_eq!(
+            packager.resolve_target_internal(
+                &section_data,
+                "OEBPS/Text/Ch1.xhtml_p1",
+                None,
+                TargetResolveMode::NavigationFallbackFirstSection
+            ),
+            Some((1001, 1, 0))
+        );
+        assert_eq!(
+            packager.resolve_target_internal(
+                &section_data,
+                "OEBPS/Text/Ch1.xhtml#p2_a",
+                None,
+                TargetResolveMode::HyperlinkStrict {
+                    source_raw_id: "OEBPS/Text/Ch1.xhtml_p1"
+                }
+            ),
+            Some((1011, 12, 3))
+        );
+        assert_eq!(
+            packager.resolve_target_internal(
+                &section_data,
+                "#p2_a",
+                None,
+                TargetResolveMode::HyperlinkStrict {
+                    source_raw_id: "OEBPS/Text/Ch1.xhtml_p1"
+                }
+            ),
+            Some((1011, 12, 3))
+        );
+        assert_eq!(
+            packager.resolve_target_internal(
+                &section_data,
+                "my chapter.xhtml#mc",
+                None,
+                TargetResolveMode::HyperlinkStrict {
+                    source_raw_id: "OEBPS/Text/Ch1.xhtml_p1"
+                }
+            ),
+            Some((1021, 23, 1))
+        );
+        assert_eq!(
+            packager.resolve_target_internal(
+                &section_data,
+                "missing.xhtml",
+                None,
+                TargetResolveMode::HyperlinkStrict {
+                    source_raw_id: "OEBPS/Text/Ch1.xhtml_p1"
+                }
+            ),
+            None
+        );
     }
 }

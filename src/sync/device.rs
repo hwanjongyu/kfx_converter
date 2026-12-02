@@ -922,6 +922,7 @@ pub(crate) fn extract_mtp_mount_root(root: &Path) -> &Path {
 pub fn detect_device_info() -> Option<KindleDeviceInfo> {
     let env_override = std::env::var_os("KINDLE_ROOT")
         .or_else(|| std::env::var_os("KINDLE_MOUNT_PATH"))
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from);
     detect_device_info_with_override(env_override.as_deref())
 }
@@ -931,9 +932,10 @@ pub(crate) fn detect_device_info_with_override(
     override_root: Option<&Path>,
 ) -> Option<KindleDeviceInfo> {
     // 0. Explicit override for headless servers / CI / Docker / deterministic tests
-    if let Some(root) = override_root
-        && root.is_dir()
-    {
+    if let Some(root) = override_root {
+        if !root.is_dir() {
+            return None;
+        }
         let internal = root.join("Internal Storage");
         let active_root = if internal.is_dir() {
             internal
@@ -1442,6 +1444,12 @@ mod tests {
         );
         assert_eq!(fallback_dev.used_gb, 0.0);
         assert_eq!(fallback_dev.total_gb, 0.0);
+
+        // Nonexistent explicit override must return None rather than falling back to real hardware
+        assert!(
+            detect_device_info_with_override(Some(&missing_mount)).is_none(),
+            "Explicit nonexistent override root must return None"
+        );
     }
 
     #[test]

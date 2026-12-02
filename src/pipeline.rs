@@ -387,6 +387,7 @@ pub struct ConversionReport {
     pub duration: Duration,
     pub cover_optimized: bool,
     pub word_wise_glosses: Option<usize>,
+    pub word_wise_kll_emitted: bool,
     pub word_wise_error: Option<String>,
     pub sdr_error: Option<String>,
     pub synced_to_device: bool,
@@ -709,6 +710,9 @@ impl ConversionPipeline {
             ),
         );
 
+        let word_wise_kll_emitted =
+            kll_bytes.is_some() && word_wise_error.is_none() && sdr_error.is_none();
+
         Ok(ConversionReport {
             input_path,
             output_path,
@@ -720,6 +724,7 @@ impl ConversionPipeline {
             duration,
             cover_optimized,
             word_wise_glosses,
+            word_wise_kll_emitted,
             word_wise_error,
             sdr_error,
             synced_to_device,

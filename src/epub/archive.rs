@@ -2,6 +2,7 @@
 
 use quick_xml::Reader as XmlReader;
 use quick_xml::events::Event;
+use std::collections::HashMap;
 use std::io::Read;
 use zip::ZipArchive;
 
@@ -277,6 +278,110 @@ fn resolve_zip_entry_index<R: Read + std::io::Seek>(
     archive.index_for_name(&matched_name)
 }
 
+/// Pre-built O(1) lookup index for ZIP archive entry names, matching `resolve_zip_entry_index`
+/// normalization and case-insensitive fallback rules without scanning `archive.file_names()` per lookup.
+#[derive(Debug, Default)]
+pub(crate) struct ZipEntryIndex {
+    exact: HashMap<String, usize>,
+    lc_normalized: HashMap<String, usize>,
+}
+
+impl ZipEntryIndex {
+    pub(crate) fn build<R: Read + std::io::Seek>(archive: &ZipArchive<R>) -> Self {
+        let len = archive.len();
+        let mut exact = HashMap::with_capacity(len);
+        let mut lc_normalized = HashMap::with_capacity(len * 2);
+
+        for name in archive.file_names().flatten() {
+            let Some(idx) = archive.index_for_name(&name) else {
+                continue;
+            };
+            exact.entry(name.as_ref().to_string()).or_insert(idx);
+            let entry_norm = name.replace('\\', "/");
+            let entry_trimmed = entry_norm.trim_start_matches('/');
+            let entry_collapsed = collapse_zip_path(entry_trimmed);
+            lc_normalized
+                .entry(entry_trimmed.to_lowercase())
+                .or_insert(idx);
+            lc_normalized
+                .entry(entry_collapsed.to_lowercase())
+                .or_insert(idx);
+        }
+
+        Self {
+            exact,
+            lc_normalized,
+        }
+    }
+
+    pub(crate) fn resolve(&self, raw_path: &str) -> Option<usize> {
+        if raw_path.is_empty() {
+            return None;
+        }
+        if let Some(&idx) = self.exact.get(raw_path) {
+            return Some(idx);
+        }
+
+        let norm = raw_path.replace('\\', "/");
+        let trimmed = norm.trim_start_matches('/');
+        if !trimmed.is_empty()
+            && let Some(&idx) = self.exact.get(trimmed)
+        {
+            return Some(idx);
+        }
+
+        let collapsed = collapse_zip_path(trimmed);
+        if !collapsed.is_empty()
+            && let Some(&idx) = self.exact.get(&collapsed)
+        {
+            return Some(idx);
+        }
+
+        let decoded_raw = decode_percent(raw_path);
+        if !decoded_raw.is_empty()
+            && let Some(&idx) = self.exact.get(&decoded_raw)
+        {
+            return Some(idx);
+        }
+        let decoded_norm = decode_percent(trimmed).replace('\\', "/");
+        let decoded_trimmed = decoded_norm.trim_start_matches('/');
+        if !decoded_trimmed.is_empty()
+            && let Some(&idx) = self.exact.get(decoded_trimmed)
+        {
+            return Some(idx);
+        }
+        let decoded_collapsed = collapse_zip_path(decoded_trimmed);
+        if !decoded_collapsed.is_empty()
+            && let Some(&idx) = self.exact.get(&decoded_collapsed)
+        {
+            return Some(idx);
+        }
+
+        let mut best_idx: Option<usize> = None;
+        for cand in [trimmed, &collapsed, decoded_trimmed, &decoded_collapsed] {
+            if !cand.is_empty()
+                && let Some(&idx) = self.lc_normalized.get(&cand.to_lowercase())
+            {
+                best_idx = Some(best_idx.map_or(idx, |b| b.min(idx)));
+            }
+        }
+        best_idx
+    }
+}
+
+/// Opens a ZIP entry using a pre-built `ZipEntryIndex` in O(1) while preserving exact
+/// normalization and case-insensitive fallback semantics.
+pub(crate) fn open_zip_entry_indexed<'a, R: Read + std::io::Seek>(
+    archive: &'a mut ZipArchive<R>,
+    index: &ZipEntryIndex,
+    raw_path: &str,
+) -> zip::result::ZipResult<zip::read::ZipFile<'a, R>> {
+    match index.resolve(raw_path) {
+        Some(idx) => archive.by_index(idx),
+        None => Err(zip::result::ZipError::FileNotFound),
+    }
+}
+
 /// Opens a ZIP entry with tolerant path normalization: exact match -> backslash/leading-slash
 /// normalization -> `.`/`..` collapse -> percent-decoding -> case-insensitive scan.
 pub(crate) fn open_zip_entry<'a, R: Read + std::io::Seek>(
@@ -460,5 +565,47 @@ mod tests {
         let mut agg_ratio_ok = DecompressionBudget::new(10 * 1024 * 1024);
         agg_ratio_ok.charge_compressed(32 * 1024);
         assert!(agg_ratio_ok.charge(2 * 1024 * 1024).is_ok());
+    }
+
+    #[test]
+    fn test_zip_entry_index_parity() {
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut buf);
+            let opts = SimpleFileOptions::default();
+            for path in [
+                "META-INF/container.xml",
+                "OEBPS/Text/My Chapter.xhtml",
+                "OEBPS/Images/Cover.JPG",
+                "OEBPS/Styles/main.css",
+                "OEBPS/Text/alt_CASE.xhtml",
+                "OEBPS/Text/ALT_case.xhtml",
+            ] {
+                zip.start_file(path, opts).unwrap();
+                zip.write_all(path.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        let archive = ZipArchive::new(Cursor::new(buf.into_inner())).unwrap();
+        let index = ZipEntryIndex::build(&archive);
+
+        for query in [
+            "META-INF/container.xml",
+            "OEBPS/Text/My Chapter.xhtml",
+            "/OEBPS/Text/My%20Chapter.xhtml",
+            "OEBPS\\Text\\./sub/../My%20Chapter.xhtml",
+            "oebps/images/cover.jpg",
+            "oebps/styles/../Styles/MAIN.CSS",
+            "oebps/text/alt_case.xhtml",
+            "OEBPS/Text/ALT_case.xhtml",
+            "missing/file.xhtml",
+            "",
+        ] {
+            assert_eq!(
+                index.resolve(query),
+                resolve_zip_entry_index(&archive, query),
+                "ZipEntryIndex mismatch for {query:?}"
+            );
+        }
     }
 }

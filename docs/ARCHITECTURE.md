@@ -42,8 +42,8 @@ flowchart TD
   - `archive.rs`: Enforces zip decompression bomb guards, cumulative byte limits (1 GB ceiling), and path traversal sanitation.
   - `opf.rs`: Parses Dublin Core metadata, spine reading order, and manifest asset catalog.
   - `nav.rs`: Extracts hierarchical Table of Contents and sequential `page-list` from NCX and EPUB 3 Navigation documents.
-  - `xhtml.rs`: Drives streaming `quick-xml` event processing for block and span assembly.
-  - `css_style.rs`: Handles CSS declaration parsing, last-wins merging, font size scaling, and dark-mode safety filters.
+  - `xhtml/` (`mod.rs`, `parser.rs`, `helpers.rs`): Drives streaming `quick-xml` event processing for block and span assembly.
+  - `src/css.rs` + `src/epub/css_style.rs`: `src/css.rs` parses and cascades stylesheets (`CssStylesheet`, `CssCascade`, `ElementStyleCache`); `src/epub/css_style.rs` handles CSS declaration merging, font size scaling, and dark-mode safety filters.
   - `dropcap.rs`: Implements quote-aware dropcap extraction (`is_opening_quote`) and span borrowing.
   - `ruby.rs`: Manages East Asian Furigana annotation layout (`RubyState`).
 
@@ -106,6 +106,6 @@ flowchart TD
   - `sanitize.rs`: FAT32/VFAT filename, DOS reserved name, ASIN, and sidecar tag sanitization.
   - `transfer.rs`: Non-blocking file transfers (`gio copy` with watchdog timers on MTP, buffered copy without USB gadget flush stalls on UMS).
 
-### 2.7 Pre-Flight Validation & Desktop Studio (`src/validator.rs`, `src/ui/`)
-- **Pre-Flight Validator (`src/validator.rs`)**: Validates `$419` container entity maps, `$266` anchors, `$179` `link_to` targets, `$617` `yj.note` popups, and `$164`/`$417` resource integrity before writing final containers.
+### 2.7 Pre-Flight Validation & Desktop Studio (`src/validator/`, `src/ui/`)
+- **Pre-Flight Validator (`src/validator/` — `mod.rs`, `walk.rs`)**: Validates `$419` container entity maps, `$266` anchors, `$179` `link_to` targets, `$617` `yj.note` popups, and `$164`/`$417` resource integrity before writing final containers.
 - **GPUI Desktop Application (`src/ui/`)**: Dual-pane desktop studio (`main.rs`, `state.rs`, `theme.rs`) organized under `src/ui/app/` (`mod.rs`, `actions.rs`, `components.rs`, `converter.rs`, `dual_pane.rs`, `folder_browser.rs`, `header.rs`, `kindle_explorer.rs`).

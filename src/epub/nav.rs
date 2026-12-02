@@ -9,8 +9,8 @@ use zip::ZipArchive;
 
 use crate::epub::EpubError;
 use crate::epub::archive::{
-    DecompressionBudget, MAX_EPUB_UNCOMPRESSED_TOTAL, MAX_METADATA_BYTES, open_zip_entry,
-    read_entry_string,
+    DecompressionBudget, MAX_EPUB_UNCOMPRESSED_TOTAL, MAX_METADATA_BYTES, ZipEntryIndex,
+    open_zip_entry, open_zip_entry_indexed, read_entry_string,
 };
 use crate::epub::opf::ManifestItem;
 use crate::ir::{PageEntry, Section, TocItem, UriKind, classify_uri, sanitize_href_whitespace};
@@ -48,6 +48,29 @@ pub(crate) fn extract_navigation_with_budget_and_lc<R: Read + std::io::Seek>(
     sections: &[Section],
     budget: &mut DecompressionBudget,
 ) -> Result<(Vec<TocItem>, Vec<PageEntry>), EpubError> {
+    extract_navigation_with_budget_indexed(
+        archive,
+        None,
+        opf_dir,
+        manifest,
+        href_to_section,
+        href_lc_to_section,
+        sections,
+        budget,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn extract_navigation_with_budget_indexed<R: Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
+    zip_index: Option<&ZipEntryIndex>,
+    opf_dir: &str,
+    manifest: &HashMap<String, ManifestItem>,
+    href_to_section: &HashMap<String, String>,
+    href_lc_to_section: Option<&HashMap<String, String>>,
+    sections: &[Section],
+    budget: &mut DecompressionBudget,
+) -> Result<(Vec<TocItem>, Vec<PageEntry>), EpubError> {
     let mut nav_toc = Vec::new();
     let mut nav_page_list = Vec::new();
     let mut manifest_items: Vec<&ManifestItem> = manifest.values().collect();
@@ -67,7 +90,11 @@ pub(crate) fn extract_navigation_with_budget_and_lc<R: Read + std::io::Seek>(
                 .parent()
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
                 .unwrap_or_default();
-            if let Ok(mut entry) = open_zip_entry(archive, &full_path) {
+            let entry_res = match zip_index {
+                Some(idx) => open_zip_entry_indexed(archive, idx, &full_path),
+                None => open_zip_entry(archive, &full_path),
+            };
+            if let Ok(mut entry) = entry_res {
                 match read_entry_string(&mut entry, MAX_METADATA_BYTES, budget) {
                     Ok(s) => {
                         let (toc, page_list) = parse_nav_xhtml_with_context(
@@ -107,7 +134,11 @@ pub(crate) fn extract_navigation_with_budget_and_lc<R: Read + std::io::Seek>(
                     .parent()
                     .map(|p| p.to_string_lossy().replace('\\', "/"))
                     .unwrap_or_default();
-                if let Ok(mut entry) = open_zip_entry(archive, &full_path) {
+                let entry_res = match zip_index {
+                    Some(idx) => open_zip_entry_indexed(archive, idx, &full_path),
+                    None => open_zip_entry(archive, &full_path),
+                };
+                if let Ok(mut entry) = entry_res {
                     match read_entry_string(&mut entry, MAX_METADATA_BYTES, budget) {
                         Ok(s) => {
                             let (ncx_toc, ncx_page_list) = parse_ncx_with_context(

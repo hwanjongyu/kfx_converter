@@ -5,6 +5,8 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  schedule:
+    - cron: '0 6 * * 1'
   workflow_dispatch:
 
 concurrency:
@@ -24,10 +26,14 @@ jobs:
   # =========================================================================
   lint-and-format:
     name: Code Quality (fmt & clippy)
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -53,6 +59,7 @@ jobs:
     name: Test (${{ matrix.os }})
     needs: lint-and-format
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -60,6 +67,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -83,6 +92,12 @@ jobs:
       - name: Verify library compilation without default features
         run: cargo test --locked --lib --no-default-features --verbose
 
+      - name: Verify CLI-only feature build and tests
+        run: cargo test --locked --no-default-features --features cli --verbose
+
+      - name: Verify GUI-only feature check
+        run: cargo check --locked --no-default-features --features gui
+
   # =========================================================================
   # 3. Test Coverage: cargo-llvm-cov + Summary Report & Artifact Upload
   # =========================================================================
@@ -90,9 +105,12 @@ jobs:
     name: Test Coverage (cargo-llvm-cov)
     needs: lint-and-format
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -111,13 +129,22 @@ jobs:
           tool: cargo-llvm-cov
 
       - name: Generate LCOV and summary coverage report
+        shell: bash
         run: |
+          set -euo pipefail
           cargo llvm-cov --locked --no-report --all-features --workspace
           cargo llvm-cov report --lcov --output-path lcov.info
-          echo "### Test Coverage Summary" >> $GITHUB_STEP_SUMMARY
-          echo '```' >> $GITHUB_STEP_SUMMARY
-          cargo llvm-cov report --summary-only --fail-under-lines 60 >> $GITHUB_STEP_SUMMARY
-          echo '```' >> $GITHUB_STEP_SUMMARY
+          set +e
+          SUMMARY_OUT="$(cargo llvm-cov report --summary-only --fail-under-lines 60)"
+          COV_STATUS=$?
+          set -e
+          {
+            echo "### Test Coverage Summary"
+            echo '````'
+            printf '%s\n' "$SUMMARY_OUT"
+            echo '````'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$COV_STATUS"
 
       - name: Upload coverage artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -133,9 +160,12 @@ jobs:
     name: Build & Docs Verification
     needs: lint-and-format
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -160,9 +190,12 @@ jobs:
   security-audit:
     name: Security Audit (cargo-audit)
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install cargo-audit
         uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2

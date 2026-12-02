@@ -518,8 +518,9 @@ impl EpubReader {
             }
         }
 
-        // 2. Locate OPF file via META-INF/container.xml
+        // 2. Locate OPF file via META-INF/container.xml and build ZipEntryIndex once
         let mut budget = DecompressionBudget::new(max_total_bytes);
+        let zip_index = archive::ZipEntryIndex::build(archive);
 
         let opf_path = archive::find_opf_path_with_budget(archive, &mut budget)?;
         let opf_norm = opf_path.replace('\\', "/");
@@ -530,7 +531,7 @@ impl EpubReader {
 
         // 3. Read and parse OPF file
         let opf_content = {
-            let mut entry = archive::open_zip_entry(archive, &opf_path)
+            let mut entry = archive::open_zip_entry_indexed(archive, &zip_index, &opf_path)
                 .map_err(|_| EpubError::Invalid(format!("OPF file not found: {}", opf_path)))?;
             archive::read_entry_string(&mut entry, MAX_METADATA_BYTES, &mut budget)?
         };
@@ -546,7 +547,9 @@ impl EpubReader {
         for item in &manifest_items {
             if item.media_type == "text/css" || item.href.to_ascii_lowercase().ends_with(".css") {
                 let full_path = Self::resolve_zip_path(&opf_dir, &item.href);
-                if let Ok(mut entry) = archive::open_zip_entry(archive, &full_path) {
+                if let Ok(mut entry) =
+                    archive::open_zip_entry_indexed(archive, &zip_index, &full_path)
+                {
                     match archive::read_entry_string(&mut entry, MAX_METADATA_BYTES, &mut budget) {
                         Ok(s) => {
                             let decoded_path = Self::decode_percent(&full_path);
@@ -593,7 +596,8 @@ impl EpubReader {
             href_to_id.insert(item.id.clone(), item.id.clone());
 
             if crate::ir::ResourceAsset::is_supported_raster_mime(&item.media_type)
-                && let Ok(mut entry) = archive::open_zip_entry(archive, &full_path)
+                && let Ok(mut entry) =
+                    archive::open_zip_entry_indexed(archive, &zip_index, &full_path)
             {
                 match archive::read_entry_bytes(&mut entry, MAX_EPUB_FILE_SIZE, &mut budget) {
                     Ok(data) => {
@@ -688,7 +692,8 @@ impl EpubReader {
         let mut all_footnotes = HashMap::new();
 
         for (idx, sec_id, full_path, item, file_name) in spine_entries {
-            if let Ok(mut entry) = archive::open_zip_entry(archive, &full_path) {
+            if let Ok(mut entry) = archive::open_zip_entry_indexed(archive, &zip_index, &full_path)
+            {
                 let xhtml = match archive::read_entry_string_lossy_fallback(
                     &mut entry,
                     MAX_CHAPTER_XHTML_BYTES,
@@ -799,8 +804,9 @@ impl EpubReader {
         }
 
         // 6. Extract Table of Contents and Page List (NCX, NAV, or Section Headings Fallback)
-        let (toc, page_list) = nav::extract_navigation_with_budget_and_lc(
+        let (toc, page_list) = nav::extract_navigation_with_budget_indexed(
             archive,
+            Some(&zip_index),
             &opf_dir,
             &manifest,
             &href_to_section,
