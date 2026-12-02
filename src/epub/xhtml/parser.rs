@@ -71,6 +71,7 @@ pub(super) struct XhtmlParser<'a, 'w> {
     current_list_item_blocks: Vec<Block>,
     in_li: bool,
     list_overflow_depth: usize,
+    next_block_seq: usize,
 }
 
 impl<'a, 'w> XhtmlParser<'a, 'w> {
@@ -119,7 +120,18 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
             current_list_item_blocks: Vec::new(),
             in_li: false,
             list_overflow_depth: 0,
+            next_block_seq: 0,
         }
+    }
+
+    fn alloc_synthetic_id(&mut self, kind: &str) -> String {
+        self.next_block_seq += 1;
+        format!(
+            "{}{}_{}",
+            crate::ir::SYNTHETIC_BLOCK_ID_PREFIX,
+            kind,
+            self.next_block_seq
+        )
     }
 
     pub(super) fn parse(mut self, xhtml: &str) -> (Vec<Block>, HashMap<String, String>) {
@@ -261,6 +273,25 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
         self.table_stack.last().is_some_and(|f| f.in_cell)
     }
 
+    #[inline]
+    fn in_table_caption(&self) -> bool {
+        self.table_overflow_depth == 0 && self.table_stack.last().is_some_and(|f| f.in_caption)
+    }
+
+    fn active_span_targets(&mut self, inside_cell: bool) -> (&mut String, &mut Vec<TextSpan>) {
+        if inside_cell {
+            if let Some(top) = self.table_stack.last_mut() {
+                return (&mut top.current_cell_text, &mut top.current_cell_spans);
+            }
+        } else if self.table_overflow_depth == 0
+            && let Some(top) = self.table_stack.last_mut()
+            && top.in_caption
+        {
+            return (&mut top.caption_text, &mut top.caption_spans);
+        }
+        (&mut self.current_span_text, &mut self.current_spans)
+    }
+
     fn flush_current_span(&mut self) {
         Self::flush_span_into(
             &mut self.current_span_text,
@@ -365,8 +396,9 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                     self.p_has_dropcap,
                     self.p_dropcap_l2,
                 );
+                let p_id = self.alloc_synthetic_id("p");
                 let p_block = Block::Paragraph {
-                    id: format!("p_{}", self.blocks.len() + 1),
+                    id: p_id,
                     spans: std::mem::take(&mut self.current_spans),
                     style: self.p_style.take(),
                 };
@@ -389,8 +421,9 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
             self.flush_current_span();
             self.drain_block_anchors_for_scope(AnchorScope::Heading);
             if !self.current_spans.is_empty() {
+                let h_id = self.alloc_synthetic_id("h");
                 let h_block = Block::Heading {
-                    id: format!("h_{}", self.blocks.len() + 1),
+                    id: h_id,
                     level: self.heading_level,
                     spans: std::mem::take(&mut self.current_spans),
                     style: self.heading_style.take(),
@@ -405,6 +438,82 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
             }
             self.in_heading = false;
         }
+    }
+
+    fn flush_open_list_item(&mut self) {
+        self.flush_open_paragraph();
+        self.flush_open_heading();
+        if !self.in_li {
+            return;
+        }
+        self.in_li = false;
+        self.flush_current_span();
+        self.drain_block_anchors_for_scope(AnchorScope::ListItem);
+        if !self.current_spans.is_empty() {
+            if self
+                .current_spans
+                .iter()
+                .any(|s| !s.text.trim().is_empty() || s.anchor_id.is_some())
+            {
+                let li_id = self.alloc_synthetic_id("li");
+                self.current_list_item_blocks.push(Block::Paragraph {
+                    id: li_id,
+                    spans: std::mem::take(&mut self.current_spans),
+                    style: None,
+                });
+            } else {
+                self.current_spans.clear();
+            }
+        }
+        if self.list_overflow_depth == 0 {
+            if let Some((_, items, _)) = self.list_stack.last_mut() {
+                items.push(std::mem::take(&mut self.current_list_item_blocks));
+            } else {
+                // Stray <li> outside <ul>/<ol>: preserve item blocks directly in document flow.
+                self.blocks.append(&mut self.current_list_item_blocks);
+            }
+        }
+        self.pop_block_boundary(b"li");
+    }
+
+    fn finish_open_caption_frame(
+        frame: &mut TableFrame,
+        style_stack: &mut Vec<StyleFrameKind>,
+        style_overflow_depth: &mut usize,
+        pending_anchors: &mut VecDeque<String>,
+    ) {
+        if !frame.in_caption {
+            return;
+        }
+        Self::flush_span_into(
+            &mut frame.caption_text,
+            &mut frame.caption_spans,
+            style_stack,
+            pending_anchors,
+        );
+        if let Some(mark) = frame.caption_anchor_mark.take()
+            && pending_anchors.len() > mark
+        {
+            let mut rest = pending_anchors.split_off(mark);
+            while let Some(pa) = rest.pop_front() {
+                frame.caption_spans.push(TextSpan {
+                    text: String::new(),
+                    style: None,
+                    anchor_id: Some(pa),
+                    href: None,
+                    ruby: None,
+                });
+            }
+        }
+        if let Some(pos) = style_stack.iter().rposition(
+            |f| matches!(f, StyleFrameKind::BlockBoundary { tag } if tag.as_slice() == b"caption"),
+        ) {
+            style_stack.truncate(pos);
+            *style_overflow_depth = 0;
+        }
+        trim_cell_spans(&mut frame.caption_spans);
+        frame.caption_text.clear();
+        frame.in_caption = false;
     }
 
     fn finish_open_cell_frame(
@@ -460,6 +569,14 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
 
     fn finalize_table_frame(&mut self) {
         if let Some(mut frame) = self.table_stack.pop() {
+            if frame.in_caption {
+                Self::finish_open_caption_frame(
+                    &mut frame,
+                    &mut self.style_stack,
+                    &mut self.style_overflow_depth,
+                    &mut self.pending_anchors,
+                );
+            }
             if frame.in_cell {
                 Self::finish_open_cell_frame(
                     &mut frame,
@@ -494,6 +611,11 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
             frame.row_anchor_mark = None;
             self.pending_anchors.truncate(mark);
 
+            let has_caption = frame
+                .caption_spans
+                .iter()
+                .any(|s| !s.text.trim().is_empty() || s.anchor_id.is_some());
+
             if let Some(parent) = self.table_stack.last_mut() {
                 if parent.in_cell {
                     Self::flush_span_into(
@@ -510,6 +632,21 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                             href: None,
                             ruby: None,
                         });
+                    }
+                    if has_caption {
+                        if cell_has_trailing_non_whitespace(
+                            &parent.current_cell_spans,
+                            &parent.current_cell_text,
+                        ) {
+                            parent.current_cell_spans.push(TextSpan {
+                                text: " ".to_string(),
+                                style: None,
+                                anchor_id: None,
+                                href: None,
+                                ruby: None,
+                            });
+                        }
+                        parent.current_cell_spans.extend(frame.caption_spans);
                     }
                     let has_non_empty_text = frame
                         .row_spans
@@ -580,25 +717,41 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                     parent.rows.extend(frame.rows);
                     parent.row_spans.extend(frame.row_spans);
                 }
-            } else if !frame.rows.is_empty() {
-                let tbl = Block::Table {
-                    id: frame
-                        .id
-                        .unwrap_or_else(|| format!("table_{}", self.blocks.len() + 1)),
-                    rows: frame.rows,
-                    cell_spans: frame.row_spans,
-                };
-                if self.in_li {
-                    self.current_list_item_blocks.push(tbl);
-                } else {
-                    self.blocks.push(tbl);
+            } else {
+                if has_caption {
+                    let cap_block = Block::Paragraph {
+                        id: self.alloc_synthetic_id("p"),
+                        spans: frame.caption_spans,
+                        style: None,
+                    };
+                    if self.in_li {
+                        self.current_list_item_blocks.push(cap_block);
+                    } else {
+                        self.blocks.push(cap_block);
+                    }
+                }
+                if !frame.rows.is_empty() {
+                    let table_id = match frame.id {
+                        Some(id) => id,
+                        None => self.alloc_synthetic_id("table"),
+                    };
+                    let tbl = Block::Table {
+                        id: table_id,
+                        rows: frame.rows,
+                        cell_spans: frame.row_spans,
+                    };
+                    if self.in_li {
+                        self.current_list_item_blocks.push(tbl);
+                    } else {
+                        self.blocks.push(tbl);
+                    }
                 }
             }
         }
     }
 
     fn parse_image_block(
-        &self,
+        &mut self,
         e: &BytesStart<'_>,
         explicit_id: Option<String>,
         link_href: Option<String>,
@@ -617,8 +770,17 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
             }
         }
         if !src.is_empty() {
-            let img_id = explicit_id.unwrap_or_else(|| format!("img_{}", self.blocks.len() + 1));
-            let mut clean_src = src.as_str();
+            let img_id = match explicit_id {
+                Some(id) => id,
+                None => self.alloc_synthetic_id("img"),
+            };
+            let clean_query_src = src.split(['?', '#']).next().unwrap_or(&src).trim();
+            let decoded_raw_src = decode_percent(clean_query_src);
+            let resolved_archive_path = self.link_ctx.map(|ctx| {
+                crate::util::resolve_zip_path(ctx.current_chapter_dir, &decoded_raw_src)
+            });
+
+            let mut clean_src = clean_query_src;
             while let Some(stripped) = clean_src
                 .strip_prefix("../")
                 .or_else(|| clean_src.strip_prefix("./"))
@@ -626,16 +788,24 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                 clean_src = stripped;
             }
             let decoded_src = decode_percent(clean_src);
-            let decoded_raw_src = decode_percent(&src);
-            let file_name = Path::new(&src)
+            let file_name = Path::new(clean_query_src)
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| src.clone());
+                .unwrap_or_else(|| clean_query_src.to_string());
             let decoded_file_name = decode_percent(&file_name);
 
-            let res_id = self
-                .href_to_id
-                .get(&src)
+            let resolved_hit = resolved_archive_path.as_deref().and_then(|resolved| {
+                self.href_to_id.get(resolved).or_else(|| {
+                    self.href_to_id
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(resolved))
+                        .map(|(_, v)| v)
+                })
+            });
+
+            let res_id = resolved_hit
+                .or_else(|| self.href_to_id.get(&src))
+                .or_else(|| self.href_to_id.get(clean_query_src))
                 .or_else(|| self.href_to_id.get(clean_src))
                 .or_else(|| self.href_to_id.get(&decoded_src))
                 .or_else(|| self.href_to_id.get(&decoded_raw_src))
@@ -833,6 +1003,11 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                     && top.in_cell
                 {
                     top.current_cell_text.push('\n');
+                } else if self.table_overflow_depth == 0
+                    && let Some(top) = self.table_stack.last_mut()
+                    && top.in_caption
+                {
+                    top.caption_text.push('\n');
                 } else if !inside_cell {
                     self.current_span_text.push('\n');
                 }
@@ -865,28 +1040,26 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                         let norm_href = raw_href
                             .or(raw_xlink_href)
                             .and_then(|h| normalize_span_href(&h, self.link_ctx));
-                        let (target_text, target_spans) = if inside_cell {
-                            if let Some(top) = self.table_stack.last_mut() {
-                                (&mut top.current_cell_text, &mut top.current_cell_spans)
-                            } else {
-                                (&mut self.current_span_text, &mut self.current_spans)
-                            }
-                        } else {
-                            (&mut self.current_span_text, &mut self.current_spans)
-                        };
-                        Self::flush_span_into(
-                            target_text,
-                            target_spans,
-                            &mut self.style_stack,
-                            &mut self.pending_anchors,
-                        );
-                        target_spans.push(TextSpan {
-                            text: String::new(),
-                            style: None,
-                            anchor_id: anchor,
-                            href: norm_href,
-                            ruby: None,
-                        });
+                        let mut style_stack = std::mem::take(&mut self.style_stack);
+                        let mut pending_anchors = std::mem::take(&mut self.pending_anchors);
+                        {
+                            let (target_text, target_spans) = self.active_span_targets(inside_cell);
+                            Self::flush_span_into(
+                                target_text,
+                                target_spans,
+                                &mut style_stack,
+                                &mut pending_anchors,
+                            );
+                            target_spans.push(TextSpan {
+                                text: String::new(),
+                                style: None,
+                                anchor_id: anchor,
+                                href: norm_href,
+                                ruby: None,
+                            });
+                        }
+                        self.style_stack = style_stack;
+                        self.pending_anchors = pending_anchors;
                     }
                 }
             }
@@ -1006,12 +1179,13 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
 
         let img_own_id = Self::extract_id_attr(e);
         let attrs = resolve_active_span_attrs(&self.style_stack);
-        if let Some(mut img_block) = self.parse_image_block(e, None, attrs.href) {
+        if let Some(mut img_block) = self.parse_image_block(e, Some(String::new()), attrs.href) {
             if self.in_heading {
                 self.flush_current_span();
                 if !self.current_spans.is_empty() {
+                    let h_id = self.alloc_synthetic_id("h");
                     let h_block = Block::Heading {
-                        id: format!("h_{}", self.blocks.len() + 1),
+                        id: h_id,
                         level: self.heading_level,
                         spans: std::mem::take(&mut self.current_spans),
                         style: self.heading_style.clone(),
@@ -1030,8 +1204,9 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                         self.p_has_dropcap,
                         self.p_dropcap_l2,
                     );
+                    let p_id = self.alloc_synthetic_id("p");
                     let p_block = Block::Paragraph {
-                        id: format!("p_{}", self.blocks.len() + 1),
+                        id: p_id,
                         spans: std::mem::take(&mut self.current_spans),
                         style: self.p_style.clone(),
                     };
@@ -1068,7 +1243,7 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
             } else if let Some(pa) = self.pending_anchors.pop_back() {
                 pa
             } else {
-                format!("img_{}", self.blocks.len() + 1)
+                self.alloc_synthetic_id("img")
             };
 
             if !self.pending_anchors.is_empty() {
@@ -1083,8 +1258,9 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                         ruby: None,
                     })
                     .collect();
+                let marker_id = self.alloc_synthetic_id("p");
                 let marker_block = Block::Paragraph {
-                    id: format!("p_{}", self.blocks.len() + 1),
+                    id: marker_id,
                     spans: marker_spans,
                     style: None,
                 };
@@ -1158,7 +1334,7 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
         let inside_cell = self.in_table_cell();
 
         match local_bytes {
-            b"table" | b"tr" | b"th" | b"td" => {
+            b"table" | b"tr" | b"th" | b"td" | b"caption" => {
                 self.handle_start_table_tag(local_bytes, element_anchor_id);
             }
             _ if inside_cell && self.table_overflow_depth > 0 => {
@@ -1179,7 +1355,9 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
             b"dt" | b"dd" | b"ul" | b"ol" | b"li" => {
                 self.handle_start_list_tag(local_bytes, element_anchor_id);
             }
-            _ => {}
+            _ => {
+                self.push_pending_anchor(element_anchor_id);
+            }
         }
     }
 
@@ -1196,8 +1374,9 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                             .iter()
                             .any(|s| !s.text.trim().is_empty() || s.anchor_id.is_some())
                         {
+                            let li_id = self.alloc_synthetic_id("li");
                             self.current_list_item_blocks.push(Block::Paragraph {
-                                id: format!("li_{}", self.blocks.len() + 1),
+                                id: li_id,
                                 spans: std::mem::take(&mut self.current_spans),
                                 style: None,
                             });
@@ -1238,6 +1417,10 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                         anchor_mark: self.pending_anchors.len(),
                         row_anchor_mark: None,
                         cell_anchor_mark: None,
+                        caption_anchor_mark: None,
+                        in_caption: false,
+                        caption_text: String::new(),
+                        caption_spans: Vec::new(),
                         rows: Vec::new(),
                         row_spans: Vec::new(),
                         current_row: Vec::new(),
@@ -1248,10 +1431,47 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                     });
                 }
             }
+            b"caption" => {
+                if self.table_overflow_depth == 0
+                    && let Some(top) = self.table_stack.last_mut()
+                {
+                    if top.in_cell {
+                        Self::finish_open_cell_frame(
+                            top,
+                            &mut self.style_stack,
+                            &mut self.style_overflow_depth,
+                            &mut self.pending_anchors,
+                        );
+                    }
+                    if top.in_caption {
+                        Self::finish_open_caption_frame(
+                            top,
+                            &mut self.style_stack,
+                            &mut self.style_overflow_depth,
+                            &mut self.pending_anchors,
+                        );
+                    }
+                    top.in_caption = true;
+                    top.caption_anchor_mark = Some(self.pending_anchors.len());
+                    top.caption_text.clear();
+                    self.push_pending_anchor(element_anchor_id);
+                    self.push_style_frame(StyleFrameKind::BlockBoundary {
+                        tag: local_bytes.to_vec(),
+                    });
+                }
+            }
             b"tr" => {
                 if self.table_overflow_depth == 0
                     && let Some(top) = self.table_stack.last_mut()
                 {
+                    if top.in_caption {
+                        Self::finish_open_caption_frame(
+                            top,
+                            &mut self.style_stack,
+                            &mut self.style_overflow_depth,
+                            &mut self.pending_anchors,
+                        );
+                    }
                     if top.in_cell {
                         Self::finish_open_cell_frame(
                             top,
@@ -1270,15 +1490,23 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                 }
             }
             b"th" | b"td" if self.table_overflow_depth == 0 && !self.table_stack.is_empty() => {
-                if let Some(top) = self.table_stack.last_mut()
-                    && top.in_cell
-                {
-                    Self::finish_open_cell_frame(
-                        top,
-                        &mut self.style_stack,
-                        &mut self.style_overflow_depth,
-                        &mut self.pending_anchors,
-                    );
+                if let Some(top) = self.table_stack.last_mut() {
+                    if top.in_caption {
+                        Self::finish_open_caption_frame(
+                            top,
+                            &mut self.style_stack,
+                            &mut self.style_overflow_depth,
+                            &mut self.pending_anchors,
+                        );
+                    }
+                    if top.in_cell {
+                        Self::finish_open_cell_frame(
+                            top,
+                            &mut self.style_stack,
+                            &mut self.style_overflow_depth,
+                            &mut self.pending_anchors,
+                        );
+                    }
                 }
                 self.push_style_frame(StyleFrameKind::BlockBoundary {
                     tag: local_bytes.to_vec(),
@@ -1312,21 +1540,38 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
     ) {
         match local_bytes {
             b"ruby" => {
-                let (target_text, target_spans) = if inside_cell {
-                    if let Some(top) = self.table_stack.last_mut() {
-                        (&mut top.current_cell_text, &mut top.current_cell_spans)
+                if !inside_cell
+                    && !self.in_table_caption()
+                    && !self.in_p
+                    && !self.in_heading
+                    && !self.in_li
+                {
+                    self.in_p = true;
+                    let mut imp_tokens = Vec::new();
+                    merge_blockquote_and_center_tokens(
+                        &mut imp_tokens,
+                        self.blockquote_stack.as_slice(),
+                        self.center_stack.as_slice(),
+                    );
+                    self.p_style = if imp_tokens.is_empty() {
+                        None
                     } else {
-                        (&mut self.current_span_text, &mut self.current_spans)
-                    }
-                } else {
-                    (&mut self.current_span_text, &mut self.current_spans)
-                };
-                Self::flush_span_into(
-                    target_text,
-                    target_spans,
-                    &mut self.style_stack,
-                    &mut self.pending_anchors,
-                );
+                        Some(imp_tokens.join(" "))
+                    };
+                }
+                let mut style_stack = std::mem::take(&mut self.style_stack);
+                let mut pending_anchors = std::mem::take(&mut self.pending_anchors);
+                {
+                    let (target_text, target_spans) = self.active_span_targets(inside_cell);
+                    Self::flush_span_into(
+                        target_text,
+                        target_spans,
+                        &mut style_stack,
+                        &mut pending_anchors,
+                    );
+                }
+                self.style_stack = style_stack;
+                self.pending_anchors = pending_anchors;
                 self.ruby.start_ruby();
             }
             b"rb" | b"rt" | b"rtc" | b"rp" => {
@@ -1334,21 +1579,20 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
             }
             b"b" | b"strong" | b"i" | b"em" | b"u" | b"del" | b"s" | b"strike" | b"sup"
             | b"sub" | b"code" | b"tt" | b"kbd" | b"samp" | b"pre" => {
-                let (target_text, target_spans) = if inside_cell {
-                    if let Some(top) = self.table_stack.last_mut() {
-                        (&mut top.current_cell_text, &mut top.current_cell_spans)
-                    } else {
-                        (&mut self.current_span_text, &mut self.current_spans)
-                    }
-                } else {
-                    (&mut self.current_span_text, &mut self.current_spans)
-                };
-                Self::flush_span_into(
-                    target_text,
-                    target_spans,
-                    &mut self.style_stack,
-                    &mut self.pending_anchors,
-                );
+                let mut style_stack = std::mem::take(&mut self.style_stack);
+                let mut pending_anchors = std::mem::take(&mut self.pending_anchors);
+                {
+                    let (target_text, target_spans) = self.active_span_targets(inside_cell);
+                    Self::flush_span_into(
+                        target_text,
+                        target_spans,
+                        &mut style_stack,
+                        &mut pending_anchors,
+                    );
+                }
+                self.style_stack = style_stack;
+                self.pending_anchors = pending_anchors;
+                self.push_pending_anchor(element_anchor_id);
                 let css_tokens = self.element_style_tokens(local_bytes, e);
                 self.push_style_frame(StyleFrameKind::Inline {
                     tag: local_bytes.to_vec(),
@@ -1367,21 +1611,19 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                 });
             }
             b"a" => {
-                let (target_text, target_spans) = if inside_cell {
-                    if let Some(top) = self.table_stack.last_mut() {
-                        (&mut top.current_cell_text, &mut top.current_cell_spans)
-                    } else {
-                        (&mut self.current_span_text, &mut self.current_spans)
-                    }
-                } else {
-                    (&mut self.current_span_text, &mut self.current_spans)
-                };
-                Self::flush_span_into(
-                    target_text,
-                    target_spans,
-                    &mut self.style_stack,
-                    &mut self.pending_anchors,
-                );
+                let mut style_stack = std::mem::take(&mut self.style_stack);
+                let mut pending_anchors = std::mem::take(&mut self.pending_anchors);
+                {
+                    let (target_text, target_spans) = self.active_span_targets(inside_cell);
+                    Self::flush_span_into(
+                        target_text,
+                        target_spans,
+                        &mut style_stack,
+                        &mut pending_anchors,
+                    );
+                }
+                self.style_stack = style_stack;
+                self.pending_anchors = pending_anchors;
                 let mut raw_href: Option<String> = None;
                 let mut raw_xlink_href: Option<String> = None;
                 let mut anchor = None;
@@ -1472,21 +1714,19 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                 });
             }
             b"span" | b"abbr" | b"acronym" => {
-                let (target_text, target_spans) = if inside_cell {
-                    if let Some(top) = self.table_stack.last_mut() {
-                        (&mut top.current_cell_text, &mut top.current_cell_spans)
-                    } else {
-                        (&mut self.current_span_text, &mut self.current_spans)
-                    }
-                } else {
-                    (&mut self.current_span_text, &mut self.current_spans)
-                };
-                Self::flush_span_into(
-                    target_text,
-                    target_spans,
-                    &mut self.style_stack,
-                    &mut self.pending_anchors,
-                );
+                let mut style_stack = std::mem::take(&mut self.style_stack);
+                let mut pending_anchors = std::mem::take(&mut self.pending_anchors);
+                {
+                    let (target_text, target_spans) = self.active_span_targets(inside_cell);
+                    Self::flush_span_into(
+                        target_text,
+                        target_spans,
+                        &mut style_stack,
+                        &mut pending_anchors,
+                    );
+                }
+                self.style_stack = style_stack;
+                self.pending_anchors = pending_anchors;
                 self.push_pending_anchor(element_anchor_id);
                 let mut span_tokens = Vec::new();
                 if local_bytes == b"abbr" || local_bytes == b"acronym" {
@@ -1871,8 +2111,9 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                         .iter()
                         .any(|s| !s.text.trim().is_empty() || s.anchor_id.is_some())
                     {
+                        let li_id = self.alloc_synthetic_id("li");
                         self.current_list_item_blocks.push(Block::Paragraph {
-                            id: format!("li_{}", self.blocks.len() + 1),
+                            id: li_id,
                             spans: std::mem::take(&mut self.current_spans),
                             style: None,
                         });
@@ -1880,6 +2121,7 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                         self.current_spans.clear();
                     }
                 }
+                self.push_pending_anchor(element_anchor_id);
                 if self.list_stack.len() >= MAX_LIST_DEPTH {
                     self.list_overflow_depth += 1;
                 } else {
@@ -1888,9 +2130,13 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                         Vec::new(),
                         std::mem::take(&mut self.current_list_item_blocks),
                     ));
+                    self.in_li = false;
                 }
             }
             b"li" => {
+                if self.in_li && self.list_overflow_depth == 0 {
+                    self.flush_open_list_item();
+                }
                 self.push_style_frame(StyleFrameKind::BlockBoundary {
                     tag: local_bytes.to_vec(),
                 });
@@ -1907,8 +2153,9 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                         .iter()
                         .any(|s| !s.text.trim().is_empty() || s.anchor_id.is_some())
                     {
+                        let li_id = self.alloc_synthetic_id("li");
                         self.current_list_item_blocks.push(Block::Paragraph {
-                            id: format!("li_{}", self.blocks.len() + 1),
+                            id: li_id,
                             spans: std::mem::take(&mut self.current_spans),
                             style: None,
                         });
@@ -1948,6 +2195,10 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                 && top.in_cell
             {
                 top.current_cell_text.push_str(text);
+            } else if let Some(top) = self.table_stack.last_mut()
+                && top.in_caption
+            {
+                top.caption_text.push_str(text);
             } else if self.in_p || self.in_heading || self.in_li {
                 self.current_span_text.push_str(text);
             } else if !text.trim().is_empty() {
@@ -2010,7 +2261,7 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
 
         let inside_cell = self.in_table_cell();
         match local_bytes {
-            b"th" | b"td" | b"tr" | b"table" => {
+            b"th" | b"td" | b"tr" | b"table" | b"caption" => {
                 self.handle_end_table_or_list(local_bytes);
             }
             _ if inside_cell && self.table_overflow_depth > 0 => {
@@ -2117,6 +2368,19 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                     }
                 }
             }
+            b"caption" => {
+                if self.table_overflow_depth == 0
+                    && let Some(top) = self.table_stack.last_mut()
+                    && top.in_caption
+                {
+                    Self::finish_open_caption_frame(
+                        top,
+                        &mut self.style_stack,
+                        &mut self.style_overflow_depth,
+                        &mut self.pending_anchors,
+                    );
+                }
+            }
             b"table" => {
                 if self.table_overflow_depth > 0 {
                     self.table_overflow_depth -= 1;
@@ -2125,34 +2389,12 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                 }
             }
             b"li" => {
-                self.flush_open_paragraph();
-                self.flush_open_heading();
-                self.in_li = false;
-                self.flush_current_span();
-                self.drain_block_anchors_for_scope(AnchorScope::ListItem);
-                if !self.current_spans.is_empty() {
-                    if self
-                        .current_spans
-                        .iter()
-                        .any(|s| !s.text.trim().is_empty() || s.anchor_id.is_some())
-                    {
-                        self.current_list_item_blocks.push(Block::Paragraph {
-                            id: format!("li_{}", self.blocks.len() + 1),
-                            spans: std::mem::take(&mut self.current_spans),
-                            style: None,
-                        });
-                    } else {
-                        self.current_spans.clear();
-                    }
-                }
-                if self.list_overflow_depth == 0
-                    && let Some((_, items, _)) = self.list_stack.last_mut()
-                {
-                    items.push(std::mem::take(&mut self.current_list_item_blocks));
-                }
-                self.pop_block_boundary(local_bytes);
+                self.flush_open_list_item();
             }
             b"ul" | b"ol" => {
+                if self.list_overflow_depth == 0 && self.in_li {
+                    self.flush_open_list_item();
+                }
                 if self.list_overflow_depth > 0 {
                     self.list_overflow_depth -= 1;
                 } else if let Some((ordered, items, saved_parent_blocks)) = self.list_stack.pop() {
@@ -2160,15 +2402,17 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                     if !self.list_stack.is_empty() {
                         self.current_list_item_blocks = saved_parent_blocks;
                         if has_items {
+                            let list_id = self.alloc_synthetic_id("list");
                             self.current_list_item_blocks.push(Block::List {
-                                id: format!("list_{}", self.blocks.len() + 1),
+                                id: list_id,
                                 ordered,
                                 items,
                             });
                         }
                     } else if has_items {
+                        let list_id = self.alloc_synthetic_id("list");
                         self.blocks.push(Block::List {
-                            id: format!("list_{}", self.blocks.len() + 1),
+                            id: list_id,
                             ordered,
                             items,
                         });
@@ -2203,17 +2447,12 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                 } else {
                     self.pending_anchors.pop_front()
                 };
-                let target_spans = if inside_cell {
-                    if let Some(top) = self.table_stack.last_mut() {
-                        &mut top.current_cell_spans
-                    } else {
-                        &mut self.current_spans
-                    }
-                } else {
-                    &mut self.current_spans
-                };
-                self.ruby
-                    .emit_spans(attrs.style, &effective_anchor, &attrs.href, target_spans);
+                let mut ruby = std::mem::take(&mut self.ruby);
+                {
+                    let (_, target_spans) = self.active_span_targets(inside_cell);
+                    ruby.emit_spans(attrs.style, &effective_anchor, &attrs.href, target_spans);
+                }
+                self.ruby = ruby;
             }
             b"b" | b"strong" | b"i" | b"em" | b"u" | b"del" | b"s" | b"strike" | b"sup"
             | b"sub" | b"code" | b"tt" | b"kbd" | b"samp" | b"pre" | b"span" | b"abbr"
@@ -2234,39 +2473,37 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                         }
                     }
                     if let Some(pos) = match_pos {
-                        let (target_text, target_spans) = if inside_cell {
-                            if let Some(top) = self.table_stack.last_mut() {
-                                (&mut top.current_cell_text, &mut top.current_cell_spans)
-                            } else {
-                                (&mut self.current_span_text, &mut self.current_spans)
-                            }
-                        } else {
-                            (&mut self.current_span_text, &mut self.current_spans)
-                        };
-                        Self::flush_span_into(
-                            target_text,
-                            target_spans,
-                            &mut self.style_stack,
-                            &mut self.pending_anchors,
-                        );
-                        // If closing <a> without having emitted any span inside, emit anchor marker
-                        if local_bytes == b"a"
-                            && let StyleFrameKind::Inline {
-                                anchor: Some(a_id),
-                                href,
-                                emitted_span: false,
-                                ..
-                            } = &self.style_stack[pos]
+                        let mut style_stack = std::mem::take(&mut self.style_stack);
+                        let mut pending_anchors = std::mem::take(&mut self.pending_anchors);
                         {
-                            target_spans.push(TextSpan {
-                                text: String::new(),
-                                style: None,
-                                anchor_id: Some(a_id.clone()),
-                                href: href.clone(),
-                                ruby: None,
-                            });
+                            let (target_text, target_spans) = self.active_span_targets(inside_cell);
+                            Self::flush_span_into(
+                                target_text,
+                                target_spans,
+                                &mut style_stack,
+                                &mut pending_anchors,
+                            );
+                            // If closing <a> without having emitted any span inside, emit anchor marker
+                            if local_bytes == b"a"
+                                && let StyleFrameKind::Inline {
+                                    anchor: Some(a_id),
+                                    href,
+                                    emitted_span: false,
+                                    ..
+                                } = &style_stack[pos]
+                            {
+                                target_spans.push(TextSpan {
+                                    text: String::new(),
+                                    style: None,
+                                    anchor_id: Some(a_id.clone()),
+                                    href: href.clone(),
+                                    ruby: None,
+                                });
+                            }
+                            style_stack.truncate(pos);
                         }
-                        self.style_stack.truncate(pos);
+                        self.style_stack = style_stack;
+                        self.pending_anchors = pending_anchors;
                     }
                 }
             }
@@ -2306,6 +2543,9 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
         }
         self.flush_open_paragraph();
         self.flush_open_heading();
+        if self.in_li && self.list_overflow_depth == 0 {
+            self.flush_open_list_item();
+        }
         while !self.table_stack.is_empty() {
             self.finalize_table_frame();
         }
@@ -2321,8 +2561,9 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                     ruby: None,
                 })
                 .collect();
+            let marker_id = self.alloc_synthetic_id("p");
             let marker_block = Block::Paragraph {
-                id: format!("p_{}", self.blocks.len() + 1),
+                id: marker_id,
                 spans: marker_spans,
                 style: None,
             };
@@ -2337,8 +2578,9 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                 items.push(std::mem::take(&mut self.current_list_item_blocks));
             }
             if !items.is_empty() {
+                let list_id = self.alloc_synthetic_id("list");
                 let list_block = Block::List {
-                    id: format!("list_{}", self.blocks.len() + 1),
+                    id: list_id,
                     ordered,
                     items,
                 };

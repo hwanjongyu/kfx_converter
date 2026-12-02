@@ -472,11 +472,22 @@ impl ConversionPipeline {
                 ir.resolve_resource_key(&target_id)
                     .and_then(|k| ir.resources.get(&k))
             });
-            if let Some(asset) = asset
-                && let Ok(optimized) = CoverOptimizer::optimize_thumbnail(&asset.data)
-            {
-                cover_jpeg = Some(optimized);
-                cover_optimized = true;
+            if let Some(asset) = asset {
+                match CoverOptimizer::optimize_thumbnail(&asset.data) {
+                    Ok(optimized) => {
+                        cover_jpeg = Some(optimized);
+                        cover_optimized = true;
+                    }
+                    Err(e) => {
+                        log_pipeline_event(
+                            log_path,
+                            &format!(
+                                "WARN Cover thumbnail optimization failed for '{}': {}",
+                                target_id, e
+                            ),
+                        );
+                    }
+                }
             }
         }
 
@@ -1277,5 +1288,92 @@ mod tests {
         if !host_kindle_mounted {
             assert!(!report2.synced_to_device);
         }
+    }
+
+    #[test]
+    fn test_pipeline_logs_warn_when_cover_thumbnail_optimization_fails() {
+        use std::io::Cursor;
+        use zip::write::{SimpleFileOptions, ZipWriter};
+
+        let temp = tempfile::tempdir().unwrap();
+        let epub_path = temp.path().join("corrupt_cover.epub");
+        let kfx_path = temp.path().join("corrupt_cover.kfx");
+        let log_path = temp.path().join("cover_warn.log");
+
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut buf);
+            let opts = SimpleFileOptions::default();
+
+            zip.start_file("mimetype", opts).unwrap();
+            std::io::Write::write_all(&mut zip, b"application/epub+zip").unwrap();
+
+            zip.start_file("META-INF/container.xml", opts).unwrap();
+            std::io::Write::write_all(
+                &mut zip,
+                br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#,
+            )
+            .unwrap();
+
+            zip.start_file("content.opf", opts).unwrap();
+            std::io::Write::write_all(
+                &mut zip,
+                br#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Corrupt Cover Test</dc:title>
+    <dc:language>en</dc:language>
+    <meta name="cover" content="cover_img"/>
+  </metadata>
+  <manifest>
+    <item id="cover_img" href="cover.jpg" media-type="image/jpeg"/>
+    <item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="c1"/></spine>
+</package>"#,
+            )
+            .unwrap();
+
+            zip.start_file("cover.jpg", opts).unwrap();
+            std::io::Write::write_all(&mut zip, b"NOT_A_VALID_JPEG").unwrap();
+
+            zip.start_file("c1.xhtml", opts).unwrap();
+            std::io::Write::write_all(
+                &mut zip,
+                br#"<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Body text.</p></body></html>"#,
+            )
+            .unwrap();
+
+            zip.finish().unwrap();
+        }
+        std::fs::write(&epub_path, buf.into_inner()).unwrap();
+
+        let options = ConversionOptions {
+            content_type: "EBOK".into(),
+            word_wise: false,
+            auto_deploy: false,
+            device_root: None,
+        };
+        let report = ConversionPipeline::run_with_log_path(
+            &epub_path,
+            Some(&kfx_path),
+            &options,
+            Some(&log_path),
+            None::<fn(f32, &str)>,
+        )
+        .expect("Pipeline must succeed even when cover thumbnail optimization fails");
+
+        assert!(!report.cover_optimized);
+        let log_text = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            log_text.contains("WARN Cover thumbnail optimization failed for 'cover_img'"),
+            "Expected thumbnail failure WARN in log, got:\n{}",
+            log_text
+        );
     }
 }

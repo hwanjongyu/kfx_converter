@@ -522,9 +522,10 @@ impl EpubReader {
         let mut budget = DecompressionBudget::new(max_total_bytes);
 
         let opf_path = archive::find_opf_path_with_budget(archive, &mut budget)?;
-        let opf_dir = Path::new(&opf_path)
+        let opf_norm = opf_path.replace('\\', "/");
+        let opf_dir = Path::new(&opf_norm)
             .parent()
-            .map(|p| p.to_string_lossy().to_string())
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_default();
 
         // 3. Read and parse OPF file
@@ -548,10 +549,17 @@ impl EpubReader {
                 if let Ok(mut entry) = archive::open_zip_entry(archive, &full_path) {
                     match archive::read_entry_string(&mut entry, MAX_METADATA_BYTES, &mut budget) {
                         Ok(s) => {
+                            let decoded_path = Self::decode_percent(&full_path);
                             fallback_book_css.add_css(&s);
                             css_lc_to_canonical
                                 .entry(full_path.to_lowercase())
                                 .or_insert_with(|| full_path.clone());
+                            if decoded_path != full_path {
+                                css_lc_to_canonical
+                                    .entry(decoded_path.to_lowercase())
+                                    .or_insert_with(|| decoded_path.clone());
+                                css_raw_by_path.insert(decoded_path, s.clone());
+                            }
                             css_raw_by_path.insert(full_path, s);
                         }
                         Err(e @ EpubError::Security(_)) => return Err(e),
@@ -570,33 +578,36 @@ impl EpubReader {
         let mut resources = HashMap::new();
         let mut href_to_id = HashMap::new();
         for item in &manifest_items {
+            let full_path = Self::resolve_zip_path(&opf_dir, &item.href);
+            let decoded_full_path = Self::decode_percent(&full_path);
             let clean_href = item.href.trim_start_matches("./").to_string();
             let decoded_href = Self::decode_percent(&item.href);
             let decoded_clean_href = Self::decode_percent(&clean_href);
 
+            href_to_id.insert(full_path.clone(), item.id.clone());
+            href_to_id.insert(decoded_full_path, item.id.clone());
             href_to_id.insert(item.href.clone(), item.id.clone());
             href_to_id.insert(clean_href, item.id.clone());
             href_to_id.insert(decoded_href, item.id.clone());
             href_to_id.insert(decoded_clean_href, item.id.clone());
             href_to_id.insert(item.id.clone(), item.id.clone());
 
-            if crate::ir::ResourceAsset::is_supported_raster_mime(&item.media_type) {
-                let full_path = Self::resolve_zip_path(&opf_dir, &item.href);
-                if let Ok(mut entry) = archive::open_zip_entry(archive, &full_path) {
-                    match archive::read_entry_bytes(&mut entry, MAX_EPUB_FILE_SIZE, &mut budget) {
-                        Ok(data) => {
-                            resources.insert(
-                                item.id.clone(),
-                                ResourceAsset {
-                                    id: item.id.clone(),
-                                    mime_type: item.media_type.clone(),
-                                    data,
-                                },
-                            );
-                        }
-                        Err(e @ EpubError::Security(_)) => return Err(e),
-                        Err(_) => {}
+            if crate::ir::ResourceAsset::is_supported_raster_mime(&item.media_type)
+                && let Ok(mut entry) = archive::open_zip_entry(archive, &full_path)
+            {
+                match archive::read_entry_bytes(&mut entry, MAX_EPUB_FILE_SIZE, &mut budget) {
+                    Ok(data) => {
+                        resources.insert(
+                            item.id.clone(),
+                            ResourceAsset {
+                                id: item.id.clone(),
+                                mime_type: item.media_type.clone(),
+                                data,
+                            },
+                        );
                     }
+                    Err(e @ EpubError::Security(_)) => return Err(e),
+                    Err(_) => {}
                 }
             }
         }
@@ -678,10 +689,11 @@ impl EpubReader {
 
         for (idx, sec_id, full_path, item, file_name) in spine_entries {
             if let Ok(mut entry) = archive::open_zip_entry(archive, &full_path) {
-                let xhtml = match archive::read_entry_string(
+                let xhtml = match archive::read_entry_string_lossy_fallback(
                     &mut entry,
                     MAX_CHAPTER_XHTML_BYTES,
                     &mut budget,
+                    &full_path,
                 ) {
                     Ok(s) => s,
                     Err(e @ EpubError::Security(_)) => return Err(e),
@@ -3398,5 +3410,85 @@ mod tests {
         assert!(!book.resources.contains_key("font1"));
         assert!(!book.resources.contains_key("svg1"));
         assert_eq!(book.sections.len(), 1);
+    }
+
+    #[test]
+    fn test_percent_encoded_css_backslash_opf_and_win1252_chapter_fallback() {
+        use std::io::Cursor;
+        use zip::ZipArchive;
+        use zip::write::SimpleFileOptions;
+
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            let opts =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+            zip.start_file("META-INF/container.xml", opts).unwrap();
+            std::io::Write::write_all(
+                &mut zip,
+                br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS\content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#,
+            )
+            .unwrap();
+
+            zip.start_file("OEBPS/content.opf", opts).unwrap();
+            std::io::Write::write_all(
+                &mut zip,
+                br#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Fallback Test</dc:title></metadata>
+  <manifest>
+    <item id="css1" href="Styles/My%20Style.css" media-type="text/css"/>
+    <item id="ch1" href="Text/ch1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="ch1"/></spine>
+</package>"#,
+            )
+            .unwrap();
+
+            zip.start_file("OEBPS/Styles/My Style.css", opts).unwrap();
+            std::io::Write::write_all(&mut zip, b"p.lead { font-style: italic; }\n").unwrap();
+
+            // Chapter encoded in Windows-1252 with 0x93 / 0x94 smart quotes (invalid UTF-8)
+            zip.start_file("OEBPS/Text/ch1.xhtml", opts).unwrap();
+            let mut ch1_bytes = Vec::new();
+            ch1_bytes.extend_from_slice(
+                br#"<html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" href="../Styles/My%20Style.css"/></head><body><p class="lead">"#,
+            );
+            ch1_bytes.push(0x93);
+            ch1_bytes.extend_from_slice(b"Hello");
+            ch1_bytes.push(0x94);
+            ch1_bytes.extend_from_slice(b"</p></body></html>");
+            std::io::Write::write_all(&mut zip, &ch1_bytes).unwrap();
+            zip.finish().unwrap();
+        }
+
+        let mut archive = ZipArchive::new(Cursor::new(buf.into_inner())).unwrap();
+        let book = EpubReader::read_from_archive_with_limit(
+            &mut archive,
+            MAX_EPUB_UNCOMPRESSED_TOTAL,
+            false,
+        )
+        .expect("EPUB with backslash OPF, percent CSS, and Win-1252 chapter must parse");
+
+        assert_eq!(book.sections.len(), 1);
+        let Block::Paragraph { spans, style, .. } = &book.sections[0].blocks[0] else {
+            panic!("Expected paragraph block");
+        };
+        let text: String = spans.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(text, "\u{201C}Hello\u{201D}");
+        assert!(
+            style
+                .as_deref()
+                .is_some_and(|s| s.split_whitespace().any(|t| t == "italic")),
+            "Linked percent-encoded CSS should resolve via decoded manifest path: style={:?}, spans={:?}",
+            style,
+            spans
+        );
     }
 }

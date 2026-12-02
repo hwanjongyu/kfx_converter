@@ -515,7 +515,11 @@ impl WordWiseBuilder {
 
         let tx = conn.transaction()?;
 
+        tx.execute("DELETE FROM metadata", [])?;
+        tx.execute("DELETE FROM glosses", [])?;
+
         // 1. Insert metadata rows
+        let en_dict_id = format!("kll.{}.{}", self.source_language, self.target_language);
         let metadata_rows = [
             ("acr", self.acr.as_str()),
             ("targetLanguages", self.target_language.as_str()),
@@ -524,10 +528,7 @@ impl WordWiseBuilder {
             ("sourceLanguage", self.source_language.as_str()),
             ("enDictionaryVersion", "2016-09-14"),
             ("enDictionaryRevision", "57"),
-            (
-                "enDictionaryId",
-                &format!("kll.{}.{}", self.target_language, self.target_language),
-            ),
+            ("enDictionaryId", en_dict_id.as_str()),
             ("sidecarFormat", "1.0"),
         ];
 
@@ -593,6 +594,36 @@ mod tests {
             })
             .unwrap();
         assert_eq!(acr, "CR!EXAMPLEACR12345678901234");
+        let en_dict_id: String = conn
+            .query_row(
+                "SELECT value FROM metadata WHERE key = 'enDictionaryId'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(en_dict_id, "kll.en.en");
+
+        // Idempotent second populate_connection call must not duplicate metadata or fail PK on glosses
+        builder.populate_connection(&mut conn).unwrap();
+        let meta_count: i64 = conn
+            .query_row("SELECT count(*) FROM metadata", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(meta_count, 9);
+
+        // Distinct sourceLanguage/targetLanguage produces kll.{source}.{target}
+        let mut es_builder =
+            WordWiseBuilder::new("B0ESASIN", "CR!ESACR123456789012345678", "en", "es", "1");
+        es_builder.add_gloss(10, Some(15), 2, 100, false);
+        let mut es_conn = Connection::open_in_memory().unwrap();
+        es_builder.populate_connection(&mut es_conn).unwrap();
+        let es_dict_id: String = es_conn
+            .query_row(
+                "SELECT value FROM metadata WHERE key = 'enDictionaryId'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(es_dict_id, "kll.es.en");
 
         // Query glosses
         let count: i64 = conn

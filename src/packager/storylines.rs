@@ -496,7 +496,7 @@ fn extract_table_block_with_base(
     let mut pending_links = Vec::new();
     let mut char_offset = base_offset;
 
-    if !id.is_empty() {
+    if !id.is_empty() && !crate::ir::is_synthetic_block_id(id) {
         anchors.push((id.to_string(), char_offset));
     }
 
@@ -806,7 +806,7 @@ impl<'a> KfxPackager<'a> {
         target: (u32, usize, usize),
     ) {
         let clean = anchor.trim().trim_start_matches('#');
-        if clean.is_empty() {
+        if clean.is_empty() || crate::ir::is_synthetic_block_id(clean) {
             return;
         }
         let (raw_name, sec_name, norm_sec_path) = section_keys;
@@ -818,6 +818,72 @@ impl<'a> KfxPackager<'a> {
         global_anchor_targets
             .entry(clean.to_string())
             .or_insert(target);
+    }
+
+    fn has_concrete_anchor_target(
+        &self,
+        section_data: &[super::SectionPackData],
+        sec_part: &str,
+        source_raw_id: &str,
+        anchor: &str,
+    ) -> bool {
+        if sec_part.is_empty() {
+            let base_src = super::navigation::strip_part_suffix(source_raw_id);
+            let norm_src = Self::normalize_ir_path(source_raw_id);
+            let base_norm_src = super::navigation::strip_part_suffix(&norm_src);
+            for sec in section_data {
+                let sec_norm = Self::normalize_ir_path(&sec.raw_id);
+                if (super::navigation::strip_part_suffix(&sec.raw_id) == base_src
+                    || (!base_norm_src.is_empty()
+                        && super::navigation::strip_part_suffix(&sec_norm) == base_norm_src))
+                    && (self
+                        .anchor_targets
+                        .contains_key(&(sec.raw_id.clone(), anchor.to_string()))
+                        || self
+                            .anchor_targets
+                            .contains_key(&(sec.name.clone(), anchor.to_string()))
+                        || self
+                            .anchor_targets
+                            .contains_key(&(sec_norm, anchor.to_string())))
+                {
+                    return true;
+                }
+            }
+            return self.global_anchor_targets.contains_key(anchor);
+        }
+
+        let norm_sec = Self::normalize_ir_path(sec_part);
+        if self
+            .anchor_targets
+            .contains_key(&(sec_part.to_string(), anchor.to_string()))
+            || (!norm_sec.is_empty()
+                && self
+                    .anchor_targets
+                    .contains_key(&(norm_sec.clone(), anchor.to_string())))
+        {
+            return true;
+        }
+        let stripped_sec = super::navigation::strip_part_suffix(sec_part);
+        let stripped_norm = super::navigation::strip_part_suffix(&norm_sec);
+        for sec in section_data {
+            let sec_norm = Self::normalize_ir_path(&sec.raw_id);
+            if (super::navigation::strip_part_suffix(&sec.raw_id) == stripped_sec
+                || (!stripped_norm.is_empty()
+                    && super::navigation::strip_part_suffix(&sec_norm) == stripped_norm))
+                && (self
+                    .anchor_targets
+                    .contains_key(&(sec.raw_id.clone(), anchor.to_string()))
+                    || self
+                        .anchor_targets
+                        .contains_key(&(sec.name.clone(), anchor.to_string()))
+                    || self
+                        .anchor_targets
+                        .contains_key(&(sec_norm, anchor.to_string())))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Looks up footnote popup text for an internal link from `BookIR.footnotes`.
@@ -875,10 +941,15 @@ impl<'a> KfxPackager<'a> {
             }
         }
 
+        let norm_sec = Self::normalize_ir_path(sec_part);
+        let norm_src = Self::normalize_ir_path(source_raw_id);
         let allow_bare_fallback = sec_part.is_empty()
             || sec_part == source_raw_id
             || super::navigation::strip_part_suffix(sec_part)
                 == super::navigation::strip_part_suffix(source_raw_id)
+            || (!norm_sec.is_empty()
+                && super::navigation::strip_part_suffix(&norm_sec)
+                    == super::navigation::strip_part_suffix(&norm_src))
             || sec_part == "endnotes";
         if allow_bare_fallback
             && let Some(popup_text) = self.book.footnotes.get(&frag)
@@ -979,7 +1050,7 @@ impl<'a> KfxPackager<'a> {
                 (block_eid, block_start_pid, 0),
             );
         }
-        if !id.is_empty() {
+        if !id.is_empty() && !crate::ir::is_synthetic_block_id(id) {
             Self::register_anchor_target(
                 &mut self.anchor_targets,
                 &mut self.global_anchor_targets,
@@ -1161,7 +1232,7 @@ impl<'a> KfxPackager<'a> {
                             (block_eid, block_start_pid + anc_off, anc_off),
                         );
                     }
-                    if !id.is_empty() {
+                    if !id.is_empty() && !crate::ir::is_synthetic_block_id(id) {
                         Self::register_anchor_target(
                             &mut self.anchor_targets,
                             &mut self.global_anchor_targets,
@@ -1196,18 +1267,43 @@ impl<'a> KfxPackager<'a> {
                                 "align_left" | "align_center" | "align_right" | "align_justify"
                             )
                         });
+                        let is_hanging = has_token(st, "hanging_indent");
+                        let is_blockquote =
+                            has_token(st, "blockquote") || has_token(st, "indented_block");
+                        let is_first = has_token(st, "p_first") || has_token(st, "indent_none");
+                        let is_font_normal = st
+                            .split_whitespace()
+                            .rfind(|t| matches!(*t, "italic" | "font_style_normal"))
+                            == Some("font_style_normal");
+
                         match last_align {
                             Some("align_center") => styles.align_center,
                             Some("align_right") => styles.align_right,
-                            Some("align_justify") => styles.align_justify,
-                            _ => {
-                                if has_token(st, "hanging_indent") {
+                            Some("align_justify") => {
+                                if is_hanging {
                                     styles.hanging_indent
-                                } else if has_token(st, "blockquote")
-                                    || has_token(st, "indented_block")
-                                {
-                                    styles.blockquote
-                                } else if has_token(st, "p_first") || has_token(st, "indent_none") {
+                                } else if is_blockquote {
+                                    if is_font_normal {
+                                        styles.blockquote_normal_justify
+                                    } else {
+                                        styles.blockquote_justify
+                                    }
+                                } else if is_first {
+                                    styles.p_first_justify
+                                } else {
+                                    styles.align_justify
+                                }
+                            }
+                            _ => {
+                                if is_hanging {
+                                    styles.hanging_indent
+                                } else if is_blockquote {
+                                    if is_font_normal {
+                                        styles.blockquote_normal
+                                    } else {
+                                        styles.blockquote
+                                    }
+                                } else if is_first {
                                     styles.p_first
                                 } else {
                                     styles.p
@@ -1230,7 +1326,7 @@ impl<'a> KfxPackager<'a> {
                             (block_eid, block_start_pid + anc_off, anc_off),
                         );
                     }
-                    if !id.is_empty() {
+                    if !id.is_empty() && !crate::ir::is_synthetic_block_id(id) {
                         Self::register_anchor_target(
                             &mut self.anchor_targets,
                             &mut self.global_anchor_targets,
@@ -1576,30 +1672,37 @@ impl<'a> KfxPackager<'a> {
         // Synthesize appended "endnotes" section strictly AFTER real sections when orphan
         // BookIR.footnotes entries lack a concrete in-flow target block.
         let mut missing_endnotes: Vec<(String, String)> = Vec::new();
-        let mut seen_missing_keys: HashSet<String> = HashSet::new();
+        let mut seen_missing_keys: HashSet<(String, String)> = HashSet::new();
         for story in &pending_storylines {
+            let norm_story_id = Self::normalize_ir_path(&story.raw_id);
             for elem in &story.elements {
                 let mut check_orphan_href = |raw_href: &str, is_noteref: bool| {
                     if !matches!(classify_uri(raw_href), Some(UriKind::InternalOrRelative)) {
                         return;
                     }
                     let sec_part = raw_href.split('#').next().unwrap_or("").trim();
-                    if !(sec_part.is_empty() || sec_part == "endnotes") {
+                    let norm_sec_part = Self::normalize_ir_path(sec_part);
+                    let is_self_or_endnotes = sec_part.is_empty()
+                        || sec_part == "endnotes"
+                        || sec_part == story.raw_id
+                        || super::navigation::strip_part_suffix(sec_part)
+                            == super::navigation::strip_part_suffix(&story.raw_id)
+                        || (!norm_sec_part.is_empty()
+                            && (norm_sec_part == norm_story_id
+                                || super::navigation::strip_part_suffix(&norm_sec_part)
+                                    == super::navigation::strip_part_suffix(&norm_story_id)));
+                    if !is_self_or_endnotes {
                         return;
                     }
                     if let Some((fn_key, popup_text)) =
                         self.lookup_footnote_popup(&story.raw_id, raw_href, is_noteref)
-                        && self
-                            .resolve_target_internal(
-                                &section_data,
-                                raw_href,
-                                None,
-                                TargetResolveMode::HyperlinkStrict {
-                                    source_raw_id: &story.raw_id,
-                                },
-                            )
-                            .is_none()
-                        && seen_missing_keys.insert(fn_key.clone())
+                        && !self.has_concrete_anchor_target(
+                            &section_data,
+                            sec_part,
+                            &story.raw_id,
+                            &fn_key,
+                        )
+                        && seen_missing_keys.insert((norm_sec_part, fn_key.clone()))
                     {
                         missing_endnotes.push((fn_key, popup_text));
                     }

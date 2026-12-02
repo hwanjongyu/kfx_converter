@@ -90,6 +90,79 @@ pub fn detect_image_format(data: &[u8], ext_hint: &str) -> (&'static str, u32, &
     }
 }
 
+/// Inspects JPEG marker segments up to SOS (`0xDA`) / EOI (`0xD9`) without scanning
+/// entropy-coded payload or metadata internals.
+/// Returns `(is_progressive, is_cmyk_or_non_baseline)`.
+fn inspect_jpeg_sof(data: &[u8]) -> (bool, bool) {
+    if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+        return (false, false);
+    }
+    let mut pos = 2usize;
+    let mut progressive = false;
+    let mut non_baseline = false;
+    while pos < data.len() {
+        if data[pos] != 0xFF {
+            break;
+        }
+        while pos < data.len() && data[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= data.len() {
+            break;
+        }
+        let marker = data[pos];
+        pos += 1;
+        if marker == 0x00 {
+            continue;
+        }
+        // Stop before entropy-coded scan data (SOS) or end-of-image (EOI).
+        if marker == 0xDA || marker == 0xD9 {
+            break;
+        }
+        // Standalone markers with no length field (RST0..RST7, SOI, TEM).
+        if matches!(marker, 0xD0..=0xD8 | 0x01) {
+            continue;
+        }
+        if pos + 2 > data.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+        if seg_len < 2 {
+            break;
+        }
+        let Some(next_pos) = pos.checked_add(seg_len) else {
+            break;
+        };
+        if next_pos > data.len() {
+            break;
+        }
+        let is_progressive_sof = matches!(marker, 0xC2 | 0xC6 | 0xCA | 0xCE);
+        let is_any_sof = matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        );
+        if is_progressive_sof {
+            progressive = true;
+            non_baseline = true;
+        }
+        if is_any_sof && seg_len >= 8 && data[pos + 7] == 4 {
+            // 4-channel CMYK/YCCK JPEGs must be converted to baseline RGB for Kindle.
+            non_baseline = true;
+        }
+        pos = next_pos;
+    }
+    (progressive, non_baseline)
+}
+
+#[cfg(test)]
+fn is_progressive_jpeg(data: &[u8]) -> bool {
+    inspect_jpeg_sof(data).0
+}
+
+fn is_cmyk_or_non_baseline_jpeg(data: &[u8]) -> bool {
+    inspect_jpeg_sof(data).1
+}
+
 pub struct CoverOptimizer;
 
 impl CoverOptimizer {
@@ -135,7 +208,7 @@ impl CoverOptimizer {
         }
 
         let is_jpeg = data.starts_with(b"\xff\xd8");
-        let is_progressive_jpeg = is_jpeg && data.windows(2).any(|w| w == [0xff, 0xc2]);
+        let needs_jpeg_reencode = is_jpeg && is_cmyk_or_non_baseline_jpeg(data);
 
         // Fast-path: query header dimensions without full raster pixel decode
         if let Some((w, h)) = Self::get_image_dimensions(data) {
@@ -145,7 +218,7 @@ impl CoverOptimizer {
             {
                 return Err(CoverError::ImageTooLarge(w, h));
             }
-            if w <= max_dim && h <= max_dim && !is_progressive_jpeg {
+            if w <= max_dim && h <= max_dim && !needs_jpeg_reencode {
                 return Ok(data.to_vec());
             }
         }
@@ -153,7 +226,7 @@ impl CoverOptimizer {
         let img = Self::decode_with_safety_limits(data)?;
         let (w, h) = (img.width(), img.height());
 
-        if w <= max_dim && h <= max_dim && !is_progressive_jpeg {
+        if w <= max_dim && h <= max_dim && !needs_jpeg_reencode {
             // Already safe dimensions and standard baseline format, zero-cost bypass
             return Ok(data.to_vec());
         }
@@ -604,5 +677,101 @@ mod tests {
         ));
         assert!(!has_known_raster_magic(b""));
         assert!(!has_known_raster_magic(b"CORRUPT"));
+    }
+
+    #[test]
+    fn test_baseline_jpeg_with_0xff_0xc2_in_com_or_scan_not_treated_as_progressive() {
+        // Inject a valid COM segment [0xFF, 0xFE, 0x00, 0x04, 0xFF, 0xC2] right after SOI (0xFF 0xD8)
+        let mut baseline_with_com = Vec::with_capacity(FALLBACK_PLACEHOLDER_JPEG.len() + 6);
+        baseline_with_com.extend_from_slice(&FALLBACK_PLACEHOLDER_JPEG[..2]);
+        baseline_with_com.extend_from_slice(&[0xFF, 0xFE, 0x00, 0x04, 0xFF, 0xC2]);
+        baseline_with_com.extend_from_slice(&FALLBACK_PLACEHOLDER_JPEG[2..]);
+
+        assert!(!is_progressive_jpeg(&baseline_with_com));
+        assert!(!is_cmyk_or_non_baseline_jpeg(&baseline_with_com));
+
+        let out = CoverOptimizer::optimize_content_image(&baseline_with_com, 2560).unwrap();
+        assert_eq!(
+            out, baseline_with_com,
+            "Baseline JPEG with 0xFF 0xC2 inside COM segment must return original bytes verbatim"
+        );
+
+        // Also inject 0xFF 0xC2 inside SOS scan payload (before EOI 0xFF 0xD9)
+        let mut baseline_with_scan_bytes = FALLBACK_PLACEHOLDER_JPEG.to_vec();
+        let eoi_pos = baseline_with_scan_bytes.len() - 2;
+        baseline_with_scan_bytes.splice(eoi_pos..eoi_pos, [0xFF, 0xC2]);
+        assert!(!is_progressive_jpeg(&baseline_with_scan_bytes));
+        assert!(!is_cmyk_or_non_baseline_jpeg(&baseline_with_scan_bytes));
+
+        // Real progressive SOF2 (0xFF 0xC2) before SOS MUST be detected
+        let progressive_probe = [
+            0xFF, 0xD8, 0xFF, 0xC2, 0x00, 0x0B, 8, 0, 1, 0, 1, 3, 1, 17, 0,
+        ];
+        assert!(is_progressive_jpeg(&progressive_probe));
+        assert!(is_cmyk_or_non_baseline_jpeg(&progressive_probe));
+
+        // 4-channel CMYK SOF0 must also be flagged for RGB baseline re-encode
+        let cmyk_probe = [
+            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0E, 8, 0, 1, 0, 1, 4, 1, 17, 0, 2, 17, 0,
+        ];
+        assert!(!is_progressive_jpeg(&cmyk_probe));
+        assert!(is_cmyk_or_non_baseline_jpeg(&cmyk_probe));
+    }
+
+    #[test]
+    fn test_gif_cover_and_oversized_gif_transcoded_to_baseline_jpeg() {
+        // 1. Decodable 320x240 GIF cover -> transcoded to baseline JPEG via optimize_cover_image & optimize_thumbnail
+        let mut small_img = RgbaImage::new(320, 240);
+        for px in small_img.pixels_mut() {
+            *px = image::Rgba([20, 90, 180, 255]);
+        }
+        let mut small_gif = Vec::new();
+        {
+            let encoder = image::codecs::gif::GifEncoder::new(&mut small_gif);
+            image::ImageEncoder::write_image(
+                encoder,
+                small_img.as_raw(),
+                320,
+                240,
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+        }
+        assert!(small_gif.starts_with(b"GIF89a"));
+
+        // Content fast-path for <= 2560px preserves GIF verbatim
+        let content_small = CoverOptimizer::optimize_content_image(&small_gif, 2560).unwrap();
+        assert_eq!(content_small, small_gif);
+
+        // Cover and thumbnail transcode GIF to baseline JPEG
+        let cover_jpg = CoverOptimizer::optimize_cover_image(&small_gif, 2560).unwrap();
+        assert!(cover_jpg.starts_with(b"\xFF\xD8\xFF"));
+        assert!(!is_progressive_jpeg(&cover_jpg));
+        let thumb_jpg = CoverOptimizer::optimize_thumbnail(&small_gif).unwrap();
+        assert!(thumb_jpg.starts_with(b"\xFF\xD8\xFF"));
+        assert!(!is_progressive_jpeg(&thumb_jpg));
+
+        // 2. Oversized 2600x100 GIF (> 2560px) -> decoded, resized <= 2560px, transcoded to baseline JPEG
+        let mut big_img = RgbaImage::new(2600, 100);
+        for px in big_img.pixels_mut() {
+            *px = image::Rgba([200, 50, 50, 255]);
+        }
+        let mut big_gif = Vec::new();
+        {
+            let encoder = image::codecs::gif::GifEncoder::new(&mut big_gif);
+            image::ImageEncoder::write_image(
+                encoder,
+                big_img.as_raw(),
+                2600,
+                100,
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+        }
+        let resized_jpg = CoverOptimizer::optimize_content_image(&big_gif, 2560).unwrap();
+        assert!(resized_jpg.starts_with(b"\xFF\xD8\xFF"));
+        assert!(!is_progressive_jpeg(&resized_jpg));
+        let (rw, rh) = CoverOptimizer::get_image_dimensions(&resized_jpg).unwrap();
+        assert!(rw <= 2560 && rh <= 2560);
     }
 }
