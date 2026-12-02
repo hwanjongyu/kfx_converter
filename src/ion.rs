@@ -20,6 +20,9 @@ pub const ENTY_HEADER_ION: [u8; 11] = [
 /// Fixed total header length for ENTY wrapper (10 bytes header + 11 bytes Ion = 21 bytes)
 pub const ENTY_HEADER_LEN: u32 = 10 + ENTY_HEADER_ION.len() as u32;
 
+/// Default maximum number of Ion values/fields decoded by a single `IonReader` instance.
+pub const DEFAULT_MAX_NODES: usize = 2_000_000;
+
 /// Encodes an unsigned integer into Ion 7-bit variable-length unsigned integer (VarUInt)
 /// using a zero-allocation fixed stack array `([u8; 10], usize)`.
 #[inline]
@@ -195,6 +198,79 @@ pub fn parse_decimal_exact(s: &str) -> Option<(i64, i8)> {
     Some((coef, exp_i8))
 }
 
+/// Parses a decimal string into `(is_neg, big_endian_magnitude, exp)` supporting arbitrary
+/// precision and full `i32` exponents without floating-point rounding or `i8` clamping.
+fn parse_decimal_wide(s: &str) -> Option<(bool, Vec<u8>, i32)> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (is_neg, s) = if let Some(stripped) = s.strip_prefix('-') {
+        (true, stripped)
+    } else if let Some(stripped) = s.strip_prefix('+') {
+        (false, stripped)
+    } else {
+        (false, s)
+    };
+
+    let (base_str, exp_str) = match s.split_once(['e', 'E']) {
+        Some((b, e)) => (b, Some(e)),
+        None => (s, None),
+    };
+    let exp_offset: i32 = if let Some(es) = exp_str {
+        es.parse::<i32>().ok()?
+    } else {
+        0
+    };
+
+    let (int_part, frac_part) = match base_str.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (base_str, ""),
+    };
+
+    if !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+        || (int_part.is_empty() && frac_part.is_empty())
+    {
+        return None;
+    }
+
+    let frac_len_i32 = i32::try_from(frac_part.len()).ok()?.checked_neg()?;
+    let mut exp: i32 = frac_len_i32.checked_add(exp_offset)?;
+
+    let mut digits = String::with_capacity(int_part.len() + frac_part.len());
+    digits.push_str(int_part);
+    digits.push_str(frac_part);
+
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() {
+        return Some((is_neg, Vec::new(), 0));
+    }
+
+    let trailing_zeros = trimmed.bytes().rev().take_while(|&b| b == b'0').count();
+    let trimmed_no_trailing = &trimmed[..trimmed.len() - trailing_zeros];
+    let trailing_i32 = i32::try_from(trailing_zeros).ok()?;
+    exp = exp.checked_add(trailing_i32)?;
+
+    // Convert base-10 digits to big-endian base-256 magnitude using little-endian limbs + reverse.
+    let mut le_bytes: Vec<u8> = Vec::with_capacity((trimmed_no_trailing.len() / 2).max(1) + 1);
+    for b in trimmed_no_trailing.bytes() {
+        let mut carry = u32::from(b - b'0');
+        for limb in le_bytes.iter_mut() {
+            let prod = u32::from(*limb) * 10 + carry;
+            *limb = (prod & 0xFF) as u8;
+            carry = prod >> 8;
+        }
+        while carry > 0 {
+            le_bytes.push((carry & 0xFF) as u8);
+            carry >>= 8;
+        }
+    }
+    le_bytes.reverse();
+
+    Some((is_neg, le_bytes, exp))
+}
+
 impl IonWriter {
     /// Creates a new empty `IonWriter`.
     pub fn new() -> Self {
@@ -249,72 +325,47 @@ impl IonWriter {
 
     /// Serializes an Ion Decimal (type 5) with VarInt exponent and sign-magnitude coefficient.
     pub fn write_decimal(&mut self, s: &str) {
-        let (coef, exp) = if let Some(parsed) = parse_decimal_exact(s) {
-            parsed
-        } else {
-            let val: f64 = s.parse().unwrap_or(0.0);
-            if val == 0.0 || !val.is_finite() {
-                self.write_typed_bytes(0x50, &[0x80]);
-                return;
-            }
-            let scaled = val * 1_000_000.0;
-            let mut c = if scaled >= i64::MAX as f64 {
-                i64::MAX
-            } else if scaled <= (i64::MIN + 1) as f64 {
-                i64::MIN + 1
-            } else {
-                scaled.round() as i64
-            };
-            let mut e: i8 = -6;
-            while c != 0 && c % 10 == 0 && e < 0 {
-                c /= 10;
-                e += 1;
-            }
-            (c, e)
+        let Some((is_neg_coef, mag_bytes, exp)) = parse_decimal_wide(s) else {
+            // Unparseable decimal string: emit Ion decimal zero (exp 0, empty coefficient)
+            self.write_typed_bytes(0x50, &[0x80]);
+            return;
         };
 
-        if coef == 0 {
+        if mag_bytes.is_empty() {
             // Zero: single byte with exponent 0 (0x80 in VarInt)
             self.write_typed_bytes(0x50, &[0x80]);
             return;
         }
 
-        let mut payload = [0u8; 19];
-
         // 1. Exponent as VarInt (signed)
         let (exp_bytes, exp_len) = encode_varint_buf(exp as i64);
-        payload[..exp_len].copy_from_slice(&exp_bytes[..exp_len]);
-        let mut payload_len = exp_len;
-
-        // 2. Coefficient as signed Int (magnitude encoding)
-        let is_neg_coef = coef < 0;
-        let mag = coef.unsigned_abs();
-        let byte_len = (64 - mag.leading_zeros()).div_ceil(8).max(1) as usize;
-        let full_bytes = mag.to_be_bytes();
-        let mag_bytes = &full_bytes[8 - byte_len..];
-
-        if (mag_bytes[0] & 0x80) != 0 {
-            payload[payload_len] = if is_neg_coef { 0x80 } else { 0x00 };
-            payload_len += 1;
-            payload[payload_len..payload_len + byte_len].copy_from_slice(mag_bytes);
-            payload_len += byte_len;
+        // 2. Coefficient as signed Int (big-endian sign-magnitude encoding)
+        let needs_sign_byte = (mag_bytes[0] & 0x80) != 0;
+        let mut payload =
+            Vec::with_capacity(exp_len + mag_bytes.len() + usize::from(needs_sign_byte));
+        payload.extend_from_slice(&exp_bytes[..exp_len]);
+        if needs_sign_byte {
+            payload.push(if is_neg_coef { 0x80 } else { 0x00 });
+            payload.extend_from_slice(&mag_bytes);
         } else {
-            payload[payload_len] = if is_neg_coef {
+            payload.push(if is_neg_coef {
                 mag_bytes[0] | 0x80
             } else {
                 mag_bytes[0]
-            };
-            payload_len += 1;
-            let rest_len = byte_len - 1;
-            payload[payload_len..payload_len + rest_len].copy_from_slice(&mag_bytes[1..]);
-            payload_len += rest_len;
+            });
+            payload.extend_from_slice(&mag_bytes[1..]);
         }
 
-        self.write_typed_bytes(0x50, &payload[..payload_len]);
+        self.write_typed_bytes(0x50, &payload);
     }
 
-    /// Serializes an annotated value (Type descriptor 0xEE: length + ann_length + annotations + value)
+    /// Serializes an annotated value (Type descriptor 0xEE: length + ann_length + annotations + value).
+    /// If `annotations` is empty, delegates directly to `write_value` per Ion 1.0 rules.
     pub fn write_annotated_value(&mut self, annotations: &[u32], val: &IonValue) {
+        if annotations.is_empty() {
+            self.write_value(val);
+            return;
+        }
         let mut ann_stack = [0u8; 32];
         let mut ann_stack_len = 0usize;
         let mut ann_heap: Option<Vec<u8>> = None;
@@ -576,13 +627,21 @@ pub struct IonReader<'a> {
     buf: &'a [u8],
     offset: usize,
     depth: usize,
+    nodes_decoded: usize,
+    max_nodes: usize,
 }
 
 impl<'a> IonReader<'a> {
     pub const MAX_RECURSION_DEPTH: usize = 128;
 
-    /// Creates a new `IonReader`. Automatically skips the Ion BVM header if present.
+    /// Creates a new `IonReader` with `DEFAULT_MAX_NODES`. Automatically skips the Ion BVM header if present.
     pub fn new(buf: &'a [u8]) -> Self {
+        Self::with_max_nodes(buf, DEFAULT_MAX_NODES)
+    }
+
+    /// Creates a new `IonReader` enforcing a strict decoded-node budget `max_nodes`.
+    /// Automatically skips the Ion BVM header if present.
+    pub fn with_max_nodes(buf: &'a [u8], max_nodes: usize) -> Self {
         let mut offset = 0;
         if buf.starts_with(&ION_BVM) {
             offset = 4;
@@ -591,6 +650,8 @@ impl<'a> IonReader<'a> {
             buf,
             offset,
             depth: 0,
+            nodes_decoded: 0,
+            max_nodes,
         }
     }
 
@@ -600,6 +661,11 @@ impl<'a> IonReader<'a> {
 
     pub fn offset(&self) -> usize {
         self.offset
+    }
+
+    /// Skips any valid Ion NOP padding starting at the current offset up to the end of the buffer.
+    pub fn skip_nop_pads_to_end(&mut self) -> Result<(), IonError> {
+        self.skip_nop_pads(self.buf.len())
     }
 
     fn skip_single_nop_pad(&mut self, limit: usize) -> Result<bool, IonError> {
@@ -656,6 +722,13 @@ impl<'a> IonReader<'a> {
 
     /// Decodes a single Ion value strictly bounded within `limit` bytes.
     fn decode_value_bounded(&mut self, limit: usize) -> Result<IonValue, IonError> {
+        self.nodes_decoded = self.nodes_decoded.saturating_add(1);
+        if self.nodes_decoded > self.max_nodes {
+            return Err(IonError::MalformedIon(format!(
+                "Ion node budget exceeded ({} > {})",
+                self.nodes_decoded, self.max_nodes
+            )));
+        }
         if self.depth > Self::MAX_RECURSION_DEPTH {
             return Err(IonError::MalformedIon(
                 "Recursion depth limit exceeded".into(),
@@ -677,6 +750,9 @@ impl<'a> IonReader<'a> {
             return Err(IonError::InvalidTypeDescriptor(td, start_offset));
         }
         if type_code == 0x1 && !matches!(len_nibble, 0x0 | 0x1 | 0xF) {
+            return Err(IonError::InvalidTypeDescriptor(td, start_offset));
+        }
+        if type_code == 0x4 && len_nibble == 0x0E {
             return Err(IonError::InvalidTypeDescriptor(td, start_offset));
         }
 
@@ -735,6 +811,9 @@ impl<'a> IonReader<'a> {
                 IonValue::Int(signed)
             }
             0x3 => {
+                if content_len == 0 {
+                    return Err(IonError::InvalidTypeDescriptor(td, start_offset));
+                }
                 if content_len > 8 {
                     return Err(IonError::MalformedIon(format!(
                         "Negative integer payload exceeds 64 bits (length {})",
@@ -925,6 +1004,13 @@ impl<'a> IonReader<'a> {
                         ))
                     })?;
                     if self.offset < payload_end && is_nop_pad(self.buf[self.offset]) {
+                        self.nodes_decoded = self.nodes_decoded.saturating_add(1);
+                        if self.nodes_decoded > self.max_nodes {
+                            return Err(IonError::MalformedIon(format!(
+                                "Ion node budget exceeded ({} > {})",
+                                self.nodes_decoded, self.max_nodes
+                            )));
+                        }
                         self.skip_single_nop_pad(payload_end)?;
                         continue;
                     }
@@ -975,6 +1061,11 @@ impl<'a> IonReader<'a> {
                 if self.offset != annot_end || annotations.is_empty() {
                     return Err(IonError::MalformedIon(
                         "Malformed Ion annotation symbol sequence".into(),
+                    ));
+                }
+                if self.offset < payload_end && is_nop_pad(self.buf[self.offset]) {
+                    return Err(IonError::MalformedIon(
+                        "NOP pad is not permitted inside Ion annotation wrapper".into(),
                     ));
                 }
                 self.depth += 1;
@@ -1651,5 +1742,130 @@ mod tests {
             assert_eq!(decoded_v, v);
             assert_eq!(off, encoded.len());
         }
+    }
+
+    #[test]
+    fn test_ion_reader_enforces_max_nodes_budget() {
+        // List of 101 Ion nulls (0x0F): 1 list node + 101 child nodes = 102 > 100
+        let mut payload = vec![0xBE];
+        let (len_bytes, len_n) = encode_varuint_buf(101);
+        payload.extend_from_slice(&len_bytes[..len_n]);
+        payload.extend(std::iter::repeat_n(0x0F, 101));
+
+        let mut reader = IonReader::with_max_nodes(&payload, 100);
+        let err = reader
+            .decode_value()
+            .expect_err("List exceeding max_nodes budget must fail");
+        assert!(
+            matches!(err, IonError::MalformedIon(ref msg) if msg.contains("node budget")),
+            "Unexpected error: {:?}",
+            err
+        );
+
+        // Also ensure repeated {$0: nop} fields inside a struct cannot bypass node budget
+        let mut struct_payload = vec![0xDE];
+        let (slen_bytes, slen_n) = encode_varuint_buf(202);
+        struct_payload.extend_from_slice(&slen_bytes[..slen_n]);
+        for _ in 0..101 {
+            struct_payload.push(0x80); // field SID $0
+            struct_payload.push(0x00); // 1-byte NOP pad
+        }
+        let mut s_reader = IonReader::with_max_nodes(&struct_payload, 100);
+        assert!(matches!(
+            s_reader.decode_value(),
+            Err(IonError::MalformedIon(ref msg)) if msg.contains("node budget")
+        ));
+    }
+
+    #[test]
+    fn test_write_decimal_high_precision_and_large_exponents_roundtrip() {
+        // 1. Wide-exponent values within IonReader's display range round-trip losslessly
+        for (input, expected) in [
+            ("1e200", "1e200"),
+            ("-1e200", "-1e200"),
+            ("-0.00000000000000000001", "-0.00000000000000000001"),
+        ] {
+            let mut w = IonWriter::new();
+            w.write_decimal(input);
+            let mut r = IonReader::new(w.to_bytes());
+            assert_eq!(
+                r.decode_value().unwrap(),
+                IonValue::Decimal(expected.to_string()),
+                "Round-trip failed for {}",
+                input
+            );
+        }
+
+        // 2. Arbitrary-precision (>64-bit) decimal encodes exact Ion 1.0 wire bytes without f64 loss
+        let high_prec = "12345678901234567890123456789.012345";
+        let mut w_hp = IonWriter::new();
+        w_hp.write_decimal(high_prec);
+        let bytes_hp = w_hp.to_bytes();
+        // Type 0x5E + VarUInt length + VarInt(-6 = 0xC6) + exact big-endian integer 12345678901234567890123456789012345
+        assert_eq!(bytes_hp[0] >> 4, 0x5);
+        assert_eq!(bytes_hp[0] & 0x0F, 0x0E);
+        let mut off = 1;
+        let content_len = decode_varuint(bytes_hp, &mut off).unwrap() as usize;
+        assert_eq!(off + content_len, bytes_hp.len());
+        let exp = decode_varint_slice(bytes_hp, &mut off).unwrap();
+        assert_eq!(exp, -6);
+        let coef_bytes = &bytes_hp[off..];
+        assert!(coef_bytes.len() > 8);
+        assert_eq!(coef_bytes[0] & 0x80, 0, "positive sign bit must be 0");
+        // Verify exact big-endian value against u128: 12345678901234567890123456789012345
+        let mut decoded_u128: u128 = 0;
+        for &b in coef_bytes {
+            decoded_u128 = (decoded_u128 << 8) | u128::from(b);
+        }
+        assert_eq!(decoded_u128, 12345678901234567890123456789012345u128);
+
+        // 3. Large negative exponent ("5e-200") encodes exact VarInt(-200) and coef=5 without underflowing to 0
+        let mut w_small = IonWriter::new();
+        w_small.write_decimal("5e-200");
+        let b_small = w_small.to_bytes();
+        assert_eq!(b_small[0], 0x53); // 3 payload bytes: 2-byte VarInt(-200) + 1-byte coef(5)
+        let mut off_s = 1;
+        assert_eq!(decode_varint_slice(b_small, &mut off_s).unwrap(), -200);
+        assert_eq!(&b_small[off_s..], &[5]);
+
+        // 4. Unparseable inputs safely emit Ion decimal zero without panicking
+        let mut w_bad = IonWriter::new();
+        w_bad.write_decimal("NaN");
+        assert_eq!(w_bad.to_bytes(), &[0x51, 0x80]);
+    }
+
+    #[test]
+    fn test_ion_spec_edge_cases_empty_ann_neg_zero_float_varuint_nop() {
+        // 1. Empty annotations slice delegates directly to inner value
+        let mut w = IonWriter::new();
+        w.write_annotated_value(&[], &IonValue::Int(7));
+        let mut r = IonReader::new(w.to_bytes());
+        assert_eq!(r.decode_value().unwrap(), IonValue::Int(7));
+        assert!(r.is_empty());
+
+        // 2. 0x30 (negative integer length 0) rejected with InvalidTypeDescriptor(0x30, 0)
+        let neg_zero_int = [0x30];
+        assert_eq!(
+            IonReader::new(&neg_zero_int).decode_value(),
+            Err(IonError::InvalidTypeDescriptor(0x30, 0))
+        );
+
+        // 3. 0x4E (Float with VarUInt length) rejected with InvalidTypeDescriptor(0x4E, 0)
+        let float_varuint = [0x4E, 0x84, 0x00, 0x00, 0x00, 0x00];
+        assert_eq!(
+            IonReader::new(&float_varuint).decode_value(),
+            Err(IonError::InvalidTypeDescriptor(0x4E, 0))
+        );
+
+        // 4. NOP pad inside 0xE annotation wrapper between annot_end and wrapped_val is rejected
+        let nop_in_annot = [0xE4, 0x81, 0x8A, 0x00, 0x20];
+        let err = IonReader::new(&nop_in_annot)
+            .decode_value()
+            .expect_err("NOP pad inside 0xE annotation wrapper must be rejected");
+        assert!(
+            matches!(err, IonError::MalformedIon(ref msg) if msg.contains("NOP pad is not permitted")),
+            "Unexpected error: {:?}",
+            err
+        );
     }
 }

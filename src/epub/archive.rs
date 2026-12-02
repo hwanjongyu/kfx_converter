@@ -14,12 +14,14 @@ pub const MAX_EPUB_FILE_SIZE: u64 = 500 * 1024 * 1024; // 500 MB
 pub const MAX_CHAPTER_XHTML_BYTES: u64 = 20 * 1024 * 1024; // 20 MB limit for single chapter XHTML
 pub const MAX_METADATA_BYTES: u64 = 10 * 1024 * 1024; // 10 MB limit for XML/NCX/NAV metadata
 pub const MAX_COMPRESSION_RATIO: f64 = 100.0;
-pub const MAX_ZERO_COMPRESSED_ENTRY_BYTES: u64 = 1024 * 1024; // 1 MiB
+pub const MAX_ZERO_COMPRESSED_ENTRY_BYTES: u64 = 64 * 1024; // 64 KiB
+pub const MIN_AGGREGATE_RATIO_CHECK_BYTES: u64 = 1024 * 1024; // 1 MiB
 
-/// Tracks cumulative decompressed bytes read from an EPUB archive against a hard limit.
+/// Tracks cumulative decompressed and compressed bytes read from an EPUB archive against hard limits.
 #[derive(Debug, Clone, Copy)]
 pub struct DecompressionBudget {
     pub total_decompressed: u64,
+    pub total_compressed: u64,
     pub max_total: u64,
 }
 
@@ -27,8 +29,13 @@ impl DecompressionBudget {
     pub fn new(max_total: u64) -> Self {
         Self {
             total_decompressed: 0,
+            total_compressed: 0,
             max_total,
         }
+    }
+
+    pub fn charge_compressed(&mut self, compressed_bytes: u64) {
+        self.total_compressed = self.total_compressed.saturating_add(compressed_bytes);
     }
 
     pub fn charge(&mut self, bytes: u64) -> Result<(), EpubError> {
@@ -42,6 +49,21 @@ impl DecompressionBudget {
                 "Total cumulative decompressed payload ({} bytes) exceeds {} byte limit",
                 next, self.max_total
             )));
+        }
+        if next > MIN_AGGREGATE_RATIO_CHECK_BYTES {
+            if self.total_compressed == 0 {
+                return Err(EpubError::Security(format!(
+                    "Total cumulative decompressed payload ({} bytes) exceeds 1 MiB with zero compressed size",
+                    next
+                )));
+            }
+            let ratio = (next as f64) / (self.total_compressed as f64);
+            if ratio > MAX_COMPRESSION_RATIO {
+                return Err(EpubError::Security(format!(
+                    "Aggregate archive compression ratio {:.1}:1 exceeds {:.1}:1 limit",
+                    ratio, MAX_COMPRESSION_RATIO
+                )));
+            }
         }
         self.total_decompressed = next;
         Ok(())
@@ -76,6 +98,7 @@ fn read_bounded_stream<R: Read>(
     max_entry_bytes: u64,
     budget: &mut DecompressionBudget,
 ) -> Result<Vec<u8>, EpubError> {
+    budget.charge_compressed(compressed);
     let mut out = Vec::with_capacity(declared_size.min(max_entry_bytes).min(64 * 1024) as usize);
     let mut entry_read: u64 = 0;
     let mut buf = [0u8; 64 * 1024];
@@ -356,5 +379,46 @@ mod tests {
             }
             other => panic!("Expected EpubError::Security, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_read_bounded_stream_rejects_sub_1mib_high_ratio_and_aggregate_budget() {
+        // 1. Sub-1 MiB entry (> 64 KiB) with compressed > 0 but ratio > 100:1 is rejected
+        let sub_1mib = vec![b'A'; 128 * 1024];
+        let mut cursor = Cursor::new(&sub_1mib);
+        let mut budget = DecompressionBudget::new(10 * 1024 * 1024);
+        let err = read_bounded_stream(
+            &mut cursor,
+            "sub1mib_bomb.xhtml",
+            sub_1mib.len() as u64,
+            100,
+            MAX_CHAPTER_XHTML_BYTES,
+            &mut budget,
+        )
+        .expect_err("128 KiB entry with 100-byte compressed size (>100:1) must be rejected");
+        assert!(matches!(
+            err,
+            EpubError::Security(ref msg) if msg.contains("compression ratio")
+        ));
+
+        // 2. Aggregate DecompressionBudget rejects > 1 MiB with zero compressed size
+        let mut agg_zero = DecompressionBudget::new(10 * 1024 * 1024);
+        assert!(agg_zero.charge(MIN_AGGREGATE_RATIO_CHECK_BYTES).is_ok());
+        assert!(matches!(
+            agg_zero.charge(1),
+            Err(EpubError::Security(ref msg)) if msg.contains("zero compressed size")
+        ));
+
+        // 3. Aggregate DecompressionBudget rejects > 1 MiB when aggregate ratio > 100:1, allows <= 100:1
+        let mut agg_ratio_bad = DecompressionBudget::new(10 * 1024 * 1024);
+        agg_ratio_bad.charge_compressed(1024);
+        assert!(matches!(
+            agg_ratio_bad.charge(2 * 1024 * 1024),
+            Err(EpubError::Security(ref msg)) if msg.contains("Aggregate archive compression ratio")
+        ));
+
+        let mut agg_ratio_ok = DecompressionBudget::new(10 * 1024 * 1024);
+        agg_ratio_ok.charge_compressed(32 * 1024);
+        assert!(agg_ratio_ok.charge(2 * 1024 * 1024).is_ok());
     }
 }

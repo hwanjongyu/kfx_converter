@@ -24,6 +24,41 @@ pub(crate) fn is_mtp_path(path: &Path) -> bool {
     s.contains("/gvfs/mtp:") || s.starts_with("mtp://") || s.starts_with("gio://")
 }
 
+const MAX_COMMAND_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
+fn read_bounded_pipe<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() < max_bytes {
+                    let remaining = max_bytes - out.len();
+                    let take = n.min(remaining);
+                    out.extend_from_slice(&chunk[..take]);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+fn format_timeout_duration(timeout: Duration) -> String {
+    if timeout.as_secs() >= 1 && timeout.subsec_nanos() == 0 {
+        let secs = timeout.as_secs();
+        if secs == 1 {
+            "1 second".to_string()
+        } else {
+            format!("{} seconds", secs)
+        }
+    } else {
+        format!("{:.2} seconds", timeout.as_secs_f64())
+    }
+}
+
 /// Runs an external command with concurrent stdout/stderr draining and an explicit watchdog timeout.
 /// Prevents >64 KiB kernel pipe deadlocks and hung child processes from wedging callers or locks.
 #[allow(dead_code)]
@@ -38,20 +73,12 @@ pub(crate) fn run_command_with_timeout(
         .spawn()
         .map_err(|e| format!("Failed to spawn {}: {}", label, e))?;
 
-    let stdout_thread = child.stdout.take().map(|mut stdout| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stdout.read_to_end(&mut buf);
-            buf
-        })
+    let stdout_thread = child.stdout.take().map(|stdout| {
+        std::thread::spawn(move || read_bounded_pipe(stdout, MAX_COMMAND_OUTPUT_BYTES))
     });
 
-    let stderr_thread = child.stderr.take().map(|mut stderr| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stderr.read_to_end(&mut buf);
-            buf
-        })
+    let stderr_thread = child.stderr.take().map(|stderr| {
+        std::thread::spawn(move || read_bounded_pipe(stderr, MAX_COMMAND_OUTPUT_BYTES))
     });
 
     let start = Instant::now();
@@ -80,9 +107,9 @@ pub(crate) fn run_command_with_timeout(
                     drop(stdout_thread);
                     drop(stderr_thread);
                     return Err(format!(
-                        "{} timed out after {} seconds",
+                        "{} timed out after {}",
                         label,
-                        timeout.as_secs()
+                        format_timeout_duration(timeout)
                     ));
                 }
                 let remaining = timeout.saturating_sub(elapsed);
@@ -180,12 +207,54 @@ pub(crate) fn reject_symlink_path(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Rejects `parent` if it is a symbolic link, permitting OS root symlinks on macOS
-/// (`/tmp`, `/var`, `/etc`, `std::env::temp_dir()`) and `"."`.
+/// Walks `path.components()` left-to-right and rejects any symbolic link component
+/// (except verified OS root symlinks on macOS such as `/tmp`, `/var`, `/etc`, `temp_dir()`).
+#[allow(dead_code)]
+pub(crate) fn reject_symlink_ancestors_chain(path: &Path) -> io::Result<()> {
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(_)
+            | Component::RootDir
+            | Component::CurDir
+            | Component::ParentDir => {
+                cur.push(comp);
+            }
+            Component::Normal(part) => {
+                cur.push(part);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            if !(is_os_root_symlink(&cur)
+                                && std::fs::metadata(&cur).is_ok_and(|m| m.is_dir()))
+                            {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::PermissionDenied,
+                                    format!("Refusing symlink ancestor path: {:?}", cur),
+                                ));
+                            }
+                        } else if !meta.file_type().is_dir() && cur != path {
+                            return Err(io::Error::new(
+                                io::ErrorKind::AlreadyExists,
+                                format!("Ancestor path is not a directory: {:?}", cur),
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Rejects `parent` or any ancestor component of `parent` if it is a symbolic link,
+/// permitting OS root symlinks on macOS (`/tmp`, `/var`, `/etc`, `std::env::temp_dir()`) and `"."`.
 #[allow(dead_code)]
 pub(crate) fn reject_symlink_parent(parent: &Path) -> io::Result<()> {
-    if parent != Path::new(".") && !is_os_root_symlink(parent) {
-        reject_symlink_path(parent)?;
+    if parent != Path::new(".") {
+        reject_symlink_ancestors_chain(parent)?;
     }
     Ok(())
 }
@@ -226,6 +295,8 @@ pub(crate) fn ensure_non_symlink_dir(dir: &Path) -> io::Result<()> {
     if dir.as_os_str().is_empty() || dir == Path::new(".") {
         return Ok(());
     }
+
+    reject_symlink_ancestors_chain(dir)?;
 
     match std::fs::symlink_metadata(dir) {
         Ok(meta) => {
@@ -638,13 +709,18 @@ mod tests {
     #[test]
     fn test_run_command_with_timeout_kills_hung_child() {
         let mut cmd = Command::new("sh");
-        cmd.arg("-c").arg("sleep 2");
+        cmd.arg("-c").arg("sleep 10");
         let start = Instant::now();
         let err = run_command_with_timeout("test sleep", &mut cmd, Duration::from_millis(100))
             .expect_err("hung child must time out");
         assert!(err.contains("timed out"), "unexpected error: {}", err);
         assert!(
-            start.elapsed() < Duration::from_millis(800),
+            !err.contains("after 0 seconds") && err.contains("0.10 seconds"),
+            "sub-second timeout must format fractional seconds, not 0 seconds: {}",
+            err
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
             "timeout took too long (blocked on grandchild pipe?): {:?}",
             start.elapsed()
         );
@@ -657,6 +733,18 @@ mod tests {
         assert!(output.status.success());
         assert_eq!(output.stdout, b"out_ok");
         assert_eq!(output.stderr, b"err_ok");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_run_command_with_timeout_caps_large_output_without_deadlock() {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg("dd if=/dev/zero bs=65536 count=80 2>/dev/null");
+        let output = run_command_with_timeout("test noisy child", &mut cmd, Duration::from_secs(5))
+            .expect("large output child must drain cleanly without deadlock");
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), MAX_COMMAND_OUTPUT_BYTES);
     }
 
     #[cfg(unix)]
@@ -727,5 +815,65 @@ mod tests {
         );
         write_bytes_local_safe(&ro_file, b"v2").unwrap();
         assert_eq!(std::fs::read(&ro_file).unwrap(), b"v2");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_ensure_non_symlink_dir_rejects_symlink_grandparent_with_existing_child() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let real_a = temp.path().join("real_a");
+        let existing_b = real_a.join("existing_b");
+        std::fs::create_dir_all(&existing_b).unwrap();
+
+        let link_a = temp.path().join("link_a");
+        symlink(&real_a, &link_a).unwrap();
+
+        // Existing child under symlinked grandparent must be rejected
+        assert_eq!(
+            ensure_non_symlink_dir(&link_a.join("existing_b"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        // New child under existing child of symlinked grandparent must be rejected
+        assert_eq!(
+            ensure_non_symlink_dir(&link_a.join("existing_b").join("new_c"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_write_bytes_local_safe_rejects_symlink_grandparent() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let real_a = temp.path().join("real_a");
+        let existing_b = real_a.join("existing_b");
+        std::fs::create_dir_all(&existing_b).unwrap();
+
+        let link_a = temp.path().join("link_a");
+        symlink(&real_a, &link_a).unwrap();
+
+        let err = write_bytes_local_safe(&link_a.join("existing_b").join("out.kfx"), b"data")
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!existing_b.join("out.kfx").exists());
+    }
+
+    #[test]
+    fn test_reject_symlink_ancestors_chain_rejects_non_dir_ancestor() {
+        let temp = tempfile::tempdir().unwrap();
+        let file_ancestor = temp.path().join("not_a_dir");
+        std::fs::write(&file_ancestor, b"file").unwrap();
+
+        let err = reject_symlink_ancestors_chain(&file_ancestor.join("child").join("out.kfx"))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(reject_symlink_ancestors_chain(Path::new(".")).is_ok());
     }
 }

@@ -458,6 +458,7 @@ impl EpubReader {
             }
 
             let mut total_uncompressed: u64 = 0;
+            let mut total_compressed: u64 = 0;
             for i in 0..num_files {
                 let entry = archive.by_index_raw(i)?;
                 let entry_name = entry
@@ -489,6 +490,7 @@ impl EpubReader {
                     }
                 }
 
+                total_compressed = total_compressed.saturating_add(compressed);
                 total_uncompressed = total_uncompressed.checked_add(size).ok_or_else(|| {
                     EpubError::Security("Total uncompressed size overflows u64 limit".to_string())
                 })?;
@@ -497,6 +499,21 @@ impl EpubReader {
                         "Total uncompressed size ({} bytes) exceeds {} byte limit",
                         total_uncompressed, max_total_bytes
                     )));
+                }
+                if total_uncompressed > archive::MIN_AGGREGATE_RATIO_CHECK_BYTES {
+                    if total_compressed == 0 {
+                        return Err(EpubError::Security(format!(
+                            "Total uncompressed size ({} bytes) exceeds 1 MiB with zero compressed size",
+                            total_uncompressed
+                        )));
+                    }
+                    let total_ratio = (total_uncompressed as f64) / (total_compressed as f64);
+                    if total_ratio > MAX_COMPRESSION_RATIO {
+                        return Err(EpubError::Security(format!(
+                            "Aggregate archive compression ratio {:.1}:1 exceeds {:.1}:1 limit",
+                            total_ratio, MAX_COMPRESSION_RATIO
+                        )));
+                    }
                 }
             }
         }
@@ -563,7 +580,7 @@ impl EpubReader {
             href_to_id.insert(decoded_clean_href, item.id.clone());
             href_to_id.insert(item.id.clone(), item.id.clone());
 
-            if item.media_type.starts_with("image/") || item.media_type.starts_with("font/") {
+            if crate::ir::ResourceAsset::is_supported_raster_mime(&item.media_type) {
                 let full_path = Self::resolve_zip_path(&opf_dir, &item.href);
                 if let Ok(mut entry) = archive::open_zip_entry(archive, &full_path) {
                     match archive::read_entry_bytes(&mut entry, MAX_EPUB_FILE_SIZE, &mut budget) {
@@ -3202,5 +3219,184 @@ mod tests {
             "unlinked.xhtml fallback must retain manifest CSS: {:?}",
             s2
         );
+    }
+
+    #[test]
+    fn test_sub_1mib_multi_entry_zip_bomb_rejected() {
+        use std::io::Cursor;
+        use zip::CompressionMethod;
+        use zip::write::{SimpleFileOptions, ZipWriter};
+
+        // Helper to build a valid minimal EPUB plus N deflated bomb chapters
+        let build_bomb_epub = |count: usize, entry_size: usize| -> Vec<u8> {
+            let mut buf = Cursor::new(Vec::new());
+            let mut zip = ZipWriter::new(&mut buf);
+            let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            let deflated =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+            zip.start_file("META-INF/container.xml", stored).unwrap();
+            std::io::Write::write_all(
+                &mut zip,
+                br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#,
+            )
+            .unwrap();
+
+            let mut manifest = String::new();
+            let mut spine = String::new();
+            for i in 0..count {
+                manifest.push_str(&format!(
+                    "    <item id=\"c{}\" href=\"Text/c{}.xhtml\" media-type=\"application/xhtml+xml\"/>\n",
+                    i, i
+                ));
+                spine.push_str(&format!("    <itemref idref=\"c{}\"/>\n", i));
+            }
+            let opf = format!(
+                r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Bomb</dc:title></metadata>
+  <manifest>
+{}  </manifest>
+  <spine>
+{}  </spine>
+</package>"#,
+                manifest, spine
+            );
+            zip.start_file("OEBPS/content.opf", stored).unwrap();
+            std::io::Write::write_all(&mut zip, opf.as_bytes()).unwrap();
+
+            let payload = vec![b'A'; entry_size];
+            for i in 0..count {
+                zip.start_file(format!("OEBPS/Text/c{}.xhtml", i), deflated)
+                    .unwrap();
+                std::io::Write::write_all(&mut zip, &payload).unwrap();
+            }
+            zip.finish().unwrap();
+            buf.into_inner()
+        };
+
+        // Case A: 20 entries x 512 KiB (<= 1 MiB per entry, > 64 KiB per entry)
+        let raw_512k = build_bomb_epub(20, 512 * 1024);
+        let mut arch_prescan = ZipArchive::new(Cursor::new(&raw_512k)).unwrap();
+        assert!(matches!(
+            EpubReader::read_from_archive_with_limit(
+                &mut arch_prescan,
+                MAX_EPUB_UNCOMPRESSED_TOTAL,
+                false
+            ),
+            Err(EpubError::Security(_))
+        ));
+        let mut arch_stream = ZipArchive::new(Cursor::new(&raw_512k)).unwrap();
+        assert!(matches!(
+            EpubReader::read_from_archive_with_limit(
+                &mut arch_stream,
+                MAX_EPUB_UNCOMPRESSED_TOTAL,
+                true
+            ),
+            Err(EpubError::Security(_))
+        ));
+
+        // Case B: 25 entries x 56 KiB (<= 64 KiB per entry, aggregate > 1 MiB at >100:1)
+        let raw_56k = build_bomb_epub(25, 56 * 1024);
+        let mut arch_agg_prescan = ZipArchive::new(Cursor::new(&raw_56k)).unwrap();
+        assert!(matches!(
+            EpubReader::read_from_archive_with_limit(
+                &mut arch_agg_prescan,
+                MAX_EPUB_UNCOMPRESSED_TOTAL,
+                false
+            ),
+            Err(EpubError::Security(_))
+        ));
+        let mut arch_agg_stream = ZipArchive::new(Cursor::new(&raw_56k)).unwrap();
+        assert!(matches!(
+            EpubReader::read_from_archive_with_limit(
+                &mut arch_agg_stream,
+                MAX_EPUB_UNCOMPRESSED_TOTAL,
+                true
+            ),
+            Err(EpubError::Security(_))
+        ));
+    }
+
+    #[test]
+    fn test_unused_font_and_svg_not_loaded_into_resources() {
+        use std::io::Cursor;
+        use zip::write::{SimpleFileOptions, ZipWriter};
+
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut buf);
+            let opts = SimpleFileOptions::default();
+
+            zip.start_file("META-INF/container.xml", opts).unwrap();
+            std::io::Write::write_all(
+                &mut zip,
+                br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#,
+            )
+            .unwrap();
+
+            zip.start_file("OEBPS/content.opf", opts).unwrap();
+            std::io::Write::write_all(
+                &mut zip,
+                br#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Asset Filter</dc:title></metadata>
+  <manifest>
+    <item id="ch1" href="Text/ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="font1" href="Fonts/book.ttf" media-type="font/ttf"/>
+    <item id="svg1" href="Images/vector.svg" media-type="image/svg+xml"/>
+    <item id="img1" href="Images/cover.jpg" media-type="image/jpeg"/>
+  </manifest>
+  <spine><itemref idref="ch1"/></spine>
+</package>"#,
+            )
+            .unwrap();
+
+            zip.start_file("OEBPS/Fonts/book.ttf", opts).unwrap();
+            std::io::Write::write_all(&mut zip, &[0u8; 64]).unwrap();
+
+            zip.start_file("OEBPS/Images/vector.svg", opts).unwrap();
+            std::io::Write::write_all(&mut zip, b"<svg xmlns='http://www.w3.org/2000/svg'/>")
+                .unwrap();
+
+            zip.start_file("OEBPS/Images/cover.jpg", opts).unwrap();
+            std::io::Write::write_all(&mut zip, &[0xFF, 0xD8, 0xFF, 0xD9]).unwrap();
+
+            zip.start_file("OEBPS/Text/ch1.xhtml", opts).unwrap();
+            std::io::Write::write_all(
+                &mut zip,
+                br#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
+  <p>Hello</p>
+  <img src="../Images/cover.jpg" alt="cover"/>
+  <img src="../Images/vector.svg" alt="vec"/>
+</body></html>"#,
+            )
+            .unwrap();
+            zip.finish().unwrap();
+        }
+
+        let mut archive = ZipArchive::new(Cursor::new(buf.into_inner())).unwrap();
+        let book = EpubReader::read_from_archive_with_limit(
+            &mut archive,
+            MAX_EPUB_UNCOMPRESSED_TOTAL,
+            false,
+        )
+        .expect("Valid EPUB must parse cleanly");
+
+        assert_eq!(book.resources.len(), 1);
+        assert!(book.resources.contains_key("img1"));
+        assert!(!book.resources.contains_key("font1"));
+        assert!(!book.resources.contains_key("svg1"));
+        assert_eq!(book.sections.len(), 1);
     }
 }
