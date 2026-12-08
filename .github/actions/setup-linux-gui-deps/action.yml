@@ -6,8 +6,9 @@ runs:
     - name: Install Linux system dependencies (required for GPUI compilation)
       shell: bash
       run: |
-        sudo apt-get update
+        sudo apt-get update -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=3
         sudo apt-get install -y --no-install-recommends \
+          -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=3 \
           pkg-config \
           libasound2-dev \
           libxkbcommon-dev \
