@@ -184,6 +184,34 @@ pub const ENGLISH_STOPWORDS: &[&str] = &[
     "yourselves",
 ];
 
+/// High-frequency A1/A2 English base lemmas intentionally absent from (or unglossed in)
+/// `wordwise_dict.bin`. Checked only when `VOCAB_MAP` misses so `VOCAB_MAP` entries are never masked.
+pub const COMMON_ENGLISH_LEMMAS: &[&str] = &[
+    "angry", "apply", "ask", "back", "bit", "box", "break", "bring", "build", "busy", "buy",
+    "call", "car", "care", "carry", "change", "clean", "close", "come", "cook", "copy", "cross",
+    "cry", "cut", "dance", "dirty", "do", "drink", "drive", "dry", "easy", "eat", "end", "fade",
+    "fall", "feel", "fill", "final", "find", "fly", "follow", "fry", "funny", "get", "give", "go",
+    "happy", "hat", "hear", "heavy", "help", "hit", "hold", "hop", "hope", "hurry", "jump", "keep",
+    "kick", "kill", "know", "lack", "laugh", "learn", "leave", "lie", "like", "live", "lock",
+    "look", "lose", "love", "lucky", "make", "marry", "meet", "move", "need", "open", "pack",
+    "pass", "pay", "phone", "pick", "play", "point", "pole", "pretty", "pull", "push", "put",
+    "read", "ready", "reply", "ride", "rock", "roll", "rope", "run", "sack", "say", "see", "seem",
+    "sell", "send", "set", "show", "sing", "sit", "sleep", "smile", "son", "stand", "start",
+    "stay", "step", "stop", "study", "supply", "swim", "take", "talk", "teach", "tell", "think",
+    "try", "turn", "ugly", "use", "wait", "walk", "want", "wash", "wear", "win", "work", "worry",
+    "write",
+];
+
+/// Short ambiguous acronyms present in `wordwise_dict.bin` (or common tech acronyms)
+/// that must only match when written in all-uppercase (e.g., `"LED"`, `"LED's"`, `"APR"`).
+pub const CASE_SENSITIVE_ACRONYMS: &[&str] = &[
+    "abc", "abs", "api", "apr", "asap", "atm", "bbc", "bbq", "ceo", "cfo", "cli", "cpu", "cto",
+    "diy", "dna", "dns", "dvd", "faq", "fbi", "fyi", "gdp", "gnp", "gps", "gpu", "gui", "hiv",
+    "html", "http", "ibm", "icu", "ide", "ios", "irs", "isp", "json", "lan", "lcd", "led", "mba",
+    "mph", "nasa", "nato", "pdf", "phd", "psi", "rna", "rom", "rpm", "sdk", "sim", "sms", "sql",
+    "ssh", "ssl", "tls", "url", "usa", "usb", "vhs", "vip", "vpn", "xml",
+];
+
 pub const BUILTIN_VOCABULARY: &[(&str, u8, u32)] = &[
     // Difficulty 1 (GRE / CEFR C2 Rare & Arcane - shown at lowest slider 'Fewer Hints')
     ("abstruse", 1, 8435),
@@ -204,11 +232,8 @@ pub const BUILTIN_VOCABULARY: &[(&str, u8, u32)] = &[
     ("caterwaul", 1, 7989),
     ("chicanery", 1, 15772),
     ("chimerical", 1, 100161),
-    ("clamber", 1, 36016),
-    ("coachman", 1, 26549),
     ("coalesce", 1, 29181),
     ("cogent", 1, 14904),
-    ("colossal", 1, 13955),
     ("commensurate", 1, 42620),
     ("consecrate", 1, 19445),
     ("credulous", 1, 7696),
@@ -263,7 +288,6 @@ pub const BUILTIN_VOCABULARY: &[(&str, u8, u32)] = &[
     ("grandiloquent", 1, 15173),
     ("hackneyed", 1, 10508),
     ("halcyon", 1, 27242),
-    ("hazy", 1, 40077),
     ("headlong", 1, 19647),
     ("hebdomadal", 1, 105139),
     ("hedonist", 1, 42864),
@@ -281,7 +305,6 @@ pub const BUILTIN_VOCABULARY: &[(&str, u8, u32)] = &[
     ("inchoate", 1, 10617),
     ("incontrovertible", 1, 30395),
     ("incredulous", 1, 32470),
-    ("indistinct", 1, 2931),
     ("ingenuous", 1, 14362),
     ("inimical", 1, 2200),
     ("innovate", 1, 37825),
@@ -302,7 +325,6 @@ pub const BUILTIN_VOCABULARY: &[(&str, u8, u32)] = &[
     ("maverick", 1, 36779),
     ("mendacious", 1, 35829),
     ("misanthrope", 1, 29802),
-    ("mischievous", 1, 4629),
     ("munificent", 1, 36539),
     ("nadir", 1, 63630),
     ("nascent", 1, 64537),
@@ -312,7 +334,6 @@ pub const BUILTIN_VOCABULARY: &[(&str, u8, u32)] = &[
     ("obfuscate", 1, 56385),
     ("obstreperous", 1, 49459),
     ("oleaginous", 1, 104218),
-    ("outlandish", 1, 48083),
     ("palliate", 1, 64223),
     ("panacea", 1, 65938),
     ("parsimonious", 1, 73758),
@@ -345,7 +366,6 @@ pub const BUILTIN_VOCABULARY: &[(&str, u8, u32)] = &[
     ("remonstrate", 1, 49647),
     ("reprobate", 1, 72853),
     ("repudiate", 1, 66867),
-    ("ruinous", 4, 69462),
     ("sagacious", 1, 68514),
     ("salubrious", 1, 73480),
     ("sangfroid", 1, 49391),
@@ -353,17 +373,14 @@ pub const BUILTIN_VOCABULARY: &[(&str, u8, u32)] = &[
     ("sedulous", 1, 92194),
     ("serendipity", 1, 51902),
     ("sesquipedalian", 1, 99005),
-    ("somber", 1, 49100),
     ("somnolent", 1, 44960),
     ("sophistry", 1, 73679),
     ("soporific", 1, 70259),
     ("specious", 1, 45824),
-    ("sphinx", 1, 58703),
     ("stymie", 1, 54338),
     ("subjugate", 1, 51513),
     ("supplant", 1, 54586),
     ("surfeit", 1, 72817),
-    ("swig", 1, 69402),
     ("sycophant", 1, 57820),
     ("tangential", 1, 77073),
     ("timorous", 1, 78170),
@@ -375,8 +392,6 @@ pub const BUILTIN_VOCABULARY: &[(&str, u8, u32)] = &[
     ("umbrage", 1, 64401),
     ("unctuous", 1, 58508),
     ("underlie", 1, 74260),
-    ("undoubted", 1, 73317),
-    ("unease", 1, 57849),
     ("upbraid", 1, 59072),
     ("vacillate", 1, 52206),
     ("variegated", 1, 45701),
@@ -389,7 +404,6 @@ pub const BUILTIN_VOCABULARY: &[(&str, u8, u32)] = &[
     ("vociferous", 1, 71268),
     ("voluble", 1, 57348),
     ("winsome", 1, 43950),
-    ("wry", 5, 51965),
     ("xenophobia", 1, 76471),
     ("zealot", 1, 60529),
     ("zeitgeist", 1, 59724),
@@ -621,7 +635,6 @@ pub const BUILTIN_VOCABULARY: &[(&str, u8, u32)] = &[
     ("impartial", 3, 30009),
     ("implicit", 3, 9022),
     ("inadvertent", 3, 17579),
-    ("incapable", 5, 37554),
     ("indigenous", 3, 5574),
     ("inept", 3, 31343),
     ("inert", 3, 15858),
@@ -631,8 +644,6 @@ pub const BUILTIN_VOCABULARY: &[(&str, u8, u32)] = &[
     ("lament", 3, 23604),
     ("latent", 3, 13423),
     ("lethargic", 3, 541),
-    ("lever", 5, 4712),
-    ("mansion", 5, 9074),
     ("negligent", 3, 72001),
     ("nocturnal", 3, 57714),
     ("noxious", 3, 56506),
@@ -658,8 +669,6 @@ pub const BUILTIN_VOCABULARY: &[(&str, u8, u32)] = &[
     ("scarcely", 3, 55533),
     ("scrutinize", 3, 55161),
     ("servile", 3, 58840),
-    ("shiver", 5, 65814),
-    ("splendid", 5, 54385),
     ("substantiate", 3, 77572),
     // Difficulty 4 (Intermediate CEFR B2 Vocabulary)
     ("abundant", 4, 6756),
@@ -760,6 +769,7 @@ pub const BUILTIN_VOCABULARY: &[(&str, u8, u32)] = &[
     ("reluctant", 4, 55426),
     ("rigid", 4, 47949),
     ("robust", 4, 63202),
+    ("ruinous", 4, 69462),
     ("skepticism", 4, 51891),
     ("stoic", 4, 72645),
     ("subsequent", 4, 65215),
@@ -793,7 +803,10 @@ pub const BUILTIN_VOCABULARY: &[(&str, u8, u32)] = &[
     ("hostile", 5, 14994),
     ("housewife", 5, 7958),
     ("immense", 5, 7997),
+    ("incapable", 5, 37554),
     ("intense", 5, 22987),
+    ("lever", 5, 4712),
+    ("mansion", 5, 9074),
     ("persist", 5, 61561),
     ("provoke", 5, 69473),
     ("prudent", 5, 53379),
@@ -802,8 +815,10 @@ pub const BUILTIN_VOCABULARY: &[(&str, u8, u32)] = &[
     ("resemble", 5, 48774),
     ("restrain", 5, 62551),
     ("rhetoric", 5, 72759),
+    ("shiver", 5, 65814),
     ("sincere", 5, 52396),
     ("solitary", 5, 50799),
+    ("splendid", 5, 54385),
     ("tolerate", 5, 63145),
     ("trigger", 5, 60422),
     ("undermine", 5, 63315),
@@ -813,12 +828,66 @@ pub const BUILTIN_VOCABULARY: &[(&str, u8, u32)] = &[
     ("vital", 5, 46110),
     ("vivid", 5, 45015),
     ("volatile", 5, 62706),
+    ("wry", 5, 51965),
 ];
 
 static WORDWISE_DICT_BYTES: &[u8] = include_bytes!("wordwise_dict.bin");
 
 static STOPWORDS_SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+static COMMON_LEMMAS_SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+static ACRONYMS_SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
 static VOCAB_MAP: OnceLock<HashMap<&'static str, (u8, u32)>> = OnceLock::new();
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StemOutcome {
+    Found((u8, u32)),
+    CommonStop,
+    Miss,
+}
+
+fn is_all_upper(s: &str) -> bool {
+    let mut has_alpha = false;
+    for c in s.chars() {
+        if c.is_alphabetic() {
+            has_alpha = true;
+            if !c.is_ascii_uppercase() {
+                return false;
+            }
+        }
+    }
+    has_alpha
+}
+
+fn is_title_case(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_uppercase() && chars.any(|c| c.is_lowercase())
+}
+
+fn is_ascii_vowel(b: u8) -> bool {
+    matches!(b, b'a' | b'e' | b'i' | b'o' | b'u')
+}
+
+/// Returns `true` when `s` ends in a single ASCII vowel (`a,e,i,o,u`) followed by
+/// a single ASCII consonant excluding `w, x, y` (preceded by a non-vowel or start of string).
+fn ends_in_single_vowel_consonant(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    if len < 2 {
+        return false;
+    }
+    let last = bytes[len - 1];
+    let prev = bytes[len - 2];
+    if !last.is_ascii_alphabetic() || is_ascii_vowel(last) || matches!(last, b'w' | b'x' | b'y') {
+        return false;
+    }
+    if !is_ascii_vowel(prev) {
+        return false;
+    }
+    len == 2 || !is_ascii_vowel(bytes[len - 3])
+}
 
 /// Parses a `WWK1` binary dataset slice into a map of `lemma -> (difficulty, sense_id)`.
 fn parse_wwk1_entries_from_bytes(bytes: &[u8]) -> HashMap<&str, (u8, u32)> {
@@ -884,6 +953,8 @@ pub struct LemmaDictionary;
 impl LemmaDictionary {
     pub fn new() -> Self {
         STOPWORDS_SET.get_or_init(|| ENGLISH_STOPWORDS.iter().copied().collect());
+        COMMON_LEMMAS_SET.get_or_init(|| COMMON_ENGLISH_LEMMAS.iter().copied().collect());
+        ACRONYMS_SET.get_or_init(|| CASE_SENSITIVE_ACRONYMS.iter().copied().collect());
         VOCAB_MAP.get_or_init(parse_builtin_and_ground_truth_vocab);
         Self
     }
@@ -899,130 +970,249 @@ impl LemmaDictionary {
         self.len() == 0
     }
 
-    /// Looks up a word candidate in the dictionary.
-    /// Normalizes punctuation and attempts standard English suffix stemming.
-    pub fn lookup(&self, word: &str, min_word_len: usize) -> Option<(u8, u32)> {
+    /// Looks up a word candidate with sentence-position context.
+    ///
+    /// - Enforces all-uppercase matching for ambiguous acronyms (`CASE_SENSITIVE_ACRONYMS`).
+    /// - Suppresses mid-sentence Title-Case proper nouns (`!at_sentence_start && is_title_case`).
+    /// - Never lets `COMMON_ENGLISH_LEMMAS` mask entries present in `VOCAB_MAP`.
+    /// - Applies suffix-specific English orthography stemming rules with `CommonStop` short-circuiting.
+    pub fn lookup_with_context(
+        &self,
+        word: &str,
+        min_word_len: usize,
+        at_sentence_start: bool,
+    ) -> Option<(u8, u32)> {
         let stopwords = STOPWORDS_SET.get_or_init(|| ENGLISH_STOPWORDS.iter().copied().collect());
+        let common_lemmas =
+            COMMON_LEMMAS_SET.get_or_init(|| COMMON_ENGLISH_LEMMAS.iter().copied().collect());
+        let acronyms =
+            ACRONYMS_SET.get_or_init(|| CASE_SENSITIVE_ACRONYMS.iter().copied().collect());
         let vocab = VOCAB_MAP.get_or_init(parse_builtin_and_ground_truth_vocab);
 
-        let mut clean = word
-            .trim()
-            .trim_matches(
-                &[
-                    '\'', '’', '"', '“', '”', '`', ',', '.', ';', ':', '!', '?', '-',
-                ][..],
-            )
-            .to_lowercase();
+        let raw_trimmed = word.trim().trim_matches(
+            &[
+                '\'', '’', '"', '“', '”', '`', ',', '.', ';', ':', '!', '?', '-',
+            ][..],
+        );
+        let raw_base = raw_trimmed
+            .strip_suffix("'s")
+            .or_else(|| raw_trimmed.strip_suffix("’s"))
+            .or_else(|| raw_trimmed.strip_suffix("'S"))
+            .or_else(|| raw_trimmed.strip_suffix("’S"))
+            .unwrap_or(raw_trimmed);
+
+        let is_upper = is_all_upper(raw_base);
+        let title_case = is_title_case(raw_base);
+
+        let mut clean = raw_base.to_lowercase();
         if clean.contains('’') {
             clean = clean.replace('’', "'");
-        }
-        if let Some(stripped) = clean.strip_suffix("'s") {
-            clean = stripped.to_string();
         }
 
         if clean.len() < min_word_len || stopwords.contains(clean.as_str()) {
             return None;
         }
 
-        // Direct lookup
+        if acronyms.contains(clean.as_str()) && !is_upper {
+            return None;
+        }
+
+        if !at_sentence_start && title_case {
+            return None;
+        }
+
+        // Direct lookup (VOCAB_MAP always takes precedence over COMMON_ENGLISH_LEMMAS)
         if let Some(&res) = vocab.get(clean.as_str()) {
             return Some(res);
         }
+        if common_lemmas.contains(clean.as_str()) {
+            return None;
+        }
 
-        // Suffix stemming fallback (suffix-specific English orthography rules)
+        let probe_stem = |s: &str| -> StemOutcome {
+            if s.len() >= min_word_len
+                && let Some(&res) = vocab.get(s)
+            {
+                return StemOutcome::Found(res);
+            }
+            if common_lemmas.contains(s) || stopwords.contains(s) {
+                return StemOutcome::CommonStop;
+            }
+            StemOutcome::Miss
+        };
+
+        // 1. -ies -> -y
         if let Some(stem) = clean.strip_suffix("ies")
             && stem.len() >= 2
         {
-            let with_y = format!("{}y", stem);
-            if with_y.len() >= min_word_len
-                && let Some(&res) = vocab.get(with_y.as_str())
-            {
-                return Some(res);
+            let with_y = format!("{stem}y");
+            match probe_stem(&with_y) {
+                StemOutcome::Found(res) => return Some(res),
+                StemOutcome::CommonStop => return None,
+                StemOutcome::Miss => {}
             }
         }
 
+        // 2. -es (sibilant / -o vs non-sibilant +e) and bare -s
         if let Some(stem) = clean.strip_suffix("es") {
-            // Check bare stem first ("boxes" -> "box", "passes" -> "pass", "crosses" -> "cross").
-            if stem.len() >= min_word_len
-                && let Some(&res) = vocab.get(stem)
-            {
-                return Some(res);
+            let is_sibilant_or_o = stem.ends_with("ss")
+                || stem.ends_with("sh")
+                || stem.ends_with("ch")
+                || stem.ends_with('x')
+                || stem.ends_with('z')
+                || stem.ends_with('o');
+            if is_sibilant_or_o {
+                return match probe_stem(stem) {
+                    StemOutcome::Found(res) => Some(res),
+                    StemOutcome::CommonStop | StemOutcome::Miss => None,
+                };
             }
-            // Only try +e when the stem does not end in a sibilant that takes -es directly.
-            // Crucially, do NOT fall through to the bare "s" rule on -es words (e.g. "passes" -> "passe").
-            if !stem.ends_with("ss")
-                && !stem.ends_with("sh")
-                && !stem.ends_with("ch")
-                && !stem.ends_with('x')
-                && !stem.ends_with('z')
-            {
-                let with_e = format!("{}e", stem);
-                if with_e.len() >= min_word_len
-                    && let Some(&res) = vocab.get(with_e.as_str())
-                {
-                    return Some(res);
-                }
-            }
+            let with_e = format!("{stem}e");
+            return match probe_stem(&with_e) {
+                StemOutcome::Found(res) => Some(res),
+                StemOutcome::CommonStop | StemOutcome::Miss => None,
+            };
         } else if let Some(stem) = clean.strip_suffix('s') {
-            // For bare -s plurals/verbs, check ONLY the bare stem; never try +e ("hats" != "hate")
-            // and never undouble consonants ("glass" != "glas").
-            if stem.len() >= min_word_len
-                && let Some(&res) = vocab.get(stem)
-            {
-                return Some(res);
+            return match probe_stem(stem) {
+                StemOutcome::Found(res) => Some(res),
+                StemOutcome::CommonStop | StemOutcome::Miss => None,
+            };
+        }
+
+        // 3. -ied -> -y
+        if let Some(stem) = clean.strip_suffix("ied")
+            && stem.len() >= 2
+        {
+            let with_y = format!("{stem}y");
+            match probe_stem(&with_y) {
+                StemOutcome::Found(res) => return Some(res),
+                StemOutcome::CommonStop => return None,
+                StemOutcome::Miss => {}
             }
         }
 
-        for suffix in &["ed", "ing", "ly"] {
+        // 4. -ed and -ing
+        for (suffix, is_ing) in [("ed", false), ("ing", true)] {
             if let Some(stem) = clean.strip_suffix(suffix) {
-                // -ying -> -ie for -ing ("lying" -> "lie", not "lye")
-                if *suffix == "ing"
+                // (a) -ying -> -ie ("lying" -> "lie")
+                if is_ing
                     && let Some(y_base) = stem.strip_suffix('y')
                     && !y_base.is_empty()
                 {
-                    let with_ie = format!("{}ie", y_base);
-                    if with_ie.len() >= min_word_len
-                        && let Some(&res) = vocab.get(with_ie.as_str())
-                    {
-                        return Some(res);
+                    let with_ie = format!("{y_base}ie");
+                    match probe_stem(&with_ie) {
+                        StemOutcome::Found(res) => return Some(res),
+                        StemOutcome::CommonStop => return None,
+                        StemOutcome::Miss => {}
                     }
                 }
 
-                // Doubled consonant undoubling BEFORE bare stem / +e
-                // (e.g. "stepped" -> "step", "setting" -> "set", "compelled" -> "compel", "hopped" -> "hop")
+                // (b) -cked / -cking -> -c (only after probing full -ck stem)
+                if stem.ends_with("ck") {
+                    match probe_stem(stem) {
+                        StemOutcome::Found(res) => return Some(res),
+                        StemOutcome::CommonStop => return None,
+                        StemOutcome::Miss => {}
+                    }
+                    if stem.len() >= 4
+                        && let Some(c_stem) = stem.strip_suffix('k')
+                    {
+                        match probe_stem(c_stem) {
+                            StemOutcome::Found(res) => return Some(res),
+                            StemOutcome::CommonStop => return None,
+                            StemOutcome::Miss => {}
+                        }
+                    }
+                }
+
+                // (c) Doubled-consonant undoubling ("compelled" -> "compel", "setting" -> "set")
                 let bytes = stem.as_bytes();
                 if bytes.len() > 2 {
                     let last = bytes[bytes.len() - 1];
                     if last.is_ascii_alphabetic() && last == bytes[bytes.len() - 2] {
                         let single = &stem[..bytes.len() - 1];
-                        if single.len() >= min_word_len
-                            && let Some(&res) = vocab.get(single)
-                        {
-                            return Some(res);
+                        match probe_stem(single) {
+                            StemOutcome::Found(res) => return Some(res),
+                            StemOutcome::CommonStop => return None,
+                            StemOutcome::Miss => {}
                         }
                     }
                 }
 
-                // Try with trailing 'e' (e.g. "ameliorating" -> "ameliorate", "roped" -> "rope")
-                let with_e = format!("{}e", stem);
-                if with_e.len() >= min_word_len
-                    && let Some(&res) = vocab.get(with_e.as_str())
-                {
-                    return Some(res);
+                // (d) Bare stem vs +e ordering with English CVC orthography guard
+                if ends_in_single_vowel_consonant(stem) {
+                    let with_e = format!("{stem}e");
+                    match probe_stem(&with_e) {
+                        StemOutcome::Found(res) => return Some(res),
+                        StemOutcome::CommonStop => return None,
+                        StemOutcome::Miss => {}
+                    }
+                    if stem.len() >= 4 {
+                        match probe_stem(stem) {
+                            StemOutcome::Found(res) => return Some(res),
+                            StemOutcome::CommonStop => return None,
+                            StemOutcome::Miss => {}
+                        }
+                    }
+                } else {
+                    if stem.len() >= 4 || (stem.len() >= 3 && stem.ends_with(['w', 'x', 'y'])) {
+                        match probe_stem(stem) {
+                            StemOutcome::Found(res) => return Some(res),
+                            StemOutcome::CommonStop => return None,
+                            StemOutcome::Miss => {}
+                        }
+                    }
+                    let with_e = format!("{stem}e");
+                    match probe_stem(&with_e) {
+                        StemOutcome::Found(res) => return Some(res),
+                        StemOutcome::CommonStop => return None,
+                        StemOutcome::Miss => {}
+                    }
                 }
+            }
+        }
 
-                // English Orthography Guard:
-                // Regular English verbs/adjectives with a short stem (<= 3 letters) ending in a single consonant
-                // NEVER take -ed, -ing, or -ly directly without doubling the consonant (e.g. hop -> hopped).
-                if stem.len() >= 4
-                    && let Some(&res) = vocab.get(stem)
-                {
-                    return Some(res);
+        // 5. -ily -> -y
+        if let Some(stem) = clean.strip_suffix("ily")
+            && stem.len() >= 2
+        {
+            let with_y = format!("{stem}y");
+            match probe_stem(&with_y) {
+                StemOutcome::Found(res) => return Some(res),
+                StemOutcome::CommonStop => return None,
+                StemOutcome::Miss => {}
+            }
+        } else if let Some(stem) = clean.strip_suffix("ly")
+            && stem.len() >= 4
+        {
+            // 6. Separate -ly (NO undoubling and NO generic +e)
+            return match probe_stem(stem) {
+                StemOutcome::Found(res) => Some(res),
+                StemOutcome::CommonStop | StemOutcome::Miss => None,
+            };
+        }
+
+        // 7. -ier / -iest -> -y
+        for suffix in ["ier", "iest"] {
+            if let Some(stem) = clean.strip_suffix(suffix)
+                && stem.len() >= 2
+            {
+                let with_y = format!("{stem}y");
+                match probe_stem(&with_y) {
+                    StemOutcome::Found(res) => return Some(res),
+                    StemOutcome::CommonStop => return None,
+                    StemOutcome::Miss => {}
                 }
             }
         }
 
         None
+    }
+
+    /// Looks up a word candidate in the dictionary assuming sentence-initial context.
+    /// Normalizes punctuation and attempts standard English suffix stemming.
+    pub fn lookup(&self, word: &str, min_word_len: usize) -> Option<(u8, u32)> {
+        self.lookup_with_context(word, min_word_len, true)
     }
 }
 
@@ -1289,28 +1479,13 @@ mod tests {
         // -ed/-ing doubled-consonant undoubling runs BEFORE +e ("stepped" -> "step", not "steppe")
         assert_eq!(
             dict.lookup("stepped", 3),
-            vocab
-                .get("stepped")
-                .or_else(|| vocab.get("step"))
-                .or_else(|| vocab.get("steppe"))
-                .or_else(|| vocab.get("stepp"))
-                .copied()
+            vocab.get("stepped").or_else(|| vocab.get("step")).copied()
         );
         if vocab.contains_key("step") {
             assert_eq!(dict.lookup("stepped", 3), vocab.get("step").copied());
         }
-        assert_eq!(
-            dict.lookup("setting", 3),
-            vocab
-                .get("setting")
-                .or_else(|| vocab.get("set"))
-                .or_else(|| vocab.get("sette"))
-                .or_else(|| vocab.get("sett"))
-                .copied()
-        );
-        if vocab.contains_key("set") {
-            assert_eq!(dict.lookup("setting", 3), vocab.get("set").copied());
-        }
+        // "set" is a common word absent from VOCAB_MAP; "setting" must return None and never match "sett"
+        assert_eq!(dict.lookup("setting", 3), None);
         assert_eq!(dict.lookup("compelled", 3), Some((3, 1286)));
         assert_eq!(
             dict.lookup("hopped", 3),
@@ -1320,11 +1495,7 @@ mod tests {
         // -ying -> -ie before +e ("lying" -> "lie", not "lye")
         assert_eq!(
             dict.lookup("lying", 3),
-            vocab
-                .get("lying")
-                .or_else(|| vocab.get("lie"))
-                .or_else(|| vocab.get("lye"))
-                .copied()
+            vocab.get("lying").or_else(|| vocab.get("lie")).copied()
         );
         if vocab.contains_key("lie") {
             assert_eq!(dict.lookup("lying", 3), vocab.get("lie").copied());
@@ -1335,6 +1506,189 @@ mod tests {
         assert_eq!(
             dict.lookup("roped", 3),
             vocab.get("roped").or_else(|| vocab.get("rope")).copied()
+        );
+    }
+
+    #[test]
+    fn test_stemming_false_positives_blocked_by_common_lemmas_and_rules() {
+        let dict = LemmaDictionary::new();
+        let vocab = VOCAB_MAP.get_or_init(parse_builtin_and_ground_truth_vocab);
+
+        assert_eq!(dict.lookup("married", 3), None); // never "marri"
+        assert_eq!(dict.lookup("paying", 3), None); // never "paye"
+        assert_eq!(dict.lookup("phones", 3), None); // never "phon"
+        // "pole" IS in WWK1 (Diff 5); non-sibilant -es must resolve to "pole", never "pol" (Diff 2)
+        assert_eq!(dict.lookup("poles", 3), vocab.get("pole").copied());
+        assert_eq!(dict.lookup("crossed", 3), None); // never "crosse"
+        assert_eq!(dict.lookup("setting", 3), None); // never "sett"
+        assert_eq!(dict.lookup("pointed", 3), None); // never "pointe"
+        assert_eq!(dict.lookup("putting", 3), None); // never "putt"
+        assert_eq!(dict.lookup("finally", 3), None); // never "finale"
+        assert_eq!(dict.lookup("supply", 3), None); // never "sup"
+    }
+
+    #[test]
+    fn test_new_inflection_rules_ied_ily_cked_cking_ier_iest() {
+        let dict = LemmaDictionary::new();
+        let vocab = VOCAB_MAP.get_or_init(parse_builtin_and_ground_truth_vocab);
+
+        // -ied -> -y
+        assert_eq!(dict.lookup("embodied", 3), vocab.get("embodied").copied());
+        assert_eq!(dict.lookup("envied", 3), vocab.get("envy").copied());
+        assert_eq!(dict.lookup("pitied", 3), vocab.get("pity").copied());
+
+        // -ily -> -y
+        assert_eq!(dict.lookup("stealthily", 3), vocab.get("stealthy").copied());
+        assert_eq!(dict.lookup("warily", 3), vocab.get("wary").copied());
+        assert_eq!(dict.lookup("happily", 3), None);
+
+        // -cked/-cking -> -c (never stripping -k off common -ck verbs like lacked/packed/picked)
+        assert_eq!(dict.lookup("frolicked", 3), vocab.get("frolic").copied());
+        assert_eq!(dict.lookup("frolicking", 3), vocab.get("frolic").copied());
+        assert_eq!(dict.lookup("mimicked", 3), vocab.get("mimic").copied());
+        assert_eq!(dict.lookup("picnicking", 3), vocab.get("picnic").copied());
+        assert_eq!(dict.lookup("rocked", 3), None);
+        assert_eq!(dict.lookup("lacked", 3), None); // never "lac"
+        assert_eq!(dict.lookup("packed", 3), None); // never "pac"
+        assert_eq!(dict.lookup("picked", 3), None); // never "pic"
+
+        // -ier / -iest -> -y
+        assert_eq!(dict.lookup("loftiest", 3), vocab.get("lofty").copied());
+        assert_eq!(dict.lookup("pettiest", 3), vocab.get("petty").copied());
+        assert_eq!(dict.lookup("easier", 3), None);
+        assert_eq!(dict.lookup("happiest", 3), None);
+    }
+
+    #[test]
+    fn test_vocab_map_not_masked_by_common_lemmas() {
+        let dict = LemmaDictionary::new();
+        let vocab = VOCAB_MAP.get_or_init(parse_builtin_and_ground_truth_vocab);
+
+        assert_eq!(dict.lookup("abstruse", 3), Some((1, 8435)));
+        assert_eq!(dict.lookup("ameliorate", 3), Some((1, 35386)));
+        assert_eq!(dict.lookup("compel", 3), Some((3, 1286)));
+        assert_eq!(dict.lookup("compelled", 3), Some((3, 1286)));
+        assert_eq!(dict.lookup("hop", 3), vocab.get("hop").copied());
+        assert_eq!(dict.lookup("hopped", 3), vocab.get("hop").copied());
+        assert_eq!(dict.lookup("rope", 3), vocab.get("rope").copied());
+        assert_eq!(dict.lookup("roped", 3), vocab.get("rope").copied());
+        assert_eq!(dict.lookup("pole", 3), vocab.get("pole").copied());
+        assert_eq!(dict.lookup("sack", 3), vocab.get("sack").copied());
+        assert_eq!(dict.lookup("scarcely", 3), Some((3, 55533)));
+        assert_eq!(dict.lookup("lying", 3), vocab.get("lie").copied());
+    }
+
+    #[test]
+    fn test_case_sensitive_acronyms() {
+        let dict = LemmaDictionary::new();
+        let vocab = VOCAB_MAP.get_or_init(parse_builtin_and_ground_truth_vocab);
+
+        assert_eq!(dict.lookup_with_context("led", 3, true), None);
+        assert_eq!(dict.lookup_with_context("Led", 3, true), None);
+        assert_eq!(dict.lookup_with_context("apr", 3, true), None);
+        assert_eq!(dict.lookup_with_context("atm", 3, true), None);
+
+        assert_eq!(
+            dict.lookup_with_context("LED", 3, false),
+            vocab.get("led").copied()
+        );
+        assert_eq!(
+            dict.lookup_with_context("LED's", 3, false),
+            vocab.get("led").copied()
+        );
+        assert_eq!(
+            dict.lookup_with_context("APR", 3, false),
+            vocab.get("apr").copied()
+        );
+        assert_eq!(
+            dict.lookup_with_context("ATM", 3, false),
+            vocab.get("atm").copied()
+        );
+    }
+
+    #[test]
+    fn test_proper_noun_mid_sentence_guard() {
+        let dict = LemmaDictionary::new();
+        let vocab = VOCAB_MAP.get_or_init(parse_builtin_and_ground_truth_vocab);
+
+        for name in ["Grace", "Victor", "Frank", "Cliff", "Wade", "Grace's"] {
+            assert_eq!(
+                dict.lookup_with_context(name, 3, false),
+                None,
+                "Mid-sentence Title-Case proper noun {name:?} must be suppressed"
+            );
+        }
+
+        // Lowercase common words and sentence-start capitalized tokens behave per dictionary
+        assert_eq!(
+            dict.lookup_with_context("grace", 3, false),
+            vocab.get("grace").copied()
+        );
+        assert_eq!(
+            dict.lookup_with_context("cliff", 3, false),
+            vocab.get("cliff").copied()
+        );
+        assert_eq!(
+            dict.lookup_with_context("Grace", 3, true),
+            vocab.get("grace").copied()
+        );
+    }
+
+    #[test]
+    fn test_builtin_vocabulary_calibration_and_wwk1_parity() {
+        let removed_diff1 = [
+            "clamber",
+            "coachman",
+            "colossal",
+            "hazy",
+            "indistinct",
+            "mischievous",
+            "outlandish",
+            "somber",
+            "sphinx",
+            "swig",
+            "undoubted",
+            "unease",
+        ];
+        for lemma in removed_diff1 {
+            assert!(
+                !BUILTIN_VOCABULARY.iter().any(|&(w, _, _)| w == lemma),
+                "{lemma:?} should be removed from BUILTIN_VOCABULARY so WWK1 supplies its calibrated difficulty"
+            );
+        }
+
+        // Verify WWK1 natural difficulties for removed overrides are > 1
+        let dict = LemmaDictionary::new();
+        for lemma in removed_diff1 {
+            let (diff, _) = dict.lookup(lemma, 3).expect("must exist in WWK1");
+            assert!(diff > 1, "{lemma:?} expected WWK1 diff > 1, got {diff}");
+        }
+    }
+
+    #[test]
+    fn test_cvc_orthography_and_min_word_len_boundaries() {
+        let dict = LemmaDictionary::new();
+        let vocab = VOCAB_MAP.get_or_init(parse_builtin_and_ground_truth_vocab);
+
+        // CVC orthography helper boundary checks ("mat" vs "it" vs VVC/VCC/w-x-y)
+        assert!(ends_in_single_vowel_consonant("mat"));
+        assert!(ends_in_single_vowel_consonant("it"));
+        assert!(ends_in_single_vowel_consonant("rop"));
+        assert!(!ends_in_single_vowel_consonant("wait"));
+        assert!(!ends_in_single_vowel_consonant("fast"));
+        assert!(!ends_in_single_vowel_consonant("fox"));
+        assert!(!ends_in_single_vowel_consonant("pay"));
+        assert!(!ends_in_single_vowel_consonant("a"));
+
+        // min_word_len = 3 boundary: 3-char words resolve if in VOCAB_MAP ("wry", "mat"),
+        // whereas 2-char words/stems ("it", "its") are always rejected.
+        assert_eq!(dict.lookup("it", 3), None);
+        assert_eq!(dict.lookup("its", 3), None);
+        assert_eq!(dict.lookup("wry", 3), Some((5, 51965)));
+        assert_eq!(dict.lookup("mat", 3), vocab.get("mat").copied());
+        assert_eq!(
+            dict.lookup("mats", 3),
+            vocab.get("mats").or_else(|| vocab.get("mat")).copied()
         );
     }
 }

@@ -279,20 +279,26 @@ Rather than relying on small heuristic word lists, `kfx-converter` bundles **52,
 - **Embedded Size**: Stored in a compact, binary-packed format (`WWK1`) occupying only **283.8 KB**.
 - **Zero Heap Allocations**: At initialization, static string slices reference read-only memory directly via `OnceLock`.
 
-### 8.2 Morphological Stemming Engine
-The `LemmaDictionary::lookup()` routine performs instant suffix stemming to recognize inflected forms:
-- Plurals (`-s`, `-es`)
-- Past tense / participles (`-ed`, doubled consonants like `compelled` $\rightarrow$ `compel`)
-- Present participles (`-ing`, trailing `e` restoration like `ameliorating` $\rightarrow$ `ameliorate`)
-- Adverbs (`-ly`)
-- Possessives and smart curly apostrophes (`'s`, `’s`)
+### 8.2 Context-Aware Morphological Stemming Engine
+The `LemmaDictionary::lookup_with_context()` routine (with `lookup()` delegating at `at_sentence_start = true`) normalizes tokens and applies guarded English suffix stemming:
+- **Case-Sensitive Acronym Gate (`CASE_SENSITIVE_ACRONYMS`)**: Ambiguous short acronyms present in `wordwise_dict.bin` (e.g., `led`, `apr`, `atm`, `abc`) match only when written in all-uppercase (`LED`, `LED's`, `APR`), preventing lowercase/title-case false positives.
+- **Mid-Sentence Proper Noun Guard**: Title-Case tokens appearing mid-sentence (`!at_sentence_start`) are suppressed (e.g., character names like `Grace`, `Victor`, `Frank`, `Cliff`, `Wade`) while remaining eligible at sentence boundaries.
+- **Common Lemma Stop-Bases (`COMMON_ENGLISH_LEMMAS` & `StemOutcome`)**: High-frequency A1/A2 base words absent from `wordwise_dict.bin` (e.g., `marry`, `pay`, `phone`, `cross`, `set`, `point`, `put`, `final`, `supply`) immediately short-circuit stemming via `StemOutcome::CommonStop` so inflected forms never fall through to rare homographs (`marri`, `paye`, `phon`, `crosse`, `sett`, `pointe`, `putt`, `finale`, `sup`). `VOCAB_MAP` entries are always checked before `COMMON_ENGLISH_LEMMAS` and are never masked.
+- **Suffix-Specific Orthography Rules**:
+  - Plurals / 3rd-person verbs (`-ies` $\rightarrow$ `-y`, sibilant/`-o` `-es` $\rightarrow$ bare stem, non-sibilant `-es` $\rightarrow$ `+e`, bare `-s` $\rightarrow$ bare stem only).
+  - Past tense & participles (`-ied` $\rightarrow$ `-y`, `-ying` $\rightarrow$ `-ie`, `-cked`/`-cking` $\rightarrow$ `-c`, doubled-consonant undoubling such as `compelled` $\rightarrow$ `compel`, and CVC-guarded `-ed`/`-ing` bare-stem vs `+e` ordering).
+  - Adverbs (`-ily` $\rightarrow$ `-y`, separate `-ly` without undoubling or `+e`).
+  - Comparatives / superlatives (`-ier` / `-iest` $\rightarrow$ `-y`).
+  - Possessives and smart curly apostrophes (`'s`, `’s`, `'S`, `’S`).
 
 ### 8.3 Anti-Cluttering Pacing Guards (`WordWisePacingConfig`)
-To prevent visual clutter on e-ink screens, `WordWisePacingConfig` enforces typographic pacing:
-- `max_difficulty_level: 3`: Default maximum difficulty level retained on Kindle's 1–5 slider scale (keeps tiers 1–3 by default, matching Medium / Default slider density).
-- `min_distance`: Minimum 20 characters between adjacent glosses.
-- `max_glosses_per_window`: Maximum 4 glosses per 800-character sliding window (~1 screen).
-- `max_total_glosses`: 10,000 gloss ceiling per volume.
+To support all 5 Kindle slider notches while keeping e-ink pages clean and legible, `WordWisePacingConfig` enforces multi-tier typographic pacing and tokenization rules:
+- `max_difficulty_level: 5`: Retains all 5 Kindle difficulty tiers (`1..=5`) in the `.kll` sidecar so client-side slider notches 1 through 5 ("Fewer Hints" to "More Hints") scale smoothly.
+- `max_glosses_per_window_by_tier: Some([2, 3, 5, 9, 14])` (`max_glosses_per_window: 14`, `window_size: 800`): Enforces cumulative per-tier caps in every 800-char UTF-16 reading window via an $O(k)$ two-pointer sweep (at most 2 Tier-1 glosses, 3 Tier-1..2, 5 Tier-1..3, 9 Tier-1..4, and 14 Tier-1..5 per page).
+- `min_distance: 20` & `min_word_gap: 6`: Requires at least 20 UTF-16 code units between consecutive gloss starts and at least 6 code units of breathing room between the end of one glossed word and the start of the next (when `min_distance > 0`).
+- `repeat_cooldown_chars: 15_000` & `max_occurrences_per_sense: Some(3)`: Prioritizes first occurrences (`occ_idx ASC`) over repetitions, enforces a 15,000-char cooldown before re-glossing the same `sense_id`, and caps each `sense_id` at 3 glosses per book.
+- `max_total_glosses: 25_000`: Retains 100% of harder difficulty tiers and uniformly samples any excess boundary tier across the full book span to prevent second-half book starvation.
+- `skip_headings: true` & Tokenization Hygiene: Skips `Block::Heading` gloss extraction while advancing exact UTF-16 PID offsets, splits ASCII double-hyphens (`--`) as hard separators, and probes hyphenated compounds (`deaf-mute`) whole before falling back to sub-words (`semi-abstruse` $\rightarrow$ `abstruse`) at exact UTF-16 offsets.
 - `frontmatter_skip_chars: 0`: Immediate hint availability starting from Page 1.
 
 ---
