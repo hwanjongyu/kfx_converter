@@ -187,19 +187,20 @@ pub const ENGLISH_STOPWORDS: &[&str] = &[
 /// High-frequency A1/A2 English base lemmas intentionally absent from (or unglossed in)
 /// `wordwise_dict.bin`. Checked only when `VOCAB_MAP` misses so `VOCAB_MAP` entries are never masked.
 pub const COMMON_ENGLISH_LEMMAS: &[&str] = &[
-    "angry", "apply", "ask", "back", "bit", "box", "break", "bring", "build", "busy", "buy",
-    "call", "car", "care", "carry", "change", "clean", "close", "come", "cook", "copy", "cross",
-    "cry", "cut", "dance", "dirty", "do", "drink", "drive", "dry", "easy", "eat", "end", "fade",
-    "fall", "feel", "fill", "final", "find", "fly", "follow", "fry", "funny", "get", "give", "go",
-    "happy", "hat", "hear", "heavy", "help", "hit", "hold", "hop", "hope", "hurry", "jump", "keep",
-    "kick", "kill", "know", "lack", "laugh", "learn", "leave", "lie", "like", "live", "lock",
-    "look", "lose", "love", "lucky", "make", "marry", "meet", "move", "need", "open", "pack",
-    "pass", "pay", "phone", "pick", "play", "point", "pole", "pretty", "pull", "push", "put",
-    "read", "ready", "reply", "ride", "rock", "roll", "rope", "run", "sack", "say", "see", "seem",
-    "sell", "send", "set", "show", "sing", "sit", "sleep", "smile", "son", "stand", "start",
-    "stay", "step", "stop", "study", "supply", "swim", "take", "talk", "teach", "tell", "think",
-    "try", "turn", "ugly", "use", "wait", "walk", "want", "wash", "wear", "win", "work", "worry",
-    "write",
+    "aid", "angry", "apply", "ask", "back", "bell", "bit", "box", "break", "bring", "build",
+    "busy", "buy", "call", "car", "care", "carry", "cast", "change", "clean", "close", "come",
+    "cook", "copy", "cross", "cry", "cut", "dance", "dirty", "discuss", "do", "drink", "drive",
+    "dry", "easy", "eat", "end", "fade", "fall", "feel", "fill", "final", "find", "fly", "follow",
+    "fry", "funny", "get", "give", "go", "grade", "happy", "hat", "hear", "heavy", "help", "hit",
+    "hold", "hop", "hope", "hurry", "improve", "jump", "keep", "kick", "kill", "know", "lack",
+    "laugh", "learn", "leave", "lie", "like", "live", "lock", "look", "lose", "love", "lucky",
+    "make", "marry", "mass", "meet", "move", "need", "open", "pack", "pass", "pay", "phone",
+    "pick", "plate", "play", "point", "pole", "pretty", "prime", "pull", "push", "put", "read",
+    "ready", "rent", "reply", "ride", "rock", "roll", "rope", "run", "sack", "say", "scare", "see",
+    "seem", "sell", "send", "set", "shade", "shine", "show", "sing", "sit", "slave", "sleep",
+    "slope", "smile", "son", "spare", "stage", "stand", "start", "state", "stay", "step", "stop",
+    "study", "suit", "supply", "swim", "take", "talk", "teach", "tell", "think", "trade", "try",
+    "turn", "ugly", "use", "wait", "walk", "want", "wash", "wear", "win", "work", "worry", "write",
 ];
 
 /// Short ambiguous acronyms present in `wordwise_dict.bin` (or common tech acronyms)
@@ -1097,7 +1098,9 @@ impl LemmaDictionary {
                 };
             }
             return None;
-        } else if let Some(stem) = clean.strip_suffix('s') {
+        } else if !clean.ends_with("ss")
+            && let Some(stem) = clean.strip_suffix('s')
+        {
             return match probe_stem(stem) {
                 StemOutcome::Found(res) => Some(res),
                 StemOutcome::CommonStop | StemOutcome::Miss => None,
@@ -1150,11 +1153,22 @@ impl LemmaDictionary {
                     }
                 }
 
-                // (c) Doubled-consonant undoubling ("compelled" -> "compel", "setting" -> "set")
+                // (c) Doubled-consonant check: stop on common doubled lemmas ("telling" -> "tell")
+                // and preserve natural double-letter lemmas ("culled" -> "cull", "polled" -> "poll")
+                // before undoubling CVC-doubled verbs ("compelled" -> "compel", "setting" -> "set").
                 let bytes = stem.as_bytes();
                 if bytes.len() > 2 {
                     let last = bytes[bytes.len() - 1];
                     if last.is_ascii_alphabetic() && last == bytes[bytes.len() - 2] {
+                        if common_lemmas.contains(stem) || stopwords.contains(stem) {
+                            return None;
+                        }
+                        if matches!(last, b'l' | b's' | b'f' | b'z')
+                            && stem.len() >= min_word_len
+                            && let Some(&res) = vocab.get(stem)
+                        {
+                            return Some(res);
+                        }
                         let single = &stem[..bytes.len() - 1];
                         match probe_stem(single) {
                             StemOutcome::Found(res) => return Some(res),
@@ -1180,6 +1194,10 @@ impl LemmaDictionary {
                         }
                     }
                 } else {
+                    if stem.len() >= 3 && (common_lemmas.contains(stem) || stopwords.contains(stem))
+                    {
+                        return None;
+                    }
                     let bytes = stem.as_bytes();
                     let is_3letter_wxy =
                         bytes.len() == 3 && stem.ends_with(['w', 'x', 'y']) && bytes[1] != bytes[2];
@@ -1914,5 +1932,86 @@ mod tests {
         assert_eq!(dict.lookup("booing", 3), None);
         assert_eq!(dict.lookup("seeing", 3), None);
         assert_eq!(dict.lookup("abbed", 3), Some((2, 79008)));
+    }
+
+    #[test]
+    fn test_doubled_consonant_and_common_lemma_false_positive_guards() {
+        let dict = LemmaDictionary::new();
+        let vocab = VOCAB_MAP.get_or_init(parse_builtin_and_ground_truth_vocab);
+
+        // "Telling" / "telling" must stop on common lemma "tell" instead of undoubling to "tel"
+        assert_eq!(dict.lookup("Telling", 3), None);
+        assert_eq!(dict.lookup("telling", 3), None);
+        assert_eq!(dict.lookup_with_context("telling", 3, false), None);
+
+        // "-ss" words must never strip a single 's' ("discuss" -> "discus") or undouble to "discus"
+        for word in ["discuss", "discussed", "discussing"] {
+            assert_eq!(
+                dict.lookup(word, 3),
+                None,
+                "{word:?} must not falsely match 'discus'"
+            );
+        }
+
+        // Common everyday verbs whose inflections previously collided with unrelated homographs
+        for word in [
+            "improved",
+            "improving",
+            "rented",
+            "renting",
+            "traded",
+            "trading",
+            "plated",
+            "shaded",
+            "slaved",
+            "graded",
+            "stated",
+            "staged",
+            "spared",
+            "sloped",
+            "aided",
+            "belled",
+            "massed",
+            "shined",
+            "scared",
+            "primed",
+            "casting",
+            "suited",
+        ] {
+            assert_eq!(
+                dict.lookup(word, 3),
+                None,
+                "common word {word:?} must stop on its everyday lemma"
+            );
+        }
+
+        // Natural double-letter lemmas (-ll/-ss/-ff/-zz) must resolve to the true lemma, not truncated stems
+        for (inflected, expected_lemma) in [
+            ("culled", "cull"),
+            ("culling", "cull"),
+            ("polled", "poll"),
+            ("installed", "install"),
+            ("canvassed", "canvass"),
+            ("lolled", "loll"),
+            ("lolling", "loll"),
+            ("palled", "pall"),
+            ("palling", "pall"),
+        ] {
+            assert_eq!(
+                dict.lookup(inflected, 3),
+                vocab.get(expected_lemma).copied(),
+                "{inflected:?} must resolve to {expected_lemma:?}"
+            );
+        }
+        assert_eq!(dict.lookup("milled", 3), vocab.get("milled").copied());
+        assert_eq!(dict.lookup("milling", 3), vocab.get("milling").copied());
+
+        // CVC-doubled verbs still undouble cleanly
+        assert_eq!(dict.lookup("charring", 3), vocab.get("char").copied());
+        assert_eq!(dict.lookup("jarred", 3), vocab.get("jar").copied());
+        assert_eq!(dict.lookup("compelled", 3), vocab.get("compel").copied());
+        assert_eq!(dict.lookup("hopped", 3), vocab.get("hop").copied());
+        assert_eq!(dict.lookup("setting", 3), None);
+        assert_eq!(dict.lookup("putting", 3), None);
     }
 }
