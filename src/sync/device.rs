@@ -1068,7 +1068,7 @@ pub(crate) fn extract_mtp_mount_root(root: &Path) -> &Path {
 
 /// Returns candidate GVFS mount directories on Linux, checking `$XDG_RUNTIME_DIR/gvfs`
 /// (when valid and absolute) before `/run/user/{uid}/gvfs` with deduplication.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(unix, test)))]
 pub(crate) fn gvfs_candidate_dirs(
     xdg_runtime_dir: Option<&std::ffi::OsStr>,
     uid: u32,
@@ -2189,6 +2189,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_gvfs_candidate_dirs_respects_xdg_runtime_dir() {
         use std::ffi::OsStr;
