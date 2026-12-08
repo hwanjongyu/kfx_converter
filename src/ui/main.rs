@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! Kindle Studio - Native GPUI Desktop Application
 //! Ultra high-performance GPU-accelerated interface for EPUB to KFX conversion and Kindle management.
 

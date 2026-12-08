@@ -202,6 +202,47 @@ pub(crate) fn run_gio_info_with_timeout(uri: &Path, timeout: Duration) -> io::Re
     }
 }
 
+fn classify_gio_remove_error(uri: &Path, status_code: Option<i32>, stderr: &[u8]) -> io::Error {
+    let stderr_str = String::from_utf8_lossy(stderr);
+    let stderr_lower = stderr_str.to_ascii_lowercase();
+    let kind = if stderr_lower.contains("no such file")
+        || stderr_lower.contains("doesn't exist")
+        || stderr_lower.contains("does not exist")
+        || stderr_lower.contains("not found")
+    {
+        io::ErrorKind::NotFound
+    } else {
+        io::ErrorKind::Other
+    };
+    io::Error::new(
+        kind,
+        format!(
+            "gio remove failed for {:?} (status {:?}): {}",
+            uri,
+            status_code,
+            stderr_str.trim()
+        ),
+    )
+}
+
+/// Executes `gio remove -- <uri>` under a bounded watchdog timeout.
+#[allow(dead_code)]
+pub(crate) fn run_gio_remove_with_timeout(uri: &Path, timeout: Duration) -> io::Result<()> {
+    let mut cmd = Command::new("gio");
+    cmd.arg("remove").arg("--").arg(uri);
+    let output =
+        run_command_with_timeout("gio remove", &mut cmd, timeout).map_err(io::Error::other)?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(classify_gio_remove_error(
+            uri,
+            output.status.code(),
+            &output.stderr,
+        ))
+    }
+}
+
 /// Executes `gio list -l -n -- <uri>` under a bounded watchdog timeout and returns stdout.
 #[allow(dead_code)]
 pub(crate) fn run_gio_list_long_with_timeout(uri: &Path, timeout: Duration) -> io::Result<String> {
@@ -511,15 +552,32 @@ pub(crate) fn set_readonly_non_symlink(path: &Path, readonly: bool) -> io::Resul
     }
 }
 
+fn is_chmod_unsupported(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::Unsupported {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Clears the read-only attribute on an existing non-symlink destination so atomic overwrite succeeds.
 /// Returns `Ok(())` when `path` does not exist or when a non-symlink regular file on VFAT/FUSE
-/// rejects `fchmod` with `PermissionDenied`; returns `PermissionDenied` if `path` is a symlink.
+/// rejects `fchmod` with `PermissionDenied` or an unsupported chmod error (`EOPNOTSUPP`/`ENOSYS`/`EINVAL`);
+/// returns `PermissionDenied` if `path` is a symlink.
 #[allow(dead_code)]
 pub(crate) fn prepare_writable_non_symlink(path: &Path) -> io::Result<()> {
     match set_readonly_non_symlink(path, false) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied || is_chmod_unsupported(&e) => {
             let meta = std::fs::symlink_metadata(path)?;
             if meta.file_type().is_symlink() {
                 return Err(io::Error::new(
@@ -1024,6 +1082,10 @@ mod tests {
         let missing = temp.path().join("missing.kfx");
         prepare_writable_non_symlink(&missing).expect("missing destination must return Ok(())");
 
+        let writable = temp.path().join("writable.kfx");
+        std::fs::write(&writable, b"KFX").unwrap();
+        prepare_writable_non_symlink(&writable).expect("writable regular file must return Ok(())");
+
         let regular = temp.path().join("readonly.kfx");
         std::fs::write(&regular, b"KFX").unwrap();
         set_readonly_non_symlink(&regular, true).unwrap();
@@ -1053,6 +1115,59 @@ mod tests {
             symlink(&regular, &link_path).unwrap();
             let err = prepare_writable_non_symlink(&link_path).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+            // Non-file directory rejecting open/chmod must not be mistaken for a regular file
+            let locked_dir = temp.path().join("locked_dir");
+            std::fs::create_dir(&locked_dir).unwrap();
+            std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let dir_res = prepare_writable_non_symlink(&locked_dir);
+            let _ = std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755));
+            // SAFETY: `geteuid` has no side effects and takes no pointer arguments.
+            if unsafe { libc::geteuid() } != 0 {
+                assert!(
+                    dir_res.is_err(),
+                    "unreadable directory must not pass regular-file fallback"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn test_is_chmod_unsupported_and_gio_remove_error_classification() {
+        assert!(is_chmod_unsupported(&io::Error::new(
+            io::ErrorKind::Unsupported,
+            "unsupported"
+        )));
+        assert!(!is_chmod_unsupported(&io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "denied"
+        )));
+
+        #[cfg(unix)]
+        {
+            for errno in [libc::EOPNOTSUPP, libc::ENOSYS, libc::EINVAL] {
+                assert!(
+                    is_chmod_unsupported(&io::Error::from_raw_os_error(errno)),
+                    "errno {errno} must be treated as unsupported chmod"
+                );
+            }
+            assert!(!is_chmod_unsupported(&io::Error::from_raw_os_error(
+                libc::EIO
+            )));
+        }
+
+        let uri = Path::new("mtp://Kindle/documents/Book.kfx");
+        for msg in [
+            b"gio: mtp://Kindle/documents/Book.kfx: No such file or directory".as_slice(),
+            b"Error removing file: File doesn't exist".as_slice(),
+            b"Error removing file: Target does not exist".as_slice(),
+            b"gio: Object not found".as_slice(),
+        ] {
+            let err = classify_gio_remove_error(uri, Some(1), msg);
+            assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        }
+
+        let other = classify_gio_remove_error(uri, Some(2), b"gio: Directory not empty");
+        assert_eq!(other.kind(), io::ErrorKind::Other);
     }
 }

@@ -100,10 +100,36 @@ impl SectionTargetIndex {
         idx
     }
 
-    fn matches(&self, section_data: &[SectionPackData]) -> bool {
+    pub(crate) fn matches(&self, section_data: &[SectionPackData]) -> bool {
         self.section_count == section_data.len()
             && self.first_sec_sym == section_data.first().map(|s| s.sec_sym_id)
             && self.last_sec_sym == section_data.last().map(|s| s.sec_sym_id)
+    }
+
+    #[inline]
+    pub(crate) fn norm_raw_id(&self, idx: usize) -> &str {
+        self.norm_raw_ids.get(idx).map(String::as_str).unwrap_or("")
+    }
+
+    pub(crate) fn sibling_indices_stripped(
+        &self,
+        stripped_raw: &str,
+        stripped_norm: &str,
+    ) -> (&[usize], &[usize]) {
+        let raw_slice = self
+            .siblings_by_stripped_raw
+            .get(stripped_raw)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let norm_slice = if stripped_norm.is_empty() {
+            &[]
+        } else {
+            self.siblings_by_stripped_norm
+                .get(stripped_norm)
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+        };
+        (raw_slice, norm_slice)
     }
 }
 

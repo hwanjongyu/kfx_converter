@@ -2596,4 +2596,118 @@ mod tests {
             "Boundary tier must be uniformly sampled across both halves (first={first_half}, second={second_half})"
         );
     }
+
+    #[test]
+    fn test_word_wise_e2e_es_stemming_and_uppercase_plural_acronyms() {
+        use crate::ir::{Block, BookIR, BookMetadata, Section, TextSpan};
+        use rusqlite::Connection;
+
+        let dict = super::super::dictionary::LemmaDictionary::new();
+        let galvanize = dict.lookup("galvanize", 3).expect("galvanize in WWK1");
+        let hiatus = dict.lookup("hiatus", 3).expect("hiatus in WWK1");
+        let cache = dict.lookup("cache", 3).expect("cache in WWK1");
+        let led = dict.lookup("LED", 3).expect("LED in WWK1");
+        let cd_rom = dict.lookup("CD-ROM", 3);
+
+        // 1. Scanner check: -ize/+e, single-s, and mid-sentence uppercase plural acronyms resolve,
+        // while lowercase and Title-Case plural acronyms are suppressed.
+        let line = "She galvanizes hiatuses with caches, LEDs, CD-ROMs, LEDs', and LED's, not leds, Leds, or urls.";
+        let mut pid = 0usize;
+        let mut raw = Vec::new();
+        WordWiseBuilder::scan_text_for_glosses(line, &mut pid, &dict, &mut raw);
+
+        let find_at = |needle: &str| -> Option<u32> {
+            let off = line.find(needle).expect("needle in test line");
+            raw.iter()
+                .find(|c| c.gloss.start == off)
+                .map(|c| c.gloss.sense_id)
+        };
+        assert_eq!(find_at("galvanizes"), Some(galvanize.1));
+        assert_eq!(find_at("hiatuses"), Some(hiatus.1));
+        assert_eq!(find_at("caches"), Some(cache.1));
+        assert_eq!(find_at("LEDs,"), Some(led.1));
+        assert_eq!(find_at("LEDs',"), Some(led.1));
+        assert_eq!(find_at("LED's,"), Some(led.1));
+        if let Some((_, cd_rom_sense)) = cd_rom {
+            assert_eq!(find_at("CD-ROMs"), Some(cd_rom_sense));
+        }
+        assert_eq!(find_at("leds,"), None, "'leds' must be gated");
+        assert_eq!(find_at("Leds,"), None, "'Leds' must be gated");
+        assert_eq!(find_at("urls."), None, "'urls' must be gated");
+
+        // 2. Full BookIR -> WordWiseBuilder::generate_from_book -> SQLite KLL pipeline
+        let ir = BookIR {
+            metadata: BookMetadata::default(),
+            sections: vec![Section {
+                id: "sec1".to_string(),
+                title: "Chapter 1".to_string(),
+                blocks: vec![
+                    Block::Paragraph {
+                        id: "p1".to_string(),
+                        spans: vec![TextSpan {
+                            text: "It galvanizes.".to_string(),
+                            style: None,
+                            anchor_id: None,
+                            href: None,
+                            ruby: None,
+                        }],
+                        style: None,
+                    },
+                    Block::Paragraph {
+                        id: "p2".to_string(),
+                        spans: vec![TextSpan {
+                            text: "Those hiatuses.".to_string(),
+                            style: None,
+                            anchor_id: None,
+                            href: None,
+                            ruby: None,
+                        }],
+                        style: None,
+                    },
+                    Block::Paragraph {
+                        id: "p3".to_string(),
+                        spans: vec![TextSpan {
+                            text: "Use LEDs, not leds or urls.".to_string(),
+                            style: None,
+                            anchor_id: None,
+                            href: None,
+                            ruby: None,
+                        }],
+                        style: None,
+                    },
+                ],
+            }],
+            resources: std::collections::HashMap::new(),
+            toc: Vec::new(),
+            page_list: Vec::new(),
+            footnotes: std::collections::HashMap::new(),
+        };
+
+        let mut builder = WordWiseBuilder::new("B0TESTP1", "CR!TESTP1", "en", "en", "1");
+        builder.pacing.min_distance = 0;
+        builder.pacing.min_word_gap = 0;
+        let count = builder.generate_from_book(&ir);
+        assert_eq!(
+            count, 3,
+            "Expected exactly 3 glosses: {:?}",
+            builder.glosses
+        );
+
+        let temp = tempfile::tempdir().unwrap();
+        let kll_path = temp.path().join("WordWise.B0TESTP1.kll");
+        builder
+            .write_to_file(&kll_path)
+            .expect("write_to_file must succeed");
+
+        let conn = Connection::open(&kll_path).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT sense_id FROM glosses ORDER BY start ASC")
+            .unwrap();
+        let sense_ids: Vec<u32> = stmt
+            .query_map([], |row| row.get::<_, u32>(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(sense_ids, vec![galvanize.1, hiatus.1, led.1]);
+    }
 }

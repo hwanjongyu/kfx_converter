@@ -816,6 +816,7 @@ impl KindleStudio {
     ) -> AnyElement {
         let item_id = item.id;
         let item_path = item.path.clone();
+        let item_canon = item.canonical_path.clone();
         let is_sel = item.is_selected;
         let status_vm = derive_epub_status_presentation(&item.status);
 
@@ -852,6 +853,7 @@ impl KindleStudio {
 
         let quick_btn = if status_vm.show_quick_convert {
             let p = item_path.clone();
+            let c = item_canon.clone();
             let view_quick = view.clone();
             Some(
                 div()
@@ -877,7 +879,7 @@ impl KindleStudio {
                             cx.stop_propagation();
                             view_quick
                                 .update(cx, |this, cx| {
-                                    this.convert_single_epub(p.clone(), false, cx);
+                                    this.convert_single_epub(p.clone(), c.clone(), false, cx);
                                 })
                                 .ok();
                         })

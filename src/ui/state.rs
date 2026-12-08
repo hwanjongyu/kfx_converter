@@ -218,10 +218,16 @@ pub fn collect_device_kfx_stems(doc_dir: &Path) -> std::collections::HashSet<Str
         .collect()
 }
 
+/// Canonicalizes a path off the UI thread, falling back to the raw path on error.
+pub fn canonicalize_path_fallback(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 #[derive(Debug, Clone)]
 pub struct LocalEpubItem {
     pub id: u64,
     pub path: PathBuf,
+    pub canonical_path: PathBuf,
     pub filename: String,
     pub title: String,
     pub author: String,
@@ -707,9 +713,16 @@ pub fn apply_conversion_outcome_to_state(
     }
 }
 
-/// Collects `.epub` files (plus pre-formatted size strings) for an incoming dropped file or folder
-/// off the UI thread.
-pub fn collect_incoming_epub_paths(path: &Path) -> Vec<(PathBuf, String)> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingEpubPath {
+    pub path: PathBuf,
+    pub canonical_path: PathBuf,
+    pub size_str: String,
+}
+
+/// Collects `.epub` files (plus precomputed canonical paths and size strings) for an incoming
+/// dropped file or folder off the UI thread.
+pub fn collect_incoming_epub_paths(path: &Path) -> Vec<IncomingEpubPath> {
     let mut paths = Vec::new();
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         let ft = meta.file_type();
@@ -732,12 +745,17 @@ pub fn collect_incoming_epub_paths(path: &Path) -> Vec<(PathBuf, String)> {
     paths
         .into_iter()
         .map(|p| {
+            let canonical_path = canonicalize_path_fallback(&p);
             let size_str = std::fs::symlink_metadata(&p)
                 .ok()
                 .filter(|m| !m.file_type().is_symlink() && m.file_type().is_file())
                 .map(|m| format_file_size(m.len()))
                 .unwrap_or_else(|| "Unknown".into());
-            (p, size_str)
+            IncomingEpubPath {
+                path: p,
+                canonical_path,
+                size_str,
+            }
         })
         .collect()
 }
@@ -1042,9 +1060,11 @@ pub fn scan_local_epub_directory_with_progress(
             LocalEpubStatus::Unconverted
         };
 
+        let canonical_path = canonicalize_path_fallback(&path);
         items.push(LocalEpubItem {
             id: id_counter,
             path,
+            canonical_path,
             filename,
             title,
             author,
@@ -1460,6 +1480,7 @@ mod tests {
                 LocalEpubItem {
                     id: 1,
                     path: PathBuf::from("/books/Zeta.epub"),
+                    canonical_path: PathBuf::from("/books/Zeta.epub"),
                     filename: "Zeta.epub".into(),
                     title: "Zeta Book".into(),
                     author: "Brandon Sanderson".into(),
@@ -1473,6 +1494,7 @@ mod tests {
                 LocalEpubItem {
                     id: 2,
                     path: PathBuf::from("/books/Alpha.epub"),
+                    canonical_path: PathBuf::from("/books/Alpha.epub"),
                     filename: "Alpha.epub".into(),
                     title: "Alpha Book".into(),
                     author: "Arthur Conan Doyle".into(),
@@ -1486,6 +1508,7 @@ mod tests {
                 LocalEpubItem {
                     id: 3,
                     path: PathBuf::from("/books/Beta.epub"),
+                    canonical_path: PathBuf::from("/books/Beta.epub"),
                     filename: "Beta.epub".into(),
                     title: "Beta Book".into(),
                     author: "Unknown".into(),
@@ -1707,6 +1730,7 @@ mod tests {
             LocalEpubItem {
                 id: 1,
                 path: book_a.clone(),
+                canonical_path: book_a.clone(),
                 filename: "A.epub".into(),
                 title: "Book A".into(),
                 author: "Author A".into(),
@@ -1723,6 +1747,7 @@ mod tests {
             LocalEpubItem {
                 id: 2,
                 path: book_b.clone(),
+                canonical_path: book_b.clone(),
                 filename: "B.epub".into(),
                 title: "Book B".into(),
                 author: "Author B".into(),
@@ -1955,6 +1980,7 @@ mod tests {
             LocalEpubItem {
                 id: 1,
                 path: epub_con.clone(),
+                canonical_path: epub_con.clone(),
                 filename: "CON.epub".into(),
                 title: "CON".into(),
                 author: "Author".into(),
@@ -1971,6 +1997,7 @@ mod tests {
             LocalEpubItem {
                 id: 2,
                 path: epub_sdr.clone(),
+                canonical_path: epub_sdr.clone(),
                 filename: "SdrWarn.epub".into(),
                 title: "SdrWarn".into(),
                 author: "Author".into(),
@@ -2072,6 +2099,7 @@ mod tests {
         let mut items = vec![LocalEpubItem {
             id: 1,
             path: epub_path.clone(),
+            canonical_path: epub_path.clone(),
             filename: "Dune.epub".into(),
             title: "New Title".into(),
             author: "Frank Herbert".into(),
@@ -2210,10 +2238,18 @@ mod tests {
 
         let incoming = collect_incoming_epub_paths(&scan_root);
         assert_eq!(incoming.len(), 2);
-        assert_eq!(incoming[0].0, nested_epub);
-        assert_ne!(incoming[0].1, "Unknown");
-        assert_eq!(incoming[1].0, real_epub);
-        assert_ne!(incoming[1].1, "Unknown");
+        assert_eq!(incoming[0].path, nested_epub);
+        assert_eq!(
+            incoming[0].canonical_path,
+            canonicalize_path_fallback(&nested_epub)
+        );
+        assert_ne!(incoming[0].size_str, "Unknown");
+        assert_eq!(incoming[1].path, real_epub);
+        assert_eq!(
+            incoming[1].canonical_path,
+            canonicalize_path_fallback(&real_epub)
+        );
+        assert_ne!(incoming[1].size_str, "Unknown");
 
         assert!(collect_incoming_epub_paths(&scan_root.join("link_book.epub")).is_empty());
         assert!(collect_incoming_epub_paths(&scan_root.join("link_dir")).is_empty());
