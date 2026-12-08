@@ -263,7 +263,7 @@ fn test_pipeline_english_book_zero_glosses_logs_warning() {
 <html xmlns="http://www.w3.org/1999/xhtml">
 <head><title>Simple</title></head>
 <body>
-  <p>The cat sat on the mat.</p>
+  <p>The cat sat on it.</p>
 </body>
 </html>"#;
     let epub_path = common::create_epub_with_xhtml(
@@ -1384,5 +1384,123 @@ a.broken_cls:link { color: #AA2211; }
     assert_eq!(
         actual_starts, expected_starts,
         "Pipeline .kll gloss PIDs must match WordWiseBuilder parity across Stage 3 tables, emojis, and image links"
+    );
+}
+
+#[test]
+fn test_pipeline_word_wise_five_tiers_sqlite_and_precision_guards() {
+    let temp = common::temp_dir();
+    let xhtml = r#"<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head><title>Chapter 1</title></head>
+<body>
+  <h1>An Abstruse Prologue</h1>
+  <p>The lecture was abstruse and quite difficult for all of the people who were there today.</p>
+  <p>They tried to semi-elucidate the main problem with very simple words for all of us to see.</p>
+  <p>An endocrine system study was soon done by the team in the big place on the way today.</p>
+  <p>They were compelled to move on and scarcely spoke about what had gone wrong before.</p>
+  <p>The ruinous thing in the house was that the housewife had a very, very splendid time with all of us.</p>
+  <p>She met Grace and led the apr team while married folks were paying for phones and crossed the road after setting and pointed out putting things away finally to supply it all.</p>
+</body>
+</html>"#;
+
+    let epub_path = common::create_epub_with_xhtml(
+        temp.path(),
+        "ww_five_tiers.epub",
+        "Word Wise Five Tiers",
+        "en",
+        false,
+        xhtml,
+    );
+    let kfx_path = temp.path().join("ww_five_tiers.kfx");
+    let log_path = temp.path().join("ww_five_tiers.log");
+    let options = ConversionOptions {
+        content_type: "EBOK".to_string(),
+        word_wise: true,
+        auto_deploy: false,
+        device_root: None,
+    };
+
+    let report = ConversionPipeline::run_with_log_path(
+        &epub_path,
+        Some(&kfx_path),
+        &options,
+        Some(&log_path),
+        None::<fn(f32, &str)>,
+    )
+    .expect("Conversion pipeline must succeed");
+    assert!(report.word_wise_glosses.is_some_and(|g| g >= 8));
+
+    let sdr_path = temp.path().join("ww_five_tiers.sdr");
+    let kll_path = std::fs::read_dir(&sdr_path)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|ext| ext == "kll"))
+        .expect("Generated .kll sidecar");
+
+    let conn = rusqlite::Connection::open(&kll_path).unwrap();
+
+    // Simulate Kindle's client-side slider query `WHERE difficulty <= K` across all 5 notches.
+    let mut cumulative_counts = Vec::with_capacity(5);
+    for tier in 1u8..=5 {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM glosses WHERE difficulty <= ?1",
+                [tier],
+                |r| r.get(0),
+            )
+            .unwrap();
+        cumulative_counts.push(count);
+    }
+
+    assert!(
+        cumulative_counts[0] >= 2,
+        "Tier 1 must have at least 2 glosses (abstruse + semi-elucidate), got {:?}",
+        cumulative_counts
+    );
+    for w in cumulative_counts.windows(2) {
+        assert!(
+            w[0] < w[1],
+            "Kindle slider notches 1..=5 must scale strictly monotonically: {:?}",
+            cumulative_counts
+        );
+    }
+
+    // Verify heading "An Abstruse Prologue" (PID 1..20) was skipped and expected sense_ids are present.
+    let rows: Vec<(i64, i64, i64)> = {
+        let mut stmt = conn
+            .prepare("SELECT start, difficulty, sense_id FROM glosses ORDER BY start ASC")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+
+    // Heading length is 20 ("An Abstruse Prologue") + root offset 1 = 21; no gloss may start inside heading.
+    assert!(
+        rows.iter().all(|&(start, _, _)| start >= 21),
+        "Heading glosses must be suppressed: {:?}",
+        rows
+    );
+
+    let sense_ids: Vec<i64> = rows.iter().map(|&(_, _, sid)| sid).collect();
+    for expected_sid in [8435, 36391, 79933, 1286, 55533, 69462, 7958, 54385] {
+        assert!(
+            sense_ids.contains(&expected_sid),
+            "Expected sense_id {expected_sid} in generated .kll; got {:?}",
+            rows
+        );
+    }
+
+    // The final paragraph contains only precision-guard traps (mid-sentence "Grace", lowercase "led"/"apr",
+    // and common-lemma inflections like "married", "paying", "phones", "crossed", "setting", "pointed",
+    // "putting", "finally", "supply") and must emit zero glosses after "splendid" (54385).
+    assert_eq!(
+        rows.last().map(|&(_, _, sid)| sid),
+        Some(54385),
+        "Precision-guard trap paragraph must produce zero glosses: {:?}",
+        rows
     );
 }

@@ -1803,9 +1803,14 @@ fn test_packager_list_multiblock_word_wise_pid_parity_and_anchor_payloads() {
                 max_difficulty_level: 1,
                 min_distance: 0,
                 max_glosses_per_window: 100,
+                max_glosses_per_window_by_tier: None,
+                max_occurrences_per_sense: None,
+                repeat_cooldown_chars: 0,
+                skip_headings: false,
                 frontmatter_skip_chars: 0,
                 max_total_glosses: 1000,
                 window_size: 800,
+                ..crate::enhancements::WordWisePacingConfig::default()
             });
     let gloss_count = ww.generate_from_book(&book);
     assert_eq!(gloss_count, 3);
@@ -1918,9 +1923,14 @@ fn test_packager_footnote_targets_backlinks_and_unshifted_real_pids() {
                 max_difficulty_level: 1,
                 min_distance: 0,
                 max_glosses_per_window: 100,
+                max_glosses_per_window_by_tier: None,
+                max_occurrences_per_sense: None,
+                repeat_cooldown_chars: 0,
+                skip_headings: false,
                 frontmatter_skip_chars: 0,
                 max_total_glosses: 1000,
                 window_size: 800,
+                ..crate::enhancements::WordWisePacingConfig::default()
             });
     ww.generate_from_book(&orphan_book);
     let mut conn = rusqlite::Connection::open_in_memory().unwrap();
@@ -2798,9 +2808,14 @@ fn test_stage3a_table_links_spans_utf16_anchors_yj_note_and_word_wise_parity() {
                 max_difficulty_level: 1,
                 min_distance: 0,
                 max_glosses_per_window: 100,
+                max_glosses_per_window_by_tier: None,
+                max_occurrences_per_sense: None,
+                repeat_cooldown_chars: 0,
+                skip_headings: false,
                 frontmatter_skip_chars: 0,
                 max_total_glosses: 1000,
                 window_size: 800,
+                ..crate::enhancements::WordWisePacingConfig::default()
             });
     let gloss_count = ww.generate_from_book(&book);
     assert_eq!(gloss_count, 3);
@@ -3266,9 +3281,14 @@ fn test_stage3b_image_links_resolved_list_fallback_orphan_footnote_and_broken() 
                 max_difficulty_level: 1,
                 min_distance: 0,
                 max_glosses_per_window: 100,
+                max_glosses_per_window_by_tier: None,
+                max_occurrences_per_sense: None,
+                repeat_cooldown_chars: 0,
+                skip_headings: false,
                 frontmatter_skip_chars: 0,
                 max_total_glosses: 1000,
                 window_size: 800,
+                ..crate::enhancements::WordWisePacingConfig::default()
             });
     let gloss_count = ww.generate_from_book(&book);
     assert_eq!(gloss_count, 1);

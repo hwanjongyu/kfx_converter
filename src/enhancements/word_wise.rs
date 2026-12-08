@@ -3,7 +3,7 @@
 //! Generates binary-compliant SQLite files (`LanguageLayer.<lang>.<asin>.kll`) for Amazon Kindle e-readers.
 
 use rusqlite::{Connection, Result as SqlResult, params};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,29 +19,104 @@ pub struct WordWiseGloss {
 pub struct WordWisePacingConfig {
     /// Maximum vocabulary difficulty level to retain: `1` (hardest/fewest hints) to `5` (easiest/most hints).
     pub max_difficulty_level: u8,
-    /// Minimum physical character distance between consecutive gloss annotations.
+    /// Minimum physical character distance between consecutive gloss starts.
     pub min_distance: usize,
-    /// Maximum allowed gloss annotations within a single reading window.
+    /// Minimum character gap between the end of one glossed word and the start of the next.
+    /// Enforced only when `min_distance > 0` and both neighbors have `word_len > 0`.
+    pub min_word_gap: usize,
+    /// Flat fallback maximum allowed gloss annotations within a single reading window
+    /// when `max_glosses_per_window_by_tier` is `None`.
     pub max_glosses_per_window: usize,
-    /// Size of the sliding reading window in characters (typically 1 Kindle page ~ 800 chars).
+    /// Optional cumulative per-tier window caps `[tier1, tier2, tier3, tier4, tier5]`.
+    /// When `Some(caps)`, at every window of `window_size`, glosses with `difficulty <= tier`
+    /// must not exceed `caps[tier - 1]` for all `tier in diff..=max_difficulty_level.min(5)`.
+    pub max_glosses_per_window_by_tier: Option<[usize; 5]>,
+    /// Size of the sliding reading window in UTF-16 code units (typically 1 Kindle page ~ 800 chars).
     pub window_size: usize,
     /// Number of initial characters to skip (covers, copyright, TOC frontmatter).
     pub frontmatter_skip_chars: usize,
     /// Maximum total annotations allowed per book.
     pub max_total_glosses: usize,
+    /// Minimum UTF-16 character distance before the same `sense_id` may be glossed again (`0` disables).
+    pub repeat_cooldown_chars: usize,
+    /// Optional cap on how many times any single `sense_id` may be glossed per book.
+    pub max_occurrences_per_sense: Option<usize>,
+    /// Whether to skip gloss extraction on `Block::Heading` while preserving exact PID offsets.
+    pub skip_headings: bool,
 }
 
 impl Default for WordWisePacingConfig {
     fn default() -> Self {
         Self {
-            max_difficulty_level: 3,
+            max_difficulty_level: 5,
             min_distance: 20,
-            max_glosses_per_window: 4,
+            min_word_gap: 6,
+            max_glosses_per_window: 14,
+            max_glosses_per_window_by_tier: Some([2, 3, 5, 9, 14]),
             window_size: 800,
             frontmatter_skip_chars: 0,
-            max_total_glosses: 10_000,
+            max_total_glosses: 25_000,
+            repeat_cooldown_chars: 15_000,
+            max_occurrences_per_sense: Some(3),
+            skip_headings: true,
         }
     }
+}
+
+#[derive(Debug, Clone)]
+struct RawCandidate {
+    gloss: WordWiseGloss,
+    word_len: usize,
+}
+
+#[derive(Clone)]
+struct SelectedEntry {
+    gloss: WordWiseGloss,
+    word_len: usize,
+}
+
+fn exceeds_window_quota(
+    selected: &BTreeMap<usize, SelectedEntry>,
+    start: usize,
+    window_size: usize,
+    quota: usize,
+    max_diff: Option<u8>,
+    window_buf: &mut Vec<usize>,
+) -> bool {
+    if quota == 0 {
+        return true;
+    }
+    if window_size == 0 {
+        return false;
+    }
+    let window_start = start.saturating_sub(window_size);
+    let window_end = start.saturating_add(window_size);
+    window_buf.clear();
+    let mut inserted = false;
+    for (&pos, entry) in selected.range(window_start..=window_end) {
+        if max_diff.is_some_and(|tier| entry.gloss.difficulty > tier) {
+            continue;
+        }
+        if !inserted && start < pos {
+            window_buf.push(start);
+            inserted = true;
+        }
+        window_buf.push(pos);
+    }
+    if !inserted {
+        window_buf.push(start);
+    }
+
+    let mut left = 0usize;
+    for right in 0..window_buf.len() {
+        while window_buf[right].saturating_sub(window_buf[left]) >= window_size {
+            left += 1;
+        }
+        if right - left + 1 > quota {
+            return true;
+        }
+    }
+    false
 }
 
 pub struct WordWiseBuilder {
@@ -168,137 +243,338 @@ impl WordWiseBuilder {
     /// Applies difficulty-first priority pacing across candidate glosses.
     ///
     /// Ensures:
-    /// 1. Higher-difficulty words (difficulty 1 > 2 > 3 > 4 > 5) are prioritized over easier words.
-    /// 2. If two words are within `min_distance`, the harder word wins (or earlier word if equal).
-    /// 3. In any `window_size` (default 800 chars), at most `max_glosses_per_window` (default 4) words are kept.
-    /// 4. Respects `max_difficulty_level`, `frontmatter_skip_chars`, and `max_total_glosses`.
+    /// 1. Higher-difficulty words (difficulty 1 > 2 > 3 > 4 > 5) are prioritized over easier words,
+    ///    and first occurrences of each `sense_id` precede repetitions (`occ_idx ASC`).
+    /// 2. Neighbor spacing respects `min_distance` (and `min_word_gap` when `min_distance > 0`).
+    /// 3. In any `window_size`, cumulative tier caps (or `max_glosses_per_window`) are respected.
+    /// 4. Per-sense cooldown/occurrence caps and book-wide fair boundary-tier sampling apply.
     pub fn filter_candidates_priority_paced(
         candidates: &[WordWiseGloss],
         pacing: &WordWisePacingConfig,
     ) -> Vec<WordWiseGloss> {
-        if candidates.is_empty() {
+        let raw: Vec<RawCandidate> = candidates
+            .iter()
+            .cloned()
+            .map(|gloss| RawCandidate { gloss, word_len: 0 })
+            .collect();
+        Self::filter_raw_candidates_priority_paced(&raw, pacing)
+    }
+
+    fn filter_raw_candidates_priority_paced(
+        candidates: &[RawCandidate],
+        pacing: &WordWisePacingConfig,
+    ) -> Vec<WordWiseGloss> {
+        if candidates.is_empty()
+            || pacing.max_difficulty_level == 0
+            || pacing.max_glosses_per_window == 0
+            || pacing.max_total_glosses == 0
+            || pacing.max_occurrences_per_sense == Some(0)
+        {
             return Vec::new();
         }
 
-        let mut valid: Vec<&WordWiseGloss> = candidates
+        let max_tier = pacing.max_difficulty_level.min(5);
+
+        let mut filtered: Vec<&RawCandidate> = candidates
             .iter()
             .filter(|c| {
-                c.difficulty >= 1
-                    && c.difficulty <= pacing.max_difficulty_level
-                    && c.start >= pacing.frontmatter_skip_chars
+                c.gloss.difficulty >= 1
+                    && c.gloss.difficulty <= max_tier
+                    && c.gloss.start >= pacing.frontmatter_skip_chars
             })
             .collect();
+        if filtered.is_empty() {
+            return Vec::new();
+        }
 
-        // Sort by priority:
-        // Primary: difficulty ASC (1 is highest priority / hardest, 5 is lowest / easiest)
-        // Secondary: start ASC (reading order)
-        valid.sort_by(|a, b| {
-            a.difficulty
-                .cmp(&b.difficulty)
-                .then_with(|| a.start.cmp(&b.start))
+        // Assign 0-based reading-order occurrence index per sense_id.
+        filtered.sort_by_key(|c| c.gloss.start);
+        let mut sense_seen: HashMap<u32, usize> = HashMap::new();
+        let mut ranked: Vec<(usize, &RawCandidate)> = Vec::with_capacity(filtered.len());
+        for cand in filtered {
+            let count = sense_seen.entry(cand.gloss.sense_id).or_insert(0);
+            let occ_idx = *count;
+            *count += 1;
+            ranked.push((occ_idx, cand));
+        }
+
+        // Sort by priority: (difficulty ASC, occ_idx ASC, start ASC).
+        ranked.sort_by(|(occ_a, a), (occ_b, b)| {
+            a.gloss
+                .difficulty
+                .cmp(&b.gloss.difficulty)
+                .then_with(|| occ_a.cmp(occ_b))
+                .then_with(|| a.gloss.start.cmp(&b.gloss.start))
         });
 
-        let mut selected = BTreeMap::new();
+        let mut selected: BTreeMap<usize, SelectedEntry> = BTreeMap::new();
+        let mut selected_by_sense: HashMap<u32, Vec<usize>> = HashMap::new();
+        let mut window_buf: Vec<usize> = Vec::new();
 
-        for candidate in valid {
-            if selected.len() >= pacing.max_total_glosses {
-                break;
-            }
+        for (_occ_idx, cand) in ranked {
+            let start = cand.gloss.start;
 
-            let start = candidate.start;
-
-            // Check min_distance against closest neighbors in selected
-            let prev_close = selected
-                .range(..=start)
-                .next_back()
-                .is_some_and(|(&pos, _)| start.saturating_sub(pos) < pacing.min_distance);
-
-            let next_close = selected
-                .range(start..)
-                .next()
-                .is_some_and(|(&pos, _)| pos.saturating_sub(start) < pacing.min_distance);
-
-            if prev_close || next_close {
+            // Duplicate start guard
+            if selected.contains_key(&start) {
                 continue;
             }
 
-            // Check sliding window density
-            let window_start = start.saturating_sub(pacing.window_size);
-            let window_end = start.saturating_add(pacing.window_size);
-
-            let in_vicinity: Vec<usize> = selected
-                .range(window_start..=window_end)
-                .map(|(&pos, _)| pos)
-                .collect();
-
-            let mut all_windows = in_vicinity;
-            all_windows.push(start);
-            all_windows.sort_unstable();
-
-            let mut window_violated = false;
-            for &anchor in &all_windows {
-                let count = all_windows
-                    .iter()
-                    .filter(|&&p| p >= anchor && p.saturating_sub(anchor) < pacing.window_size)
-                    .count();
-                if count > pacing.max_glosses_per_window {
-                    window_violated = true;
-                    break;
+            // Neighbor min_distance + min_word_gap checks
+            if let Some((&prev_start, prev)) = selected.range(..start).next_back() {
+                if start.saturating_sub(prev_start) < pacing.min_distance {
+                    continue;
+                }
+                if pacing.min_distance > 0
+                    && prev.word_len > 0
+                    && cand.word_len > 0
+                    && start.saturating_sub(prev_start.saturating_add(prev.word_len))
+                        < pacing.min_word_gap
+                {
+                    continue;
+                }
+            }
+            if let Some((&next_start, next)) = selected.range(start..).next() {
+                if next_start.saturating_sub(start) < pacing.min_distance {
+                    continue;
+                }
+                if pacing.min_distance > 0
+                    && cand.word_len > 0
+                    && next.word_len > 0
+                    && next_start.saturating_sub(start.saturating_add(cand.word_len))
+                        < pacing.min_word_gap
+                {
+                    continue;
                 }
             }
 
-            if !window_violated {
-                selected.insert(start, candidate.clone());
+            // Per-sense_id repetition & cooldown checks
+            let sense_id = cand.gloss.sense_id;
+            if let Some(starts) = selected_by_sense.get(&sense_id) {
+                if pacing
+                    .max_occurrences_per_sense
+                    .is_some_and(|cap| starts.len() >= cap)
+                {
+                    continue;
+                }
+                if pacing.repeat_cooldown_chars > 0
+                    && starts
+                        .iter()
+                        .any(|&pos| pos.abs_diff(start) < pacing.repeat_cooldown_chars)
+                {
+                    continue;
+                }
             }
+
+            // Cumulative tier sliding-window check (O(k) two-pointer sweep)
+            let window_violated = if let Some(tier_caps) = pacing.max_glosses_per_window_by_tier {
+                (cand.gloss.difficulty..=max_tier).any(|tier| {
+                    let quota = tier_caps[(tier - 1) as usize];
+                    exceeds_window_quota(
+                        &selected,
+                        start,
+                        pacing.window_size,
+                        quota,
+                        Some(tier),
+                        &mut window_buf,
+                    )
+                })
+            } else {
+                exceeds_window_quota(
+                    &selected,
+                    start,
+                    pacing.window_size,
+                    pacing.max_glosses_per_window,
+                    None,
+                    &mut window_buf,
+                )
+            };
+            if window_violated {
+                continue;
+            }
+
+            selected.insert(
+                start,
+                SelectedEntry {
+                    gloss: cand.gloss.clone(),
+                    word_len: cand.word_len,
+                },
+            );
+            selected_by_sense.entry(sense_id).or_default().push(start);
         }
 
-        selected.into_values().collect()
+        if selected.len() <= pacing.max_total_glosses {
+            return selected.into_values().map(|e| e.gloss).collect();
+        }
+
+        // Book-wide fair boundary-tier pruning: retain 100% of harder tiers,
+        // uniformly sample the boundary tier across the full book span.
+        let mut buckets: [Vec<WordWiseGloss>; 5] = Default::default();
+        for entry in selected.into_values() {
+            let idx = (entry.gloss.difficulty.clamp(1, 5) - 1) as usize;
+            buckets[idx].push(entry.gloss);
+        }
+
+        let mut retained = Vec::with_capacity(pacing.max_total_glosses);
+        for bucket in buckets {
+            if retained.len() + bucket.len() <= pacing.max_total_glosses {
+                retained.extend(bucket);
+            } else {
+                let budget = pacing.max_total_glosses - retained.len();
+                let n = bucket.len();
+                for i in 0..budget {
+                    let idx = ((i as u128 * n as u128) / budget as u128) as usize;
+                    retained.push(bucket[idx].clone());
+                }
+                break;
+            }
+        }
+        retained.sort_by_key(|g| g.start);
+        retained
+    }
+
+    fn flush_scanned_word(
+        word_str: &mut String,
+        start_c: usize,
+        token_sentence_start: bool,
+        pid: usize,
+        dict: &super::dictionary::LemmaDictionary,
+        raw_candidates: &mut Vec<RawCandidate>,
+    ) {
+        let trimmed_word = word_str.trim_end_matches('-');
+        if !trimmed_word.is_empty() {
+            if trimmed_word.contains('-') {
+                if let Some((difficulty, sense_id)) =
+                    dict.lookup_with_context(trimmed_word, 3, token_sentence_start)
+                {
+                    raw_candidates.push(RawCandidate {
+                        gloss: WordWiseGloss {
+                            start: pid + start_c,
+                            end: None,
+                            difficulty,
+                            sense_id,
+                            low_confidence: false,
+                        },
+                        word_len: crate::ir::str_utf16_len(trimmed_word),
+                    });
+                } else {
+                    let mut sub_offset_utf16 = 0usize;
+                    for (part_idx, part) in trimmed_word.split('-').enumerate() {
+                        let part_len = crate::ir::str_utf16_len(part);
+                        if !part.is_empty() {
+                            let part_sentence_start = (part_idx == 0) && token_sentence_start;
+                            if let Some((difficulty, sense_id)) =
+                                dict.lookup_with_context(part, 3, part_sentence_start)
+                            {
+                                raw_candidates.push(RawCandidate {
+                                    gloss: WordWiseGloss {
+                                        start: pid + start_c + sub_offset_utf16,
+                                        end: None,
+                                        difficulty,
+                                        sense_id,
+                                        low_confidence: false,
+                                    },
+                                    word_len: part_len,
+                                });
+                            }
+                        }
+                        sub_offset_utf16 += part_len + 1;
+                    }
+                }
+            } else if let Some((difficulty, sense_id)) =
+                dict.lookup_with_context(trimmed_word, 3, token_sentence_start)
+            {
+                raw_candidates.push(RawCandidate {
+                    gloss: WordWiseGloss {
+                        start: pid + start_c,
+                        end: None,
+                        difficulty,
+                        sense_id,
+                        low_confidence: false,
+                    },
+                    word_len: crate::ir::str_utf16_len(trimmed_word),
+                });
+            }
+        }
+        word_str.clear();
     }
 
     fn scan_text_for_glosses(
         text: &str,
         pid: &mut usize,
         dict: &super::dictionary::LemmaDictionary,
-        raw_candidates: &mut Vec<WordWiseGloss>,
+        raw_candidates: &mut Vec<RawCandidate>,
     ) {
-        let mut word_char_start = None;
+        let mut word_char_start: Option<usize> = None;
         let mut word_str = String::new();
         let mut char_idx = 0usize;
+        let mut at_sentence_start = true;
+        let mut token_sentence_start = true;
 
-        for ch in text.chars() {
-            let is_word_char = ch.is_alphabetic()
-                || ((ch == '\'' || ch == '’' || ch == '-') && word_char_start.is_some());
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            // Hard "--" separator: flush prior word, consume all consecutive '-', reset sentence start
+            if ch == '-' && chars.peek() == Some(&'-') {
+                if let Some(start_c) = word_char_start.take() {
+                    Self::flush_scanned_word(
+                        &mut word_str,
+                        start_c,
+                        token_sentence_start,
+                        *pid,
+                        dict,
+                        raw_candidates,
+                    );
+                }
+                char_idx += ch.len_utf16();
+                while chars.peek() == Some(&'-') {
+                    let dash = chars.next().unwrap();
+                    char_idx += dash.len_utf16();
+                }
+                at_sentence_start = false;
+                continue;
+            }
+
+            let is_intra_word_punct = word_char_start.is_some()
+                && (ch == '\'' || ch == '’' || ch == '-')
+                && chars.peek().is_some_and(|next| next.is_alphabetic());
+            let is_word_char = ch.is_alphabetic() || is_intra_word_punct;
 
             if is_word_char {
                 if word_char_start.is_none() {
                     word_char_start = Some(char_idx);
+                    token_sentence_start = at_sentence_start;
                 }
                 word_str.push(ch);
-            } else if let Some(start_c) = word_char_start.take() {
-                if let Some((difficulty, sense_id)) = dict.lookup(&word_str, 3) {
-                    raw_candidates.push(WordWiseGloss {
-                        start: *pid + start_c,
-                        end: None,
-                        difficulty,
-                        sense_id,
-                        low_confidence: false,
-                    });
+            } else {
+                if let Some(start_c) = word_char_start.take() {
+                    Self::flush_scanned_word(
+                        &mut word_str,
+                        start_c,
+                        token_sentence_start,
+                        *pid,
+                        dict,
+                        raw_candidates,
+                    );
+                    at_sentence_start = false;
                 }
-                word_str.clear();
+                match ch {
+                    '.' | '!' | '?' | '…' | '\n' => at_sentence_start = true,
+                    ' ' | '\t' | '\r' | '"' | '\'' | '“' | '”' | '‘' | '’' | '(' | ')' | '['
+                    | ']' => {}
+                    _ => at_sentence_start = false,
+                }
             }
             char_idx += ch.len_utf16();
         }
 
-        if let Some(start_c) = word_char_start.take()
-            && let Some((difficulty, sense_id)) = dict.lookup(&word_str, 3)
-        {
-            raw_candidates.push(WordWiseGloss {
-                start: *pid + start_c,
-                end: None,
-                difficulty,
-                sense_id,
-                low_confidence: false,
-            });
+        if let Some(start_c) = word_char_start.take() {
+            Self::flush_scanned_word(
+                &mut word_str,
+                start_c,
+                token_sentence_start,
+                *pid,
+                dict,
+                raw_candidates,
+            );
         }
 
         let block_len = char_idx.max(1);
@@ -312,7 +588,7 @@ impl WordWiseBuilder {
         let sections = book.sections_with_cover();
 
         let mut pid = 0usize;
-        let mut raw_candidates = Vec::new();
+        let mut raw_candidates: Vec<RawCandidate> = Vec::new();
 
         for (idx, section) in sections.iter().enumerate() {
             // Section root element occupies 1 PID position in Yellowjacket position_id_map ($265)
@@ -332,6 +608,10 @@ impl WordWiseBuilder {
                     crate::ir::Block::Image { resource_id, .. } => {
                         let has_res = book.resolve_resource_key(resource_id).is_some();
                         pid += block.yellowjacket_pid_len(has_res);
+                    }
+                    crate::ir::Block::Heading { .. } if self.pacing.skip_headings => {
+                        let text = block.plain_text();
+                        pid += crate::ir::str_utf16_len(&text).max(1);
                     }
                     crate::ir::Block::List { .. } if block.contains_image() => {
                         let mut stack = vec![block];
@@ -389,7 +669,7 @@ impl WordWiseBuilder {
             }
         }
 
-        let prioritized = Self::filter_candidates_priority_paced(&raw_candidates, &self.pacing);
+        let prioritized = Self::filter_raw_candidates_priority_paced(&raw_candidates, &self.pacing);
         for gloss in prioritized {
             self.add_gloss(
                 gloss.start,
@@ -665,10 +945,15 @@ mod tests {
             .with_pacing(WordWisePacingConfig {
                 max_difficulty_level: 2,
                 min_distance: 25,
+                min_word_gap: 0,
                 max_glosses_per_window: 2,
+                max_glosses_per_window_by_tier: None,
                 window_size: 100,
                 frontmatter_skip_chars: 50,
                 max_total_glosses: 10,
+                repeat_cooldown_chars: 0,
+                max_occurrences_per_sense: None,
+                skip_headings: false,
             });
 
         // 1. Frontmatter skip: start < 50 should be rejected
@@ -727,10 +1012,15 @@ mod tests {
             WordWisePacingConfig {
                 max_difficulty_level: 5,
                 min_distance: 10,
+                min_word_gap: 0,
                 max_glosses_per_window: 5,
+                max_glosses_per_window_by_tier: None,
                 window_size: 500,
                 frontmatter_skip_chars: 0,
                 max_total_glosses: 100,
+                repeat_cooldown_chars: 0,
+                max_occurrences_per_sense: None,
+                skip_headings: false,
             },
         );
 
@@ -775,10 +1065,15 @@ mod tests {
             WordWisePacingConfig {
                 max_difficulty_level: 5,
                 min_distance: 1,
+                min_word_gap: 0,
                 max_glosses_per_window: 10,
+                max_glosses_per_window_by_tier: None,
                 window_size: 500,
                 frontmatter_skip_chars: 0,
                 max_total_glosses: 100,
+                repeat_cooldown_chars: 0,
+                max_occurrences_per_sense: None,
+                skip_headings: false,
             },
         );
 
@@ -828,10 +1123,15 @@ mod tests {
             WordWisePacingConfig {
                 max_difficulty_level: 5,
                 min_distance: 1,
+                min_word_gap: 0,
                 max_glosses_per_window: 10,
+                max_glosses_per_window_by_tier: None,
                 window_size: 500,
                 frontmatter_skip_chars: 0,
                 max_total_glosses: 100,
+                repeat_cooldown_chars: 0,
+                max_occurrences_per_sense: None,
+                skip_headings: false,
             },
         );
 
@@ -904,10 +1204,15 @@ mod tests {
         let pacing = WordWisePacingConfig {
             max_difficulty_level: 5,
             min_distance: 20,
+            min_word_gap: 0,
             max_glosses_per_window: 4,
+            max_glosses_per_window_by_tier: None,
             window_size: 800,
             frontmatter_skip_chars: 0,
             max_total_glosses: 100,
+            repeat_cooldown_chars: 0,
+            max_occurrences_per_sense: None,
+            skip_headings: false,
         };
 
         // 4 easy words (Difficulty 5: grief, coffin, hesitate, download) appear earlier in the window,
@@ -973,10 +1278,15 @@ mod tests {
         let pacing = WordWisePacingConfig {
             max_difficulty_level: 5,
             min_distance: 20,
+            min_word_gap: 0,
             max_glosses_per_window: 4,
+            max_glosses_per_window_by_tier: None,
             window_size: 800,
             frontmatter_skip_chars: 0,
             max_total_glosses: 100,
+            repeat_cooldown_chars: 0,
+            max_occurrences_per_sense: None,
+            skip_headings: false,
         };
 
         // Two words within 10 characters (less than min_distance = 20):
@@ -1009,7 +1319,7 @@ mod tests {
 
     #[test]
     fn test_word_wise_max_difficulty_level_scaling() {
-        assert_eq!(WordWisePacingConfig::default().max_difficulty_level, 3);
+        assert_eq!(WordWisePacingConfig::default().max_difficulty_level, 5);
 
         let candidates: Vec<WordWiseGloss> = (1u8..=5)
             .map(|diff| WordWiseGloss {
@@ -1026,10 +1336,15 @@ mod tests {
             &WordWisePacingConfig {
                 max_difficulty_level: 1,
                 min_distance: 1,
+                min_word_gap: 0,
                 max_glosses_per_window: 10,
+                max_glosses_per_window_by_tier: None,
                 window_size: 1000,
                 frontmatter_skip_chars: 0,
                 max_total_glosses: 100,
+                repeat_cooldown_chars: 0,
+                max_occurrences_per_sense: None,
+                skip_headings: false,
             },
         );
         assert_eq!(
@@ -1042,10 +1357,15 @@ mod tests {
             &WordWisePacingConfig {
                 max_difficulty_level: 3,
                 min_distance: 1,
+                min_word_gap: 0,
                 max_glosses_per_window: 10,
+                max_glosses_per_window_by_tier: None,
                 window_size: 1000,
                 frontmatter_skip_chars: 0,
                 max_total_glosses: 100,
+                repeat_cooldown_chars: 0,
+                max_occurrences_per_sense: None,
+                skip_headings: false,
             },
         );
         assert_eq!(
@@ -1058,10 +1378,15 @@ mod tests {
             &WordWisePacingConfig {
                 max_difficulty_level: 5,
                 min_distance: 1,
+                min_word_gap: 0,
                 max_glosses_per_window: 10,
+                max_glosses_per_window_by_tier: None,
                 window_size: 1000,
                 frontmatter_skip_chars: 0,
                 max_total_glosses: 100,
+                repeat_cooldown_chars: 0,
+                max_occurrences_per_sense: None,
+                skip_headings: false,
             },
         );
         assert_eq!(
@@ -1162,10 +1487,15 @@ mod tests {
             WordWisePacingConfig {
                 max_difficulty_level: 5,
                 min_distance: 1,
+                min_word_gap: 0,
                 max_glosses_per_window: 10,
+                max_glosses_per_window_by_tier: None,
                 window_size: 500,
                 frontmatter_skip_chars: 0,
                 max_total_glosses: 100,
+                repeat_cooldown_chars: 0,
+                max_occurrences_per_sense: None,
+                skip_headings: false,
             },
         );
 
@@ -1319,10 +1649,15 @@ mod tests {
             WordWisePacingConfig {
                 max_difficulty_level: 5,
                 min_distance: 1,
+                min_word_gap: 0,
                 max_glosses_per_window: 10,
+                max_glosses_per_window_by_tier: None,
                 window_size: 500,
                 frontmatter_skip_chars: 0,
                 max_total_glosses: 100,
+                repeat_cooldown_chars: 0,
+                max_occurrences_per_sense: None,
+                skip_headings: false,
             },
         );
         let count = builder.generate_from_book(&ir);
@@ -1531,10 +1866,15 @@ mod tests {
         let pacing = WordWisePacingConfig {
             max_difficulty_level: 5,
             min_distance: 20,
+            min_word_gap: 0,
             max_glosses_per_window: 2,
+            max_glosses_per_window_by_tier: None,
             window_size: 100,
             frontmatter_skip_chars: 0,
             max_total_glosses: 10,
+            repeat_cooldown_chars: 0,
+            max_occurrences_per_sense: None,
+            skip_headings: false,
         };
 
         let candidates = vec![
@@ -1826,5 +2166,434 @@ mod tests {
         WordWiseBuilder::normalize_sqlite_header(&mut populated)
             .expect("already populated header must succeed");
         assert_eq!(populated, expected_untouched);
+    }
+
+    #[test]
+    fn test_pacing_defaults_support_all_five_kindle_tiers() {
+        let defaults = WordWisePacingConfig::default();
+        assert_eq!(defaults.max_difficulty_level, 5);
+        assert_eq!(defaults.min_distance, 20);
+        assert_eq!(defaults.min_word_gap, 6);
+        assert_eq!(defaults.max_glosses_per_window, 14);
+        assert_eq!(
+            defaults.max_glosses_per_window_by_tier,
+            Some([2, 3, 5, 9, 14])
+        );
+        assert_eq!(defaults.window_size, 800);
+        assert_eq!(defaults.frontmatter_skip_chars, 0);
+        assert_eq!(defaults.max_total_glosses, 25_000);
+        assert_eq!(defaults.repeat_cooldown_chars, 15_000);
+        assert_eq!(defaults.max_occurrences_per_sense, Some(3));
+        assert!(defaults.skip_headings);
+    }
+
+    #[test]
+    fn test_scan_text_double_hyphen_separator_and_compound_fallback() {
+        let dict = super::super::dictionary::LemmaDictionary::new();
+
+        // 1. "--" hard separator splits tokens at exact UTF-16 PIDs without fusing "--"
+        let mut pid = 0usize;
+        let mut raw = Vec::new();
+        WordWiseBuilder::scan_text_for_glosses("abstruse--elucidate", &mut pid, &dict, &mut raw);
+        assert_eq!(pid, 19);
+        assert_eq!(raw.len(), 2);
+        assert_eq!(raw[0].gloss.start, 0);
+        assert_eq!(raw[0].gloss.sense_id, 8435);
+        assert_eq!(raw[0].word_len, 8);
+        assert_eq!(raw[1].gloss.start, 10);
+        assert_eq!(raw[1].gloss.sense_id, 36391);
+        assert_eq!(raw[1].word_len, 9);
+
+        // 2. Hyphenated compound fallback: "semi-abstruse" -> "abstruse" at offset +5, word_len == 8
+        pid = 0;
+        raw.clear();
+        WordWiseBuilder::scan_text_for_glosses("semi-abstruse", &mut pid, &dict, &mut raw);
+        let abstruse = raw
+            .iter()
+            .find(|c| c.gloss.sense_id == 8435)
+            .expect("abstruse sub-word must be matched");
+        assert_eq!(abstruse.gloss.start, 5);
+        assert_eq!(abstruse.word_len, 8);
+
+        // 3. Known compound in VOCAB_MAP matches as a single compound token first
+        pid = 0;
+        raw.clear();
+        WordWiseBuilder::scan_text_for_glosses("deaf-mute", &mut pid, &dict, &mut raw);
+        assert_eq!(raw.len(), 1);
+        assert_eq!(raw[0].gloss.start, 0);
+        assert_eq!(raw[0].gloss.sense_id, 80418);
+        assert_eq!(raw[0].word_len, 9);
+
+        // 4. Sentence-start tracking suppresses mid-sentence Title-Case proper nouns
+        pid = 0;
+        raw.clear();
+        WordWiseBuilder::scan_text_for_glosses(
+            "He met Grace. Grace elucidated.",
+            &mut pid,
+            &dict,
+            &mut raw,
+        );
+        // Mid-sentence "Grace" at offset 7 must be suppressed; sentence-start "Grace" at offset 14 allowed;
+        // "elucidated" at offset 20 matched.
+        assert!(
+            !raw.iter().any(|c| c.gloss.start == 7),
+            "Mid-sentence 'Grace' must be suppressed: {raw:?}"
+        );
+        assert!(
+            raw.iter().any(|c| c.gloss.start == 14),
+            "Sentence-start 'Grace' should be evaluated: {raw:?}"
+        );
+        assert!(
+            raw.iter()
+                .any(|c| c.gloss.start == 20 && c.gloss.sense_id == 36391),
+            "Expected 'elucidated' at offset 20: {raw:?}"
+        );
+
+        // Quotes preserve sentence-start after '.' and non-sentence-enders reset it
+        pid = 0;
+        raw.clear();
+        WordWiseBuilder::scan_text_for_glosses(
+            "He stopped. \"Grace\" waited, \"Grace\"--Grace.",
+            &mut pid,
+            &dict,
+            &mut raw,
+        );
+        assert!(raw.iter().any(|c| c.gloss.start == 13));
+        assert!(!raw.iter().any(|c| c.gloss.start == 29));
+        assert!(!raw.iter().any(|c| c.gloss.start == 37));
+    }
+
+    #[test]
+    fn test_generate_from_book_skips_headings_with_exact_pid_parity() {
+        use crate::ir::{Block, BookIR, BookMetadata, Section, TextSpan};
+        use crate::packager::KfxPackager;
+        use std::io::Cursor;
+
+        let heading_text = "An Abstruse Chapter"; // 19 UTF-16 units
+        let ir = BookIR {
+            metadata: BookMetadata::default(),
+            sections: vec![Section {
+                id: "sec1".to_string(),
+                title: "Chapter 1".to_string(),
+                blocks: vec![
+                    Block::Heading {
+                        id: "h1".to_string(),
+                        level: 1,
+                        spans: vec![TextSpan {
+                            text: heading_text.to_string(),
+                            style: None,
+                            anchor_id: None,
+                            href: None,
+                            ruby: None,
+                        }],
+                        style: None,
+                    },
+                    Block::Paragraph {
+                        id: "p1".to_string(),
+                        spans: vec![TextSpan {
+                            text: "To elucidate.".to_string(),
+                            style: None,
+                            anchor_id: None,
+                            href: None,
+                            ruby: None,
+                        }],
+                        style: None,
+                    },
+                ],
+            }],
+            resources: std::collections::HashMap::new(),
+            toc: Vec::new(),
+            page_list: Vec::new(),
+            footnotes: std::collections::HashMap::new(),
+        };
+
+        let mut builder = WordWiseBuilder::new("B0TEST", "CR!TEST", "en", "en", "1");
+        assert!(builder.pacing.skip_headings);
+        let count = builder.generate_from_book(&ir);
+        assert_eq!(
+            count, 1,
+            "Heading gloss must be skipped: {:?}",
+            builder.glosses
+        );
+        let gloss = builder.glosses.values().next().unwrap();
+        assert_eq!(gloss.sense_id, 36391);
+        // sec1 root (1) + heading (19) + "To " (3) = 23
+        let expected_pid = 1 + crate::ir::str_utf16_len(heading_text) + 3;
+        assert_eq!(gloss.start, expected_pid);
+
+        // Cross-check exact PID length against KfxPackager's $265 position_id_map
+        let mut packager = KfxPackager::new(&ir, "EBOK");
+        let mut buf = Cursor::new(Vec::new());
+        packager.package(&mut buf).expect("package must succeed");
+        let pos_id_ent = packager
+            .entities
+            .iter()
+            .find(|e| e.chunk_type == crate::symbols::KfxSymbol::PositionIdMap as u32)
+            .expect("$265 position_id_map");
+        let vals = crate::ion::IonReader::new(&pos_id_ent.data)
+            .decode_all()
+            .unwrap();
+        let sym_contains = crate::symbols::KfxSymbol::Contains as u32;
+        let sym_len = crate::symbols::KfxSymbol::Length as u32;
+        let mut sec_len = None;
+        if let crate::ion::IonValue::Struct(fields) = &vals[0]
+            && let Some((_, crate::ion::IonValue::List(entries))) =
+                fields.iter().find(|(k, _)| *k == sym_contains)
+            && let Some(crate::ion::IonValue::Struct(s0)) = entries.first()
+        {
+            sec_len = s0
+                .iter()
+                .find(|(k, _)| *k == sym_len)
+                .and_then(|(_, v)| match v {
+                    crate::ion::IonValue::Int(n) => Some(*n as usize),
+                    _ => None,
+                });
+        }
+        assert_eq!(
+            sec_len,
+            Some(1 + crate::ir::str_utf16_len(heading_text) + 13)
+        );
+    }
+
+    #[test]
+    fn test_min_word_gap_and_min_distance_zero_escape() {
+        let raw = vec![
+            RawCandidate {
+                gloss: WordWiseGloss {
+                    start: 100,
+                    end: None,
+                    difficulty: 1,
+                    sense_id: 1,
+                    low_confidence: false,
+                },
+                word_len: 18, // ends at 118
+            },
+            RawCandidate {
+                gloss: WordWiseGloss {
+                    start: 120, // start delta 20 >= min_distance(20), but gap = 120 - 118 = 2 < min_word_gap(6)
+                    end: None,
+                    difficulty: 2,
+                    sense_id: 2,
+                    low_confidence: false,
+                },
+                word_len: 8,
+            },
+            RawCandidate {
+                gloss: WordWiseGloss {
+                    start: 124, // gap = 124 - 118 = 6 >= min_word_gap(6)
+                    end: None,
+                    difficulty: 3,
+                    sense_id: 3,
+                    low_confidence: false,
+                },
+                word_len: 8,
+            },
+        ];
+
+        let with_gap = WordWiseBuilder::filter_raw_candidates_priority_paced(
+            &raw,
+            &WordWisePacingConfig {
+                min_distance: 20,
+                min_word_gap: 6,
+                max_glosses_per_window_by_tier: None,
+                max_occurrences_per_sense: None,
+                repeat_cooldown_chars: 0,
+                ..WordWisePacingConfig::default()
+            },
+        );
+        assert_eq!(
+            with_gap.iter().map(|g| g.start).collect::<Vec<_>>(),
+            vec![100, 124]
+        );
+
+        // min_distance == 0 disables both min_distance and min_word_gap
+        let zero_dist = WordWiseBuilder::filter_raw_candidates_priority_paced(
+            &raw,
+            &WordWisePacingConfig {
+                min_distance: 0,
+                min_word_gap: 6,
+                max_glosses_per_window_by_tier: None,
+                max_occurrences_per_sense: None,
+                repeat_cooldown_chars: 0,
+                ..WordWisePacingConfig::default()
+            },
+        );
+        assert_eq!(
+            zero_dist.iter().map(|g| g.start).collect::<Vec<_>>(),
+            vec![100, 120, 124]
+        );
+    }
+
+    #[test]
+    fn test_sense_id_cooldown_and_max_occurrences_cap_with_occ_idx_priority() {
+        let mut raw = Vec::new();
+        // Same sense_id 777 appears 6 times: at 0, 5_000 (within cooldown 15_000 of 0),
+        // 20_000, 40_000, 60_000, 80_000.
+        for pos in [0usize, 5_000, 20_000, 40_000, 60_000, 80_000] {
+            raw.push(RawCandidate {
+                gloss: WordWiseGloss {
+                    start: pos,
+                    end: None,
+                    difficulty: 2,
+                    sense_id: 777,
+                    low_confidence: false,
+                },
+                word_len: 8,
+            });
+        }
+        // Equal-difficulty word sense_id 888 appears once at 20_005 (close to 20_000):
+        // its occ_idx == 0 must outrank sense 777's occ_idx == 2 at 20_000!
+        raw.push(RawCandidate {
+            gloss: WordWiseGloss {
+                start: 20_005,
+                end: None,
+                difficulty: 2,
+                sense_id: 888,
+                low_confidence: false,
+            },
+            word_len: 8,
+        });
+
+        let selected = WordWiseBuilder::filter_raw_candidates_priority_paced(
+            &raw,
+            &WordWisePacingConfig::default(),
+        );
+
+        let starts_777: Vec<usize> = selected
+            .iter()
+            .filter(|g| g.sense_id == 777)
+            .map(|g| g.start)
+            .collect();
+        assert_eq!(starts_777, vec![0, 40_000, 60_000]);
+        assert!(
+            selected
+                .iter()
+                .any(|g| g.sense_id == 888 && g.start == 20_005),
+            "First occurrence (occ_idx == 0) of sense 888 must take priority over repeat of sense 777"
+        );
+    }
+
+    #[test]
+    fn test_cumulative_tier_window_quotas_and_zero_window_edge_cases() {
+        let pacing = WordWisePacingConfig::default(); // Some([2, 3, 5, 9, 14])
+        let mut raw = Vec::new();
+        // Inside a single 800-char window (starts 0..750, 30 chars apart):
+        // 4 Diff-1, 4 Diff-2, 4 Diff-3, 6 Diff-4, 8 Diff-5 candidates
+        let mut pos = 0usize;
+        let mut sid = 1u32;
+        for (diff, count) in [(1u8, 4), (2, 4), (3, 4), (4, 6), (5, 8)] {
+            for _ in 0..count {
+                raw.push(RawCandidate {
+                    gloss: WordWiseGloss {
+                        start: pos,
+                        end: None,
+                        difficulty: diff,
+                        sense_id: sid,
+                        low_confidence: false,
+                    },
+                    word_len: 5,
+                });
+                pos += 30;
+                sid += 1;
+            }
+        }
+
+        let selected = WordWiseBuilder::filter_raw_candidates_priority_paced(&raw, &pacing);
+        let c1 = selected.iter().filter(|g| g.difficulty <= 1).count();
+        let c2 = selected.iter().filter(|g| g.difficulty <= 2).count();
+        let c3 = selected.iter().filter(|g| g.difficulty <= 3).count();
+        let c4 = selected.iter().filter(|g| g.difficulty <= 4).count();
+        let c5 = selected.iter().filter(|g| g.difficulty <= 5).count();
+        assert_eq!((c1, c2, c3, c4, c5), (2, 3, 5, 9, 14));
+
+        // Edge case: window_size == 0 with tier quota == 0 or max_glosses_per_window == 0 rejects
+        let zero_win_zero_flat = WordWiseBuilder::filter_raw_candidates_priority_paced(
+            &raw[..2],
+            &WordWisePacingConfig {
+                window_size: 0,
+                max_glosses_per_window: 0,
+                max_glosses_per_window_by_tier: None,
+                ..WordWisePacingConfig::default()
+            },
+        );
+        assert!(zero_win_zero_flat.is_empty());
+
+        let zero_win_zero_tier = WordWiseBuilder::filter_raw_candidates_priority_paced(
+            &raw[..2],
+            &WordWisePacingConfig {
+                window_size: 0,
+                max_glosses_per_window_by_tier: Some([0, 3, 5, 9, 14]),
+                ..WordWisePacingConfig::default()
+            },
+        );
+        assert!(zero_win_zero_tier.is_empty());
+
+        // window_size == 0 with quota >= 1 does not loop or panic
+        let zero_win_ok = WordWiseBuilder::filter_raw_candidates_priority_paced(
+            &raw[..2],
+            &WordWisePacingConfig {
+                window_size: 0,
+                min_distance: 10,
+                min_word_gap: 0,
+                ..WordWisePacingConfig::default()
+            },
+        );
+        assert_eq!(zero_win_ok.len(), 2);
+    }
+
+    #[test]
+    fn test_book_wide_fair_pruning_prevents_second_half_starvation() {
+        let mut raw = Vec::new();
+        for i in 0..10usize {
+            raw.push(RawCandidate {
+                gloss: WordWiseGloss {
+                    start: i * 500,
+                    end: None,
+                    difficulty: 1,
+                    sense_id: 1000 + i as u32,
+                    low_confidence: false,
+                },
+                word_len: 5,
+            });
+        }
+        for i in 0..100usize {
+            raw.push(RawCandidate {
+                gloss: WordWiseGloss {
+                    start: 10_000 + i * 900,
+                    end: None,
+                    difficulty: 5,
+                    sense_id: 2000 + i as u32,
+                    low_confidence: false,
+                },
+                word_len: 5,
+            });
+        }
+
+        let selected = WordWiseBuilder::filter_raw_candidates_priority_paced(
+            &raw,
+            &WordWisePacingConfig {
+                max_total_glosses: 30,
+                max_glosses_per_window_by_tier: None,
+                max_glosses_per_window: 100,
+                max_occurrences_per_sense: None,
+                repeat_cooldown_chars: 0,
+                ..WordWisePacingConfig::default()
+            },
+        );
+
+        assert_eq!(selected.len(), 30);
+        let diff1_count = selected.iter().filter(|g| g.difficulty == 1).count();
+        let diff5: Vec<&WordWiseGloss> = selected.iter().filter(|g| g.difficulty == 5).collect();
+        assert_eq!(
+            diff1_count, 10,
+            "All 10 harder Diff-1 glosses must be retained"
+        );
+        assert_eq!(diff5.len(), 20, "Remaining 20 slots go to Diff-5");
+        let first_half = diff5.iter().filter(|g| g.start < 55_000).count();
+        let second_half = diff5.iter().filter(|g| g.start >= 55_000).count();
+        assert!(
+            first_half >= 8 && second_half >= 8,
+            "Boundary tier must be uniformly sampled across both halves (first={first_half}, second={second_half})"
+        );
     }
 }

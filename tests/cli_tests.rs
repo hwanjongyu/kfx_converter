@@ -598,7 +598,7 @@ fn test_cli_zero_gloss_english_omits_word_wise_generated_line() {
 <html xmlns="http://www.w3.org/1999/xhtml">
 <head><title>Chapter 1</title></head>
 <body>
-  <p>The cat sat on the mat.</p>
+  <p>The cat sat on it.</p>
 </body>
 </html>"#;
     let epub_path = common::create_epub_with_xhtml(
