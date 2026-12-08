@@ -62,11 +62,6 @@ impl KindleStudio {
                         style.background = Some(Theme::bg_card_hover().into());
                         style
                     })
-                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
-                        for path in paths.paths() {
-                            this.handle_incoming_path(path, cx);
-                        }
-                    }))
                     .child(
                         div()
                             .text_xl()

@@ -710,8 +710,13 @@ impl ConversionPipeline {
             ),
         );
 
+        let sdr_deployed = if skip_local_sdr {
+            synced_to_device
+        } else {
+            sdr_error.is_none()
+        };
         let word_wise_kll_emitted =
-            kll_bytes.is_some() && word_wise_error.is_none() && sdr_error.is_none();
+            kll_bytes.is_some() && word_wise_error.is_none() && sdr_deployed;
 
         Ok(ConversionReport {
             input_path,
@@ -1214,6 +1219,53 @@ mod tests {
             log_text
         );
         assert!(log_text.contains("SYNC ok synced_kfx_path="));
+        assert!(
+            report.word_wise_kll_emitted,
+            "When skip_local_sdr == true and sync succeeds, word_wise_kll_emitted must be true"
+        );
+    }
+
+    #[test]
+    fn test_pipeline_word_wise_kll_emitted_false_when_skip_local_sdr_and_sync_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let kindle_root = temp.path().join("mock_kindle");
+        let docs_dir = kindle_root.join("documents");
+        std::fs::create_dir_all(&docs_dir).unwrap();
+        std::fs::create_dir_all(kindle_root.join("system")).unwrap();
+
+        // Pre-place a regular file at `documents/book.sdr` so Step 4 writes `documents/book.kfx`,
+        // Step 4b sets `skip_local_sdr = true` (`sdr_error = None`), and Step 5 fails trying to
+        // create the `book.sdr` directory.
+        std::fs::write(docs_dir.join("book.sdr"), b"obstacle").unwrap();
+
+        let epub_path = temp.path().join("book.epub");
+        create_test_epub(&epub_path);
+        let output_kfx = docs_dir.join("book.kfx");
+        let log_path = temp.path().join("skip_sdr_sync_fail.log");
+
+        let options = ConversionOptions {
+            content_type: "EBOK".into(),
+            word_wise: true,
+            auto_deploy: true,
+            device_root: Some(kindle_root),
+        };
+
+        let report = ConversionPipeline::run_with_log_path(
+            &epub_path,
+            Some(&output_kfx),
+            &options,
+            Some(&log_path),
+            None::<fn(f32, &str)>,
+        )
+        .expect("Pipeline must still succeed locally even if device sync fails");
+
+        assert!(!report.synced_to_device);
+        assert!(report.sync_error.is_some());
+        assert!(report.sdr_error.is_none());
+        assert!(
+            !report.word_wise_kll_emitted,
+            "When skip_local_sdr == true and sync fails, word_wise_kll_emitted must be false"
+        );
     }
 
     #[test]

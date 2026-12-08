@@ -131,6 +131,38 @@ pub struct WordWiseBuilder {
     window_positions: Vec<usize>,
 }
 
+fn is_non_sentence_ending_dot_token(token: &str) -> bool {
+    let trimmed = token.trim_matches(|c: char| c == '\'' || c == '’' || c == '-');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut chars = trimmed.chars();
+    if let (Some(c), None) = (chars.next(), chars.next())
+        && c.is_uppercase()
+    {
+        return true;
+    }
+    matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "mr" | "mrs"
+            | "ms"
+            | "dr"
+            | "st"
+            | "prof"
+            | "rev"
+            | "capt"
+            | "gen"
+            | "col"
+            | "sgt"
+            | "lt"
+            | "hon"
+            | "jr"
+            | "sr"
+            | "vs"
+            | "etc"
+    )
+}
+
 impl WordWiseBuilder {
     fn normalize_lang(lang: &str) -> String {
         let trimmed = lang.trim().to_ascii_lowercase();
@@ -545,6 +577,9 @@ impl WordWiseBuilder {
                 }
                 word_str.push(ch);
             } else {
+                let keep_mid_sentence = ch == '.'
+                    && word_char_start.is_some()
+                    && is_non_sentence_ending_dot_token(&word_str);
                 if let Some(start_c) = word_char_start.take() {
                     Self::flush_scanned_word(
                         &mut word_str,
@@ -557,7 +592,12 @@ impl WordWiseBuilder {
                     at_sentence_start = false;
                 }
                 match ch {
-                    '.' | '!' | '?' | '…' | '\n' => at_sentence_start = true,
+                    '.' => {
+                        if !keep_mid_sentence {
+                            at_sentence_start = true;
+                        }
+                    }
+                    '!' | '?' | '…' | '\n' => at_sentence_start = true,
                     ' ' | '\t' | '\r' | '"' | '\'' | '“' | '”' | '‘' | '’' | '(' | ')' | '['
                     | ']' => {}
                     _ => at_sentence_start = false,
@@ -2709,5 +2749,164 @@ mod tests {
             .map(|r| r.unwrap())
             .collect();
         assert_eq!(sense_ids, vec![galvanize.1, hiatus.1, led.1]);
+    }
+
+    #[test]
+    fn test_abbreviation_and_initial_periods_do_not_trigger_sentence_start() {
+        let dict = super::super::dictionary::LemmaDictionary::new();
+
+        // Sanity-check helper covers all 17 abbreviations (case-insensitive) and single uppercase initials,
+        // while excluding lowercase single letters and ordinary words.
+        for abbr in [
+            "Mr", "MRS", "ms", "Dr", "st", "Prof", "Rev", "Capt", "Gen", "Col", "Sgt", "Lt", "Hon",
+            "Jr", "Sr", "vs", "etc", "A", "J", "R",
+        ] {
+            assert!(
+                is_non_sentence_ending_dot_token(abbr),
+                "Expected {abbr:?} to be treated as non-sentence-ending before '.'"
+            );
+        }
+        for normal in ["", "a", "it", "Hello", "ab", "Mr "] {
+            assert!(
+                !is_non_sentence_ending_dot_token(normal),
+                "Expected {normal:?} NOT to suppress sentence-start after '.'"
+            );
+        }
+
+        // Verify a word in the dictionary that is gated when mid-sentence Title-Case
+        let target_title = [
+            "Grave", "Sage", "Earnest", "Noble", "Foster", "Pierce", "Grace",
+        ]
+        .into_iter()
+        .find(|w| {
+            dict.lookup_with_context(w, 3, true).is_some()
+                && dict.lookup_with_context(w, 3, false).is_none()
+        })
+        .expect("Expected at least one Title-Case vocabulary word in dictionary");
+        let target_sense = dict
+            .lookup_with_context(target_title, 3, true)
+            .expect("Target word must resolve at sentence start")
+            .1;
+
+        let scan_senses = |line: &str| -> Vec<(usize, u32)> {
+            let mut pid = 0usize;
+            let mut raw = Vec::new();
+            WordWiseBuilder::scan_text_for_glosses(line, &mut pid, &dict, &mut raw);
+            raw.into_iter()
+                .map(|c| (c.gloss.start, c.gloss.sense_id))
+                .collect()
+        };
+
+        // 1. Abbreviations and chained initials before Title-Case surname must suppress glossing
+        for line in [
+            format!("Mr. {target_title} arrived."),
+            format!("Dr. {target_title} spoke."),
+            format!("Prof. {target_title} lectured."),
+            format!("Capt. {target_title} sailed."),
+            format!("J. R. R. {target_title} wrote."),
+            format!("A. {target_title} left."),
+            format!("Compare X vs. {target_title}."),
+            format!("Read etc. {target_title} notes."),
+        ] {
+            let target_off = line.find(target_title).unwrap();
+            let senses = scan_senses(&line);
+            assert!(
+                !senses
+                    .iter()
+                    .any(|&(start, sid)| start == target_off && sid == target_sense),
+                "Post-abbreviation/initial {target_title:?} in {line:?} must NOT be glossed (got {senses:?})"
+            );
+        }
+
+        // 2. Normal periods, lowercase 'a.', space before '.', and newline after abbreviation DO start a sentence
+        for line in [
+            format!("He left. {target_title} consequences followed."),
+            format!("Is that a. {target_title}?"),
+            format!("Mr . {target_title} arrived."),
+            format!("Mr.\n{target_title} arrived."),
+        ] {
+            let target_off = crate::ir::str_utf16_len(&line[..line.find(target_title).unwrap()]);
+            let senses = scan_senses(&line);
+            assert!(
+                senses
+                    .iter()
+                    .any(|&(start, sid)| start == target_off && sid == target_sense),
+                "Sentence-start {target_title:?} in {line:?} MUST be glossed (got {senses:?})"
+            );
+        }
+
+        // 3. End-to-end WordWiseBuilder::generate_from_book verification
+        use crate::ir::{Block, BookIR, BookMetadata, Section, TextSpan};
+        let p_abbr_text = format!("Mr. {target_title} arrived.");
+        let p_init_text = format!("J. R. R. {target_title} wrote.");
+        let p_sent_text = format!("He left. {target_title} consequences followed.");
+        let p1_len = crate::ir::str_utf16_len(&p_abbr_text);
+        let p2_len = crate::ir::str_utf16_len(&p_init_text);
+        let book = BookIR {
+            metadata: BookMetadata::default(),
+            sections: vec![Section {
+                id: "sec1".to_string(),
+                title: "Chapter 1".to_string(),
+                blocks: vec![
+                    Block::Paragraph {
+                        id: "p1".to_string(),
+                        spans: vec![TextSpan {
+                            text: p_abbr_text,
+                            style: None,
+                            anchor_id: None,
+                            href: None,
+                            ruby: None,
+                        }],
+                        style: None,
+                    },
+                    Block::Paragraph {
+                        id: "p2".to_string(),
+                        spans: vec![TextSpan {
+                            text: p_init_text,
+                            style: None,
+                            anchor_id: None,
+                            href: None,
+                            ruby: None,
+                        }],
+                        style: None,
+                    },
+                    Block::Paragraph {
+                        id: "p3".to_string(),
+                        spans: vec![TextSpan {
+                            text: p_sent_text.clone(),
+                            style: None,
+                            anchor_id: None,
+                            href: None,
+                            ruby: None,
+                        }],
+                        style: None,
+                    },
+                ],
+            }],
+            resources: std::collections::HashMap::new(),
+            toc: Vec::new(),
+            page_list: Vec::new(),
+            footnotes: std::collections::HashMap::new(),
+        };
+        let mut builder = WordWiseBuilder::new("B0P21TEST", "CR!P21TEST", "en", "en", "1");
+        builder.pacing.min_distance = 0;
+        builder.pacing.min_word_gap = 0;
+        builder.generate_from_book(&book);
+        let emitted_target_glosses: Vec<usize> = builder
+            .glosses
+            .values()
+            .filter(|g| g.sense_id == target_sense)
+            .map(|g| g.start)
+            .collect();
+        let expected_p3_start = 1
+            + p1_len
+            + p2_len
+            + crate::ir::str_utf16_len(&p_sent_text[..p_sent_text.find(target_title).unwrap()]);
+        assert_eq!(
+            emitted_target_glosses,
+            vec![expected_p3_start],
+            "Only sentence-start {target_title:?} after 'He left.' must emit in end-to-end Word Wise (got {:?})",
+            builder.glosses
+        );
     }
 }

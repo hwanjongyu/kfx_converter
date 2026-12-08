@@ -307,7 +307,21 @@ pub fn sync_to_device(
             unsafe { libc::sync() };
         }
     }
-    #[cfg(all(unix, not(target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    if !is_mtp_path(device_root) {
+        use std::os::unix::io::AsRawFd;
+        let synced = std::fs::File::open(&dest_kfx_path)
+            .or_else(|_| std::fs::File::open(device_root))
+            .is_ok_and(|f| {
+                // SAFETY: `f` is an open `File` whose raw fd remains valid for `fcntl(F_FULLFSYNC)`.
+                unsafe { libc::fcntl(f.as_raw_fd(), libc::F_FULLFSYNC) != -1 }
+            });
+        if !synced {
+            // SAFETY: `libc::sync` takes no arguments and flushes kernel buffers without pointer access.
+            unsafe { libc::sync() };
+        }
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
     if !is_mtp_path(device_root) {
         // SAFETY: `libc::sync` takes no arguments and flushes kernel buffers without pointer access.
         unsafe { libc::sync() };
