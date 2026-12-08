@@ -866,6 +866,13 @@ fn is_title_case(s: &str) -> bool {
     first.is_uppercase() && chars.any(|c| c.is_lowercase())
 }
 
+fn is_plural_all_upper(s: &str) -> bool {
+    let Some(prefix) = s.strip_suffix('s') else {
+        return false;
+    };
+    prefix.chars().filter(|c| c.is_ascii_uppercase()).count() >= 2 && is_all_upper(prefix)
+}
+
 fn is_ascii_vowel(b: u8) -> bool {
     matches!(b, b'a' | b'e' | b'i' | b'o' | b'u')
 }
@@ -1002,6 +1009,7 @@ impl LemmaDictionary {
             .unwrap_or(raw_trimmed);
 
         let is_upper = is_all_upper(raw_base);
+        let plural_upper = is_plural_all_upper(raw_base);
         let title_case = is_title_case(raw_base);
 
         let mut clean = raw_base.to_lowercase();
@@ -1017,7 +1025,7 @@ impl LemmaDictionary {
             return None;
         }
 
-        if !at_sentence_start && title_case {
+        if !at_sentence_start && title_case && !plural_upper {
             return None;
         }
 
@@ -1030,6 +1038,9 @@ impl LemmaDictionary {
         }
 
         let probe_stem = |s: &str| -> StemOutcome {
+            if acronyms.contains(s) && !(is_upper || plural_upper) {
+                return StemOutcome::CommonStop;
+            }
             if s.len() >= min_word_len
                 && let Some(&res) = vocab.get(s)
             {
@@ -1053,7 +1064,7 @@ impl LemmaDictionary {
             }
         }
 
-        // 2. -es (sibilant / -o vs non-sibilant +e) and bare -s
+        // 2. -es (sibilant / -o vs non-sibilant +e / single -s) and bare -s
         if let Some(stem) = clean.strip_suffix("es") {
             let is_sibilant_or_o = stem.ends_with("ss")
                 || stem.ends_with("sh")
@@ -1062,16 +1073,30 @@ impl LemmaDictionary {
                 || stem.ends_with('z')
                 || stem.ends_with('o');
             if is_sibilant_or_o {
-                return match probe_stem(stem) {
+                match probe_stem(stem) {
+                    StemOutcome::Found(res) => return Some(res),
+                    StemOutcome::CommonStop => return None,
+                    StemOutcome::Miss => {}
+                }
+                let with_e = format!("{stem}e");
+                return match probe_stem(&with_e) {
                     StemOutcome::Found(res) => Some(res),
                     StemOutcome::CommonStop | StemOutcome::Miss => None,
                 };
             }
             let with_e = format!("{stem}e");
-            return match probe_stem(&with_e) {
-                StemOutcome::Found(res) => Some(res),
-                StemOutcome::CommonStop | StemOutcome::Miss => None,
-            };
+            match probe_stem(&with_e) {
+                StemOutcome::Found(res) => return Some(res),
+                StemOutcome::CommonStop => return None,
+                StemOutcome::Miss => {}
+            }
+            if stem.ends_with('s') {
+                return match probe_stem(stem) {
+                    StemOutcome::Found(res) => Some(res),
+                    StemOutcome::CommonStop | StemOutcome::Miss => None,
+                };
+            }
+            return None;
         } else if let Some(stem) = clean.strip_suffix('s') {
             return match probe_stem(stem) {
                 StemOutcome::Found(res) => Some(res),
@@ -1690,5 +1715,167 @@ mod tests {
             dict.lookup("mats", 3),
             vocab.get("mats").or_else(|| vocab.get("mat")).copied()
         );
+    }
+
+    #[test]
+    fn test_es_stemming_sibilant_plus_e_and_single_s_recovery() {
+        let dict = LemmaDictionary::new();
+        let vocab = VOCAB_MAP.get_or_init(parse_builtin_and_ground_truth_vocab);
+
+        // Positive -ze/-che/-she/-sse/-xe/-oe lookups that must fall through on bare stem Miss to +e
+        for (inflected, base) in [
+            ("galvanizes", "galvanize"),
+            ("scrutinizes", "scrutinize"),
+            ("utilizes", "utilize"),
+            ("seizes", "seize"),
+            ("avalanches", "avalanche"),
+            ("caches", "cache"),
+            ("canoes", "canoe"),
+            ("finesses", "finesse"),
+        ] {
+            assert_eq!(
+                dict.lookup(inflected, 3),
+                vocab.get(base).copied(),
+                "'{inflected}' must resolve to '{base}'"
+            );
+        }
+
+        // Positive single-s -es lookups that must fall through on +e Miss to bare -s stem
+        for (inflected, base) in [
+            ("hiatuses", "hiatus"),
+            ("nexuses", "nexus"),
+            ("caucuses", "caucus"),
+            ("biases", "bias"),
+            ("aliases", "alias"),
+        ] {
+            assert_eq!(
+                dict.lookup(inflected, 3),
+                vocab.get(base).copied(),
+                "'{inflected}' must resolve to '{base}'"
+            );
+        }
+
+        // CommonStop short-circuiting and non-sibilant +e priority remain intact
+        assert_eq!(dict.lookup("passes", 3), None);
+        assert_eq!(dict.lookup("crosses", 3), None);
+        assert_eq!(dict.lookup("boxes", 3), None);
+        assert_eq!(dict.lookup("phones", 3), None);
+        assert_eq!(dict.lookup("does", 3), None);
+        assert_eq!(dict.lookup("goes", 3), None);
+        assert_eq!(dict.lookup("poles", 3), vocab.get("pole").copied());
+
+        // axes: bare stem "ax" is len 2 < min_word_len = 3 (Miss), falls through to +e ("axe")
+        assert_eq!(dict.lookup("axes", 3), vocab.get("axe").copied());
+
+        // -se words probe +e ("rose", "corpse", etc.) before single-s fallback (never "corps"/"curs")
+        for (inflected, base) in [
+            ("roses", "rose"),
+            ("curses", "curse"),
+            ("cases", "case"),
+            ("corpses", "corpse"),
+            ("muses", "muse"),
+            ("loses", "lose"),
+            ("uses", "use"),
+        ] {
+            assert_eq!(
+                dict.lookup(inflected, 3),
+                vocab.get(base).copied(),
+                "'{inflected}' must resolve via +e '{base}' before bare stem"
+            );
+        }
+
+        // Non-'s' non-sibilant stems never fall back to bare stem ("mat", "bit", "can")
+        assert_eq!(dict.lookup("bites", 3), vocab.get("bite").copied());
+        assert_eq!(dict.lookup("mates", 3), vocab.get("mate").copied());
+        assert_eq!(dict.lookup("canes", 3), vocab.get("cane").copied());
+    }
+
+    #[test]
+    fn test_is_plural_all_upper_and_acronym_plural_gating() {
+        for valid in [
+            "LEDs", "APIs", "URLs", "CPUs", "PCs", "ATMs", "ROMs", "IDEs", "CD-ROMs",
+        ] {
+            assert!(
+                is_plural_all_upper(valid),
+                "is_plural_all_upper({valid:?}) must be true"
+            );
+        }
+        for invalid in [
+            "Leds", "leds", "LED", "LEDS", "Ms", "Us", "Los", "Grace", "s", "",
+        ] {
+            assert!(
+                !is_plural_all_upper(invalid),
+                "is_plural_all_upper({invalid:?}) must be false"
+            );
+        }
+
+        let dict = LemmaDictionary::new();
+        let vocab = VOCAB_MAP.get_or_init(parse_builtin_and_ground_truth_vocab);
+
+        for lower_or_title in [
+            "leds", "Leds", "urls", "Urls", "roms", "atms", "cpus", "apis", "dvds", "ide", "Ide",
+            "usbs", "Usbs",
+        ] {
+            assert_eq!(
+                dict.lookup_with_context(lower_or_title, 3, true),
+                None,
+                "sentence-start {lower_or_title:?} must be gated as acronym"
+            );
+            assert_eq!(
+                dict.lookup_with_context(lower_or_title, 3, false),
+                None,
+                "mid-sentence {lower_or_title:?} must be gated as acronym"
+            );
+        }
+
+        // "ides" is itself a direct English lemma in WWK1 ("Ides of March"), whereas "IDE" / "IDEs"
+        // are allowed when uppercase.
+        assert_eq!(
+            dict.lookup_with_context("ides", 3, true),
+            vocab.get("ides").copied()
+        );
+
+        for (plural, stem) in [
+            ("LEDs", "led"),
+            ("URLs", "url"),
+            ("ROMs", "rom"),
+            ("ATMs", "atm"),
+            ("CPUs", "cpu"),
+            ("LEDS", "led"),
+            ("LED's", "led"),
+            ("LEDs'", "led"),
+            ("CD-ROMs", "cd-rom"),
+        ] {
+            assert_eq!(
+                dict.lookup_with_context(plural, 3, false),
+                vocab.get(stem).copied(),
+                "mid-sentence {plural:?} must resolve via {stem:?}"
+            );
+            assert_eq!(
+                dict.lookup_with_context(plural, 3, true),
+                vocab.get(stem).copied(),
+                "sentence-start {plural:?} must resolve via {stem:?}"
+            );
+        }
+
+        assert_eq!(
+            dict.lookup_with_context("APIs", 3, false),
+            dict.lookup("API", 3),
+            "mid-sentence 'APIs' must not be suppressed by Title-Case guard"
+        );
+        assert_eq!(
+            dict.lookup_with_context("APIs", 3, true),
+            dict.lookup("API", 3),
+            "sentence-start 'APIs' must match 'API'"
+        );
+
+        // Mid-sentence Title-Case proper nouns remain suppressed
+        for proper_noun in ["Ms", "Los", "Gus", "Grace"] {
+            assert_eq!(
+                dict.lookup_with_context(proper_noun, 3, false),
+                None,
+                "mid-sentence proper noun {proper_noun:?} must remain suppressed"
+            );
+        }
     }
 }

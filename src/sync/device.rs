@@ -311,9 +311,14 @@ const FSCTL_UNLOCK_VOLUME: u32 = 0x0009_001C;
 #[cfg(windows)]
 const FSCTL_DISMOUNT_VOLUME: u32 = 0x0009_0020;
 #[cfg(windows)]
+const IOCTL_STORAGE_MEDIA_REMOVAL: u32 = 0x002D_4804;
+#[cfg(windows)]
 const IOCTL_STORAGE_EJECT_MEDIA: u32 = 0x002D_4808;
 #[cfg(windows)]
 const ERROR_INVALID_FUNCTION: u32 = 1;
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_SHARING_VIOLATION: u32 = 32;
+const ERROR_LOCK_VIOLATION: u32 = 33;
 #[cfg(windows)]
 const ERROR_NOT_SUPPORTED: u32 = 50;
 
@@ -361,6 +366,52 @@ unsafe extern "system" {
     ) -> i32;
     fn CloseHandle(hObject: *mut core::ffi::c_void) -> i32;
     fn GetLastError() -> u32;
+}
+
+/// Normalizes a Windows path or device path into a root path suitable for Win32
+/// `GetDriveTypeW` / `GetVolumeInformationW` (`X:\` or `\\server\share\`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn windows_drive_root_for_api(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let trimmed_prefix = if let Some(rest) = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix(r"\\.\"))
+    {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            rest.to_string()
+        } else if let Some(unc_rest) = rest
+            .strip_prefix("UNC\\")
+            .or_else(|| rest.strip_prefix("unc\\"))
+        {
+            format!(r"\\{}", unc_rest)
+        } else {
+            raw.into_owned()
+        }
+    } else {
+        raw.into_owned()
+    };
+
+    let bytes = trimmed_prefix.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return format!("{}:\\", (bytes[0] as char).to_ascii_uppercase());
+    }
+
+    let mut normalized = trimmed_prefix.replace('/', "\\");
+    if !normalized.is_empty() && !normalized.ends_with('\\') {
+        normalized.push('\\');
+    }
+    normalized
+}
+
+/// Returns `true` when a Win32 error code represents transient lock/sharing contention
+/// during `FSCTL_LOCK_VOLUME`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn is_transient_windows_lock_error(code: u32) -> bool {
+    matches!(
+        code,
+        ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION
+    )
 }
 
 /// Extracts a Win32 volume namespace device path (`\\.\X:`) from a Windows drive root or path.
@@ -417,9 +468,7 @@ impl Drop for VolumeGuard {
 }
 
 #[cfg(windows)]
-fn windows_last_error(op: &str, volume: &str) -> SyncError {
-    // SAFETY: `GetLastError` reads thread-local Win32 error state with no pointer arguments.
-    let code = unsafe { GetLastError() };
+fn windows_last_error_for_code(op: &str, volume: &str, code: u32) -> SyncError {
     let os_err = std::io::Error::from_raw_os_error(code as i32);
     SyncError::Io(std::io::Error::new(
         os_err.kind(),
@@ -428,6 +477,13 @@ fn windows_last_error(op: &str, volume: &str) -> SyncError {
             op, volume, code, os_err
         ),
     ))
+}
+
+#[cfg(windows)]
+fn windows_last_error(op: &str, volume: &str) -> SyncError {
+    // SAFETY: `GetLastError` reads thread-local Win32 error state with no pointer arguments.
+    let code = unsafe { GetLastError() };
+    windows_last_error_for_code(op, volume, code)
 }
 
 #[cfg(windows)]
@@ -454,7 +510,22 @@ fn windows_eject_volume(root: &Path) -> Result<(), SyncError> {
         )
     };
     if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-        return Err(windows_last_error("CreateFileW", &volume_path));
+        // SAFETY: `GetLastError` reads thread-local Win32 error state with no pointer arguments.
+        let code = unsafe { GetLastError() };
+        if code == ERROR_ACCESS_DENIED {
+            return Err(SyncError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "CreateFileW failed for {} (Win32 error 5: Access Denied). Close any Explorer windows, terminal sessions, or programs accessing the Kindle drive, or run as Administrator / use Windows 'Safely Remove Hardware'.",
+                    volume_path
+                ),
+            )));
+        }
+        return Err(windows_last_error_for_code(
+            "CreateFileW",
+            &volume_path,
+            code,
+        ));
     }
     let mut guard = VolumeGuard {
         handle,
@@ -469,7 +540,7 @@ fn windows_eject_volume(root: &Path) -> Result<(), SyncError> {
     let ioctl_no_buf = |code: u32, op: &str| -> Result<(), SyncError> {
         let mut bytes_returned: u32 = 0;
         // SAFETY: `guard.handle` is a valid open volume handle; null buffers with zero size
-        // match the Win32 `FSCTL_LOCK_VOLUME`/`FSCTL_DISMOUNT_VOLUME`/`IOCTL_STORAGE_EJECT_MEDIA` contract.
+        // match the Win32 `FSCTL_LOCK_VOLUME`/`FSCTL_DISMOUNT_VOLUME`/`FSCTL_UNLOCK_VOLUME` contract.
         let ok = unsafe {
             DeviceIoControl(
                 guard.handle,
@@ -489,9 +560,86 @@ fn windows_eject_volume(root: &Path) -> Result<(), SyncError> {
         }
     };
 
-    ioctl_no_buf(FSCTL_LOCK_VOLUME, "FSCTL_LOCK_VOLUME")?;
+    const MAX_LOCK_ATTEMPTS: usize = 10;
+    let mut lock_attempt = 0usize;
+    loop {
+        lock_attempt += 1;
+        let mut bytes_returned: u32 = 0;
+        // SAFETY: `guard.handle` is a valid open volume handle; null buffers with zero size
+        // match the Win32 `FSCTL_LOCK_VOLUME` contract.
+        let ok = unsafe {
+            DeviceIoControl(
+                guard.handle,
+                FSCTL_LOCK_VOLUME,
+                core::ptr::null(),
+                0,
+                core::ptr::null_mut(),
+                0,
+                &mut bytes_returned,
+                core::ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            break;
+        }
+        // SAFETY: `GetLastError` reads thread-local Win32 error state with no pointer arguments.
+        let code = unsafe { GetLastError() };
+        if is_transient_windows_lock_error(code) {
+            if lock_attempt >= MAX_LOCK_ATTEMPTS {
+                let os_err = std::io::Error::from_raw_os_error(code as i32);
+                return Err(SyncError::Io(std::io::Error::new(
+                    os_err.kind(),
+                    format!(
+                        "FSCTL_LOCK_VOLUME failed for {} after {} attempts (Win32 error {}: {}). Another application (Windows Explorer, Search Indexer, or antivirus) is still holding open files on the Kindle volume.",
+                        volume_path, MAX_LOCK_ATTEMPTS, code, os_err
+                    ),
+                )));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        } else {
+            return Err(windows_last_error_for_code(
+                "FSCTL_LOCK_VOLUME",
+                &volume_path,
+                code,
+            ));
+        }
+    }
     guard.locked = true;
     ioctl_no_buf(FSCTL_DISMOUNT_VOLUME, "FSCTL_DISMOUNT_VOLUME")?;
+
+    #[repr(C)]
+    struct PreventMediaRemoval {
+        prevent_media_removal: u8,
+    }
+    let pmr = PreventMediaRemoval {
+        prevent_media_removal: 0,
+    };
+    let mut removal_bytes: u32 = 0;
+    // SAFETY: `guard.handle` is a valid open volume handle and `pmr` is a valid
+    // `PREVENT_MEDIA_REMOVAL` buffer (`#[repr(C)]`, 1 byte) for `IOCTL_STORAGE_MEDIA_REMOVAL`.
+    let removal_ok = unsafe {
+        DeviceIoControl(
+            guard.handle,
+            IOCTL_STORAGE_MEDIA_REMOVAL,
+            (&raw const pmr).cast::<core::ffi::c_void>(),
+            core::mem::size_of::<PreventMediaRemoval>() as u32,
+            core::ptr::null_mut(),
+            0,
+            &mut removal_bytes,
+            core::ptr::null_mut(),
+        )
+    };
+    if removal_ok == 0 {
+        // SAFETY: `GetLastError` reads thread-local Win32 error state with no pointer arguments.
+        let code = unsafe { GetLastError() };
+        if code != ERROR_INVALID_FUNCTION && code != ERROR_NOT_SUPPORTED {
+            eprintln!(
+                "Warning: IOCTL_STORAGE_MEDIA_REMOVAL failed for {} (Win32 error {}); attempting media eject anyway.",
+                volume_path, code
+            );
+        }
+    }
+
     let mut eject_bytes: u32 = 0;
     // SAFETY: `guard.handle` is a valid open volume handle; null buffers with zero size
     // match the Win32 `IOCTL_STORAGE_EJECT_MEDIA` contract.
@@ -844,12 +992,12 @@ pub(crate) fn is_mounted_kindle_root(path: &Path) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
-        let wide: Vec<u16> = path
-            .as_os_str()
+        let root_for_api = windows_drive_root_for_api(path);
+        let wide: Vec<u16> = std::ffi::OsStr::new(&root_for_api)
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        // SAFETY: `wide` is a valid NUL-terminated UTF-16 path.
+        // SAFETY: `wide` is a valid NUL-terminated UTF-16 root path.
         unsafe { GetDriveTypeW(wide.as_ptr()) == DRIVE_REMOVABLE }
     }
 
@@ -995,8 +1143,8 @@ pub(crate) fn detect_device_info_with_override(
         for drive in b'D'..=b'Z' {
             let drive_str = format!("{}:\\", drive as char);
             let drive_path = PathBuf::from(&drive_str);
-            let wide: Vec<u16> = drive_path
-                .as_os_str()
+            let root_for_api = windows_drive_root_for_api(&drive_path);
+            let wide: Vec<u16> = std::ffi::OsStr::new(&root_for_api)
                 .encode_wide()
                 .chain(std::iter::once(0))
                 .collect();
@@ -1989,5 +2137,32 @@ mod tests {
         }
         let plain = Path::new("/run/user/1000/gvfs/mtp:host=Kindle");
         assert_eq!(extract_mtp_mount_root(plain), plain);
+    }
+
+    #[test]
+    fn test_windows_drive_root_for_api_and_transient_lock_errors() {
+        for (input, expected) in [
+            ("e:", r"E:\"),
+            (r"E:\", r"E:\"),
+            ("E:/", r"E:\"),
+            (r"E:\documents\book.kfx", r"E:\"),
+            (r"\\?\e:\", r"E:\"),
+            (r"\\.\E:", r"E:\"),
+            (r"\\server\share", r"\\server\share\"),
+            (r"\\?\UNC\server\share", r"\\server\share\"),
+        ] {
+            assert_eq!(
+                windows_drive_root_for_api(Path::new(input)),
+                expected,
+                "input {input:?}"
+            );
+        }
+
+        for code in [5u32, 32, 33] {
+            assert!(is_transient_windows_lock_error(code));
+        }
+        for code in [1u32, 2, 50] {
+            assert!(!is_transient_windows_lock_error(code));
+        }
     }
 }

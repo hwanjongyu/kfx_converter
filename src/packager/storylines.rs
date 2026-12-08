@@ -820,6 +820,34 @@ impl<'a> KfxPackager<'a> {
             .or_insert(target);
     }
 
+    fn any_sibling_has_anchor(
+        &self,
+        section_data: &[super::SectionPackData],
+        indices: &[usize],
+        anchor: &str,
+    ) -> bool {
+        let anchor_str = anchor.to_string();
+        for &idx in indices {
+            let Some(sec) = section_data.get(idx) else {
+                continue;
+            };
+            let norm_raw = self.section_target_index.norm_raw_id(idx);
+            if self
+                .anchor_targets
+                .contains_key(&(sec.raw_id.clone(), anchor_str.clone()))
+                || self
+                    .anchor_targets
+                    .contains_key(&(sec.name.clone(), anchor_str.clone()))
+                || self
+                    .anchor_targets
+                    .contains_key(&(norm_raw.to_string(), anchor_str.clone()))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     fn has_concrete_anchor_target(
         &self,
         section_data: &[super::SectionPackData],
@@ -831,23 +859,13 @@ impl<'a> KfxPackager<'a> {
             let base_src = super::navigation::strip_part_suffix(source_raw_id);
             let norm_src = Self::normalize_ir_path(source_raw_id);
             let base_norm_src = super::navigation::strip_part_suffix(&norm_src);
-            for sec in section_data {
-                let sec_norm = Self::normalize_ir_path(&sec.raw_id);
-                if (super::navigation::strip_part_suffix(&sec.raw_id) == base_src
-                    || (!base_norm_src.is_empty()
-                        && super::navigation::strip_part_suffix(&sec_norm) == base_norm_src))
-                    && (self
-                        .anchor_targets
-                        .contains_key(&(sec.raw_id.clone(), anchor.to_string()))
-                        || self
-                            .anchor_targets
-                            .contains_key(&(sec.name.clone(), anchor.to_string()))
-                        || self
-                            .anchor_targets
-                            .contains_key(&(sec_norm, anchor.to_string())))
-                {
-                    return true;
-                }
+            let (raw_sibs, norm_sibs) = self
+                .section_target_index
+                .sibling_indices_stripped(base_src, base_norm_src);
+            if self.any_sibling_has_anchor(section_data, raw_sibs, anchor)
+                || self.any_sibling_has_anchor(section_data, norm_sibs, anchor)
+            {
+                return true;
             }
             return self.global_anchor_targets.contains_key(anchor);
         }
@@ -865,25 +883,11 @@ impl<'a> KfxPackager<'a> {
         }
         let stripped_sec = super::navigation::strip_part_suffix(sec_part);
         let stripped_norm = super::navigation::strip_part_suffix(&norm_sec);
-        for sec in section_data {
-            let sec_norm = Self::normalize_ir_path(&sec.raw_id);
-            if (super::navigation::strip_part_suffix(&sec.raw_id) == stripped_sec
-                || (!stripped_norm.is_empty()
-                    && super::navigation::strip_part_suffix(&sec_norm) == stripped_norm))
-                && (self
-                    .anchor_targets
-                    .contains_key(&(sec.raw_id.clone(), anchor.to_string()))
-                    || self
-                        .anchor_targets
-                        .contains_key(&(sec.name.clone(), anchor.to_string()))
-                    || self
-                        .anchor_targets
-                        .contains_key(&(sec_norm, anchor.to_string())))
-            {
-                return true;
-            }
-        }
-        false
+        let (raw_sibs, norm_sibs) = self
+            .section_target_index
+            .sibling_indices_stripped(stripped_sec, stripped_norm);
+        self.any_sibling_has_anchor(section_data, raw_sibs, anchor)
+            || self.any_sibling_has_anchor(section_data, norm_sibs, anchor)
     }
 
     /// Looks up footnote popup text for an internal link from `BookIR.footnotes`.
@@ -1669,6 +1673,8 @@ impl<'a> KfxPackager<'a> {
             );
         }
 
+        self.section_target_index = super::navigation::SectionTargetIndex::build(&section_data);
+
         // Synthesize appended "endnotes" section strictly AFTER real sections when orphan
         // BookIR.footnotes entries lack a concrete in-flow target block.
         let mut missing_endnotes: Vec<(String, String)> = Vec::new();
@@ -2166,7 +2172,9 @@ impl<'a> KfxPackager<'a> {
     ) -> (Vec<SectionPackData>, HashSet<u32>) {
         let (mut section_data, pending_storylines, mut used_styles) =
             self.build_storylines_and_sections_pass1(symbols, styles);
-        self.section_target_index = super::navigation::SectionTargetIndex::build(&section_data);
+        if !self.section_target_index.matches(&section_data) {
+            self.section_target_index = super::navigation::SectionTargetIndex::build(&section_data);
+        }
         self.build_links_and_finalize_storylines(
             symbols,
             styles,
@@ -2267,5 +2275,152 @@ mod tests {
             !saw_span1_event,
             "span 1 with font_style_normal/font_weight_normal must suppress inherited italic/bold"
         );
+    }
+
+    #[test]
+    fn test_indexed_concrete_anchor_target_and_pass1_index_reuse() {
+        let mut book = BookIR::default();
+        book.sections.push(Section {
+            id: "OEBPS/Text/Ch1.xhtml_p1".to_string(),
+            title: "Ch1 p1".to_string(),
+            blocks: vec![Block::Paragraph {
+                id: "p1".to_string(),
+                spans: vec![TextSpan {
+                    text: "Body".to_string(),
+                    style: None,
+                    anchor_id: None,
+                    href: None,
+                    ruby: None,
+                }],
+                style: None,
+            }],
+        });
+        book.sections.push(Section {
+            id: "OEBPS/Text/Ch1.xhtml_p2".to_string(),
+            title: "Ch1 p2".to_string(),
+            blocks: vec![Block::Paragraph {
+                id: "p2_target".to_string(),
+                spans: vec![TextSpan {
+                    text: "Sibling target".to_string(),
+                    style: None,
+                    anchor_id: Some("sib_anchor".to_string()),
+                    href: None,
+                    ruby: None,
+                }],
+                style: None,
+            }],
+        });
+        book.sections.push(Section {
+            id: "OEBPS/Text/Other.xhtml".to_string(),
+            title: "Other".to_string(),
+            blocks: vec![Block::Paragraph {
+                id: "other_p".to_string(),
+                spans: vec![TextSpan {
+                    text: "Global target".to_string(),
+                    style: None,
+                    anchor_id: Some("global_only".to_string()),
+                    href: None,
+                    ruby: None,
+                }],
+                style: None,
+            }],
+        });
+
+        let mut packager = KfxPackager::new(&book, "EBOK");
+        let mut symbols = LocalSymbols::new();
+        let (styles, _) = packager.build_styles(&mut symbols);
+        let (section_data, _, _) =
+            packager.build_storylines_and_sections_pass1(&mut symbols, &styles);
+
+        // No orphan footnotes -> Pass 1 leaves section_target_index matching section_data
+        assert!(packager.section_target_index.matches(&section_data));
+
+        // Sibling _p2 target matches both empty sec_part (relative to _p1) and explicit _p1 sec_part
+        assert!(packager.has_concrete_anchor_target(
+            &section_data,
+            "",
+            "OEBPS/Text/Ch1.xhtml_p1",
+            "sib_anchor"
+        ));
+        assert!(packager.has_concrete_anchor_target(
+            &section_data,
+            "OEBPS/Text/Ch1.xhtml_p1",
+            "OEBPS/Text/Ch1.xhtml_p1",
+            "sib_anchor"
+        ));
+        // Empty sec_part resolves via global_anchor_targets when no sibling matches
+        assert!(packager.has_concrete_anchor_target(
+            &section_data,
+            "",
+            "OEBPS/Text/Ch1.xhtml_p1",
+            "global_only"
+        ));
+        // Missing anchor returns false
+        assert!(!packager.has_concrete_anchor_target(
+            &section_data,
+            "",
+            "OEBPS/Text/Ch1.xhtml_p1",
+            "does_not_exist"
+        ));
+        assert!(!packager.has_concrete_anchor_target(
+            &section_data,
+            "OEBPS/Text/Ch1.xhtml_p1",
+            "OEBPS/Text/Ch1.xhtml_p1",
+            "global_only"
+        ));
+    }
+
+    #[test]
+    fn test_build_storylines_and_sections_rebuilds_index_when_endnotes_appended() {
+        let mut book = BookIR::default();
+        book.sections.push(Section {
+            id: "OEBPS/Text/Ch1.xhtml".to_string(),
+            title: "Ch1".to_string(),
+            blocks: vec![Block::Paragraph {
+                id: "p1".to_string(),
+                spans: vec![TextSpan {
+                    text: "See orphan note".to_string(),
+                    style: None,
+                    anchor_id: None,
+                    href: Some("#fn_orphan".to_string()),
+                    ruby: None,
+                }],
+                style: None,
+            }],
+        });
+        book.footnotes
+            .insert("fn_orphan".to_string(), "Orphan footnote body".to_string());
+
+        // Pass 1 alone appends "endnotes" AFTER building section_target_index, so matches() becomes false.
+        let mut p1_only = KfxPackager::new(&book, "EBOK");
+        let mut sym1 = LocalSymbols::new();
+        let (styles1, _) = p1_only.build_styles(&mut sym1);
+        let (pass1_secs, _, _) = p1_only.build_storylines_and_sections_pass1(&mut sym1, &styles1);
+        assert_eq!(pass1_secs.len(), 2);
+        assert_eq!(pass1_secs[1].raw_id, "endnotes");
+        assert_eq!(pass1_secs[1].name, "c_endnotes");
+        assert!(
+            !p1_only.section_target_index.matches(&pass1_secs),
+            "Pass 1 index was built before appending endnotes, so matches() must detect stale index"
+        );
+
+        // Full build_storylines_and_sections detects mismatch and rebuilds section_target_index before Pass 2.
+        let mut packager = KfxPackager::new(&book, "EBOK");
+        let mut symbols = LocalSymbols::new();
+        let (styles, _) = packager.build_styles(&mut symbols);
+        let (sec_data, _) = packager.build_storylines_and_sections(&mut symbols, &styles);
+        assert_eq!(sec_data.len(), 2);
+        assert_eq!(sec_data[1].raw_id, "endnotes");
+        assert_eq!(sec_data[1].name, "c_endnotes");
+        assert!(
+            packager.section_target_index.matches(&sec_data),
+            "build_storylines_and_sections must rebuild section_target_index when endnotes are appended"
+        );
+        assert!(packager.has_concrete_anchor_target(
+            &sec_data,
+            "",
+            "OEBPS/Text/Ch1.xhtml",
+            "fn_orphan"
+        ));
     }
 }

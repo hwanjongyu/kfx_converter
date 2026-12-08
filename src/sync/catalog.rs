@@ -6,7 +6,8 @@
 use super::DEVICE_SYNC_LOCK;
 use super::sanitize::collect_sidecar_stems;
 use super::types::{KindleBookFile, SyncError};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -65,6 +66,42 @@ fn parse_gio_list_line(line: &str) -> Option<(String, u64, GioEntryKind)> {
     Some((name.to_string(), bytes, kind))
 }
 
+fn encode_gio_uri_segment(segment: &str) -> Result<String, std::io::Error> {
+    if segment.is_empty()
+        || segment == "."
+        || segment == ".."
+        || segment.contains('/')
+        || segment.contains('\\')
+        || segment.contains('\0')
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Invalid GIO URI segment {:?}", segment),
+        ));
+    }
+
+    let mut out = String::with_capacity(segment.len());
+    for &b in segment.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    Ok(out)
+}
+
+fn resolve_gio_sdr_uri(
+    base_trimmed: &str,
+    file_stem: &str,
+    dir_names_by_lower: &HashMap<String, String>,
+) -> Option<String> {
+    let sdr_lower = format!("{}.sdr", file_stem).to_lowercase();
+    let actual_sdr_name = dir_names_by_lower.get(&sdr_lower)?;
+    let encoded_sdr = encode_gio_uri_segment(actual_sdr_name).ok()?;
+    Some(format!("{}/{}", base_trimmed, encoded_sdr))
+}
+
 fn scan_gio_uri_recursive(
     dir_uri: &str,
     rel_dirs: &[String],
@@ -83,11 +120,13 @@ fn scan_gio_uri_recursive(
 
     let valid_exts = ["kfx", "azw3", "mobi", "pdf", "txt"];
     let mut parsed_entries = Vec::new();
-    let mut dir_names_lower = HashSet::new();
+    let mut dir_names_by_lower: HashMap<String, String> = HashMap::new();
     for line in listing.lines() {
         if let Some((name, bytes, kind)) = parse_gio_list_line(line) {
             if kind == GioEntryKind::Directory {
-                dir_names_lower.insert(name.to_lowercase());
+                dir_names_by_lower
+                    .entry(name.to_lowercase())
+                    .or_insert_with(|| name.clone());
             }
             parsed_entries.push((name, bytes, kind));
         }
@@ -99,7 +138,10 @@ fn scan_gio_uri_recursive(
         if name.starts_with('.') {
             continue;
         }
-        let child_uri = format!("{}/{}", base_trimmed, name);
+        let Ok(encoded_name) = encode_gio_uri_segment(&name) else {
+            continue;
+        };
+        let child_uri = format!("{}/{}", base_trimmed, encoded_name);
         match kind {
             GioEntryKind::Directory => {
                 if !lower.ends_with(".sdr") {
@@ -109,8 +151,8 @@ fn scan_gio_uri_recursive(
                 }
             }
             GioEntryKind::Regular => {
-                let child_path = PathBuf::from(&child_uri);
-                let ext = child_path
+                let raw_name_path = Path::new(&name);
+                let ext = raw_name_path
                     .extension()
                     .and_then(|s| s.to_str())
                     .map(|s| s.to_lowercase())
@@ -118,7 +160,7 @@ fn scan_gio_uri_recursive(
                 if !valid_exts.contains(&ext.as_str()) {
                     continue;
                 }
-                let file_stem = child_path
+                let file_stem = raw_name_path
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or_default();
@@ -126,23 +168,22 @@ fn scan_gio_uri_recursive(
                 rel_parts.push(&name);
                 let (title, author) = derive_title_author_from_rel(&rel_parts, file_stem);
 
-                let sdr_name = format!("{}.sdr", file_stem);
-                let has_sdr = dir_names_lower.contains(&sdr_name.to_lowercase());
+                let sdr_uri_opt = resolve_gio_sdr_uri(base_trimmed, file_stem, &dir_names_by_lower);
+                let has_sdr = sdr_uri_opt.is_some();
                 let mut has_word_wise = false;
-                if has_sdr {
-                    let sdr_uri = format!("{}/{}", base_trimmed, sdr_name);
-                    if let Ok(sdr_listing) = crate::storage::run_gio_list_long_with_timeout(
+                if let Some(sdr_uri) = sdr_uri_opt
+                    && let Ok(sdr_listing) = crate::storage::run_gio_list_long_with_timeout(
                         Path::new(&sdr_uri),
                         Duration::from_secs(10),
-                    ) {
-                        for sdr_line in sdr_listing.lines() {
-                            if let Some((sdr_entry, _, GioEntryKind::Regular)) =
-                                parse_gio_list_line(sdr_line)
-                                && sdr_entry.to_lowercase().ends_with(".kll")
-                            {
-                                has_word_wise = true;
-                                break;
-                            }
+                    )
+                {
+                    for sdr_line in sdr_listing.lines() {
+                        if let Some((sdr_entry, _, GioEntryKind::Regular)) =
+                            parse_gio_list_line(sdr_line)
+                            && sdr_entry.to_lowercase().ends_with(".kll")
+                        {
+                            has_word_wise = true;
+                            break;
                         }
                     }
                 }
@@ -156,7 +197,7 @@ fn scan_gio_uri_recursive(
                     size_bytes: bytes,
                     modified: "MTP".into(),
                     modified_timestamp: 0,
-                    full_path: child_path,
+                    full_path: PathBuf::from(&child_uri),
                     has_word_wise,
                     has_sdr,
                 });
@@ -403,6 +444,237 @@ fn clear_readonly_recursive_non_symlink(dir: &Path, max_depth: usize) -> std::io
     Ok(())
 }
 
+fn validate_gio_uri_segment_raw(seg: &str) -> Result<(), std::io::Error> {
+    if seg.is_empty() || seg == "." || seg == ".." {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Invalid GIO URI segment {:?}", seg),
+        ));
+    }
+    let decoded = crate::util::decode_percent(seg);
+    if decoded.is_empty()
+        || decoded == "."
+        || decoded == ".."
+        || decoded.contains('/')
+        || decoded.contains('\\')
+        || decoded.contains('\0')
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("Unsafe GIO URI segment {:?}", seg),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_gio_uri_prefix(uri: &str, require_path_segments: bool) -> Result<(), std::io::Error> {
+    if uri
+        .chars()
+        .any(|c| c == '\0' || c.is_control() || matches!(c, '?' | '#' | '\\'))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Forbidden character in GIO URI {:?}", uri),
+        ));
+    }
+    let rest = uri
+        .strip_prefix("mtp://")
+        .or_else(|| uri.strip_prefix("gio://"))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Unsupported GIO URI scheme {:?}", uri),
+            )
+        })?;
+    let (authority, path_opt) = match rest.split_once('/') {
+        Some((auth, path)) => (auth, Some(path)),
+        None => (rest, None),
+    };
+    if authority.is_empty() || authority == "." || authority == ".." {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Invalid GIO URI authority in {:?}", uri),
+        ));
+    }
+    let decoded_auth = crate::util::decode_percent(authority);
+    if decoded_auth.is_empty()
+        || decoded_auth == "."
+        || decoded_auth == ".."
+        || decoded_auth.contains('/')
+        || decoded_auth.contains('\\')
+        || decoded_auth.contains('\0')
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("Unsafe GIO URI authority in {:?}", uri),
+        ));
+    }
+    match path_opt {
+        Some(path_part) => {
+            for seg in path_part.split('/') {
+                validate_gio_uri_segment_raw(seg)?;
+            }
+        }
+        None if require_path_segments => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("GIO URI missing path segments: {:?}", uri),
+            ));
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+fn validate_gio_delete_target(
+    allowed_root: Option<&Path>,
+    full_path: &Path,
+) -> Result<(String, String, String), std::io::Error> {
+    let full_str = full_path.to_str().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("GIO URI {:?} is not valid UTF-8", full_path),
+        )
+    })?;
+    validate_gio_uri_prefix(full_str, true)?;
+
+    if let Some(root) = allowed_root {
+        if !crate::storage::is_gio_uri(root) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "Allowed root {:?} is not a GIO URI for target {:?}",
+                    root, full_path
+                ),
+            ));
+        }
+        let root_str = root.to_str().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Allowed root {:?} is not valid UTF-8", root),
+            )
+        })?;
+        if root_str
+            .chars()
+            .any(|c| c == '\0' || c.is_control() || matches!(c, '?' | '#' | '\\'))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Invalid characters in GIO allowed root {:?}", root),
+            ));
+        }
+        let root_prefix = root_str.trim_end_matches('/');
+        validate_gio_uri_prefix(root_prefix, false)?;
+        let boundary = format!("{root_prefix}/");
+        let Some(rel_after_root) = full_str.strip_prefix(&boundary) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "Target GIO URI {:?} is outside allowed directory {:?}",
+                    full_path, root
+                ),
+            ));
+        };
+        if rel_after_root.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "Target GIO URI {:?} equals allowed root {:?}",
+                    full_path, root
+                ),
+            ));
+        }
+        for seg in rel_after_root.split('/') {
+            validate_gio_uri_segment_raw(seg)?;
+        }
+    }
+
+    let (parent_uri, encoded_file_name) = full_str.rsplit_once('/').ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("GIO URI {:?} has no parent path", full_path),
+        )
+    })?;
+    let raw_file_name = crate::util::decode_percent(encoded_file_name);
+    let raw_stem = Path::new(&raw_file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("GIO URI {:?} has no file stem", full_path),
+            )
+        })?;
+
+    Ok((
+        full_str.to_string(),
+        parent_uri.to_string(),
+        raw_stem.to_string(),
+    ))
+}
+
+fn remove_gio_dir_recursive_inner(dir_uri: &str, max_depth: usize) -> std::io::Result<()> {
+    let listing = match crate::storage::run_gio_list_long_with_timeout(
+        Path::new(dir_uri),
+        Duration::from_secs(10),
+    ) {
+        Ok(out) => out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+
+    let dir_trimmed = dir_uri.trim_end_matches('/');
+    for line in listing.lines() {
+        let Some((entry_name, _, kind)) = parse_gio_list_line(line) else {
+            continue;
+        };
+        let Ok(encoded) = encode_gio_uri_segment(&entry_name) else {
+            continue;
+        };
+        let child_uri = format!("{dir_trimmed}/{encoded}");
+        if kind == GioEntryKind::Directory {
+            if max_depth > 0 {
+                remove_gio_dir_recursive_inner(&child_uri, max_depth - 1)?;
+            }
+        } else {
+            match crate::storage::run_gio_remove_with_timeout(
+                Path::new(&child_uri),
+                Duration::from_secs(15),
+            ) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    match crate::storage::run_gio_remove_with_timeout(
+        Path::new(dir_trimmed),
+        Duration::from_secs(15),
+    ) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn remove_gio_dir_recursive_safe(dir_uri: &str, max_depth: usize) -> std::io::Result<()> {
+    let dir_trimmed = dir_uri.trim_end_matches('/');
+    validate_gio_uri_prefix(dir_trimmed, true)?;
+    let lower = dir_trimmed.to_ascii_lowercase();
+    if !lower.ends_with(".sdr") && !dir_trimmed.ends_with("/.pagination.cache") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "Refusing recursive GIO removal for non-sidecar directory {:?}",
+                dir_uri
+            ),
+        ));
+    }
+    remove_gio_dir_recursive_inner(dir_trimmed, max_depth)
+}
+
 /// Deletes an e-book file and its companion `.sdr` directory from the device safely.
 ///
 /// # Security Guardrails:
@@ -426,6 +698,63 @@ pub fn delete_book_file_safe(
             std::io::ErrorKind::InvalidInput,
             format!("Refusing to delete non-ebook file {:?}", full_path),
         ));
+    }
+
+    if crate::storage::is_gio_uri(full_path) {
+        let (full_str, parent_uri, raw_stem) = validate_gio_delete_target(allowed_root, full_path)?;
+
+        let target_exists =
+            match crate::storage::run_gio_info_with_timeout(full_path, Duration::from_secs(10)) {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && allowed_root.is_none() => {
+                    false
+                }
+                Err(e) => return Err(e),
+            };
+
+        if target_exists {
+            match crate::storage::run_gio_remove_with_timeout(full_path, Duration::from_secs(15)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && allowed_root.is_none() => {}
+                Err(e) => return Err(e),
+            }
+        }
+
+        let part_uri = format!("{full_str}.part");
+        match crate::storage::run_gio_remove_with_timeout(
+            Path::new(&part_uri),
+            Duration::from_secs(15),
+        ) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+
+        let sdr_uri_opt = match crate::storage::run_gio_list_long_with_timeout(
+            Path::new(&parent_uri),
+            Duration::from_secs(10),
+        ) {
+            Ok(listing) => {
+                let mut dir_names_by_lower: HashMap<String, String> = HashMap::new();
+                for line in listing.lines() {
+                    if let Some((name, _, GioEntryKind::Directory)) = parse_gio_list_line(line) {
+                        dir_names_by_lower
+                            .entry(name.to_lowercase())
+                            .or_insert(name);
+                    }
+                }
+                resolve_gio_sdr_uri(&parent_uri, &raw_stem, &dir_names_by_lower)
+            }
+            Err(_) => encode_gio_uri_segment(&format!("{raw_stem}.sdr"))
+                .ok()
+                .map(|enc| format!("{parent_uri}/{enc}")),
+        };
+
+        if let Some(sdr_uri) = sdr_uri_opt {
+            remove_gio_dir_recursive_safe(&sdr_uri, 8)?;
+        }
+
+        return Ok(());
     }
 
     let file_name = full_path.file_name().ok_or_else(|| {
@@ -592,6 +921,68 @@ pub(crate) fn clean_stale_sdr_files_unlocked(
     current_content_id: Option<&str>,
     purge_word_wise: bool,
 ) -> Result<(), SyncError> {
+    if crate::storage::is_gio_uri(sdr_dir) {
+        let sdr_uri = sdr_dir.to_string_lossy();
+        let sdr_base = sdr_uri.trim_end_matches('/');
+        let listing = match crate::storage::run_gio_list_long_with_timeout(
+            sdr_dir,
+            Duration::from_secs(10),
+        ) {
+            Ok(out) => out,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(SyncError::GioFailed(e.to_string())),
+        };
+
+        let stale_exts = [
+            ".han", ".tan", ".pdr", ".mbp1", ".phl", ".bdr", ".ea", ".yjf", ".yjr", ".part",
+        ];
+        let valid_stems: HashSet<String> = collect_sidecar_stems(current_asin, current_content_id)
+            .into_iter()
+            .map(|s| s.to_lowercase())
+            .collect();
+
+        for line in listing.lines() {
+            let Some((entry_name, _, kind)) = parse_gio_list_line(line) else {
+                continue;
+            };
+            let Ok(encoded) = encode_gio_uri_segment(&entry_name) else {
+                continue;
+            };
+            let child_uri = format!("{sdr_base}/{encoded}");
+            if kind == GioEntryKind::Regular {
+                let fname_lower = entry_name.to_lowercase();
+                if fname_lower.contains(".bad_file")
+                    || stale_exts.iter().any(|ext| fname_lower.ends_with(ext))
+                    || (purge_word_wise && fname_lower.ends_with(".kll"))
+                {
+                    let _ = crate::storage::run_gio_remove_with_timeout(
+                        Path::new(&child_uri),
+                        Duration::from_secs(15),
+                    );
+                } else if (fname_lower.ends_with(".kll") || fname_lower.ends_with(".asc"))
+                    && !valid_stems.is_empty()
+                {
+                    let stem_id = Path::new(&entry_name)
+                        .file_stem()
+                        .and_then(|n| n.to_str())
+                        .and_then(|s| s.rsplit('.').next())
+                        .map(|s| s.to_lowercase());
+                    if !stem_id.is_some_and(|id| valid_stems.contains(&id)) {
+                        let _ = crate::storage::run_gio_remove_with_timeout(
+                            Path::new(&child_uri),
+                            Duration::from_secs(15),
+                        );
+                    }
+                }
+            } else if kind == GioEntryKind::Directory && entry_name == "data" {
+                let pag_cache_uri = format!("{child_uri}/.pagination.cache");
+                let _ = remove_gio_dir_recursive_safe(&pag_cache_uri, 4);
+            }
+        }
+
+        return Ok(());
+    }
+
     let Ok(dir_meta) = std::fs::symlink_metadata(sdr_dir) else {
         return Ok(());
     };
@@ -1088,5 +1479,134 @@ mod tests {
         let files = scan_device_files(&docs_dir);
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].name, "Visible.kfx");
+    }
+
+    #[test]
+    fn test_encode_gio_uri_segment_and_case_preserving_sdr_resolution() {
+        use super::{encode_gio_uri_segment, resolve_gio_sdr_uri};
+        use std::collections::HashMap;
+        use std::path::Path;
+
+        for bad in ["", ".", "..", "foo/bar", "foo\\bar", "foo\0bar"] {
+            assert_eq!(
+                encode_gio_uri_segment(bad).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidInput,
+                "segment {bad:?} must be rejected"
+            );
+        }
+
+        assert_eq!(
+            encode_gio_uri_segment("Book_Name-1.2~test.kfx").unwrap(),
+            "Book_Name-1.2~test.kfx"
+        );
+        assert_eq!(
+            encode_gio_uri_segment("Book #1? 100% (v2).kfx").unwrap(),
+            "Book%20%231%3F%20100%25%20%28v2%29.kfx"
+        );
+
+        let raw_name = "Book #1? 100% (v2).kfx";
+        let raw_path = Path::new(raw_name);
+        let raw_stem = raw_path.file_stem().and_then(|s| s.to_str()).unwrap();
+        let raw_ext = raw_path.extension().and_then(|s| s.to_str()).unwrap();
+        assert_eq!(raw_stem, "Book #1? 100% (v2)");
+        assert_eq!(raw_ext, "kfx");
+
+        let mut dirs = HashMap::new();
+        dirs.insert(
+            "book #1? 100% (v2).sdr".to_string(),
+            "Book #1? 100% (v2).SDR".to_string(),
+        );
+        assert_eq!(
+            resolve_gio_sdr_uri("mtp://Kindle/documents", raw_stem, &dirs).as_deref(),
+            Some("mtp://Kindle/documents/Book%20%231%3F%20100%25%20%28v2%29.SDR")
+        );
+    }
+
+    #[test]
+    fn test_gio_delete_validation_rejects_unsafe_uris_without_spawning_gio() {
+        use std::io::ErrorKind;
+        use std::path::Path;
+
+        let root = Path::new("mtp://Kindle/documents");
+
+        let err_ext = KindleSync::delete_book_file_safe(
+            Some(root),
+            Path::new("mtp://Kindle/documents/run.sh"),
+        )
+        .unwrap_err();
+        assert_eq!(err_ext.kind(), ErrorKind::InvalidInput);
+
+        let err_outside = KindleSync::delete_book_file_safe(
+            Some(root),
+            Path::new("mtp://Kindle/documents2/Book.kfx"),
+        )
+        .unwrap_err();
+        assert_eq!(err_outside.kind(), ErrorKind::PermissionDenied);
+
+        for traversal in [
+            "mtp://Kindle/documents/../secret.kfx",
+            "mtp://Kindle/documents/%2e%2e/secret.kfx",
+            "mtp://Kindle/documents/foo%2fbar.kfx",
+        ] {
+            assert!(
+                KindleSync::delete_book_file_safe(Some(root), Path::new(traversal)).is_err(),
+                "traversal URI {traversal:?} must be rejected"
+            );
+        }
+
+        for bad_chars in [
+            "mtp://Kindle/documents/Book#1.kfx",
+            "mtp://Kindle/documents/Book?a=1.kfx",
+            "mtp://Kindle/documents\\Book.kfx",
+        ] {
+            let err =
+                KindleSync::delete_book_file_safe(Some(root), Path::new(bad_chars)).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                ErrorKind::InvalidInput,
+                "URI {bad_chars:?} must be rejected with InvalidInput"
+            );
+        }
+
+        // Non-GIO allowed_root must be rejected for GIO URI targets
+        let err_non_gio_root = KindleSync::delete_book_file_safe(
+            Some(Path::new("/mnt/kindle/documents")),
+            Path::new("mtp://Kindle/documents/Book.kfx"),
+        )
+        .unwrap_err();
+        assert_eq!(err_non_gio_root.kind(), ErrorKind::PermissionDenied);
+
+        // gio:// scheme enforces identical jail and traversal validation
+        let gio_root = Path::new("gio://mtp/Kindle/documents");
+        assert_eq!(
+            KindleSync::delete_book_file_safe(
+                Some(gio_root),
+                Path::new("gio://mtp/Kindle/documents2/Book.kfx"),
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert!(
+            KindleSync::delete_book_file_safe(
+                Some(gio_root),
+                Path::new("gio://mtp/Kindle/documents/%2e%2e/Book.kfx"),
+            )
+            .is_err()
+        );
+
+        // remove_gio_dir_recursive_safe must refuse non-.sdr / non-.pagination.cache directories
+        for non_sidecar_dir in [
+            "mtp://Kindle/documents",
+            "mtp://Kindle/documents/Book",
+            "gio://mtp/Kindle/documents/data",
+        ] {
+            let err = super::remove_gio_dir_recursive_safe(non_sidecar_dir, 4).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                ErrorKind::PermissionDenied,
+                "non-sidecar dir {non_sidecar_dir:?} must be refused"
+            );
+        }
     }
 }

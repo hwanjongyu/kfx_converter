@@ -11,7 +11,7 @@ mod header;
 mod kindle_explorer;
 
 use std::cell::RefCell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -90,6 +90,7 @@ pub struct KindleStudio {
     pub(super) drop_queue: Arc<Mutex<VecDeque<DropJob>>>,
     pub(super) drop_active_workers: usize,
     pub(super) active_conversion_paths: HashSet<PathBuf>,
+    pub(super) active_canonical_by_raw: HashMap<PathBuf, PathBuf>,
     pub(super) scan_cancel_token: Option<Arc<AtomicBool>>,
     pub(super) device_refresh_generation: u64,
     pub(super) active_refresh_generation: Option<u64>,
@@ -133,6 +134,7 @@ impl KindleStudio {
             drop_queue: Arc::new(Mutex::new(VecDeque::new())),
             drop_active_workers: 0,
             active_conversion_paths: HashSet::new(),
+            active_canonical_by_raw: HashMap::new(),
             scan_cancel_token: None,
             device_refresh_generation: 0,
             active_refresh_generation: None,

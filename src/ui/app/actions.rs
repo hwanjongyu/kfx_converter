@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -87,10 +87,6 @@ impl Drop for ProgressDoneGuard {
     fn drop(&mut self) {
         self.0.mark_done();
     }
-}
-
-pub(super) fn normalize_conversion_path(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 struct BatchWorkerGuard {
@@ -540,8 +536,11 @@ impl KindleStudio {
         outcome: ConversionOutcome,
     ) {
         if !target_path.as_os_str().is_empty() {
-            self.active_conversion_paths
-                .remove(&normalize_conversion_path(target_path));
+            let norm = self
+                .active_canonical_by_raw
+                .remove(target_path)
+                .unwrap_or_else(|| target_path.to_path_buf());
+            self.active_conversion_paths.remove(&norm);
         }
         if let ConversionOutcome::Finished(ref r) = outcome {
             self.last_output_path = Some(r.output_path.clone());
@@ -816,11 +815,29 @@ impl KindleStudio {
         Ok((file, allowed_root))
     }
 
+    pub(super) fn item_matches_deleted_kfx_stem(
+        item: &LocalEpubItem,
+        deleted_stem_lower: &str,
+        deleted_sanitized_lower: &str,
+    ) -> bool {
+        let raw_stem = item.path.file_stem().unwrap_or_default().to_string_lossy();
+        let raw_stem_lower = raw_stem.to_lowercase();
+        let sanitized_stem_lower =
+            kfx_converter::KindleSync::sanitize_filename(&raw_stem).to_lowercase();
+        let sanitized_title_lower =
+            kfx_converter::KindleSync::sanitize_filename(&item.title).to_lowercase();
+        raw_stem_lower == deleted_stem_lower
+            || sanitized_stem_lower == deleted_stem_lower
+            || sanitized_title_lower == deleted_stem_lower
+            || sanitized_stem_lower == deleted_sanitized_lower
+    }
+
     pub(super) fn apply_device_delete_success(
         &mut self,
         target_path: &Path,
         display_name: &str,
         new_device: DeviceStatus,
+        existing_local_kfx: &HashSet<PathBuf>,
     ) {
         self.device_refresh_generation = self.device_refresh_generation.wrapping_add(1);
         self.files.retain(|f| f.full_path != target_path);
@@ -835,18 +852,12 @@ impl KindleStudio {
                 if item.status != LocalEpubStatus::OnDevice {
                     continue;
                 }
-                let raw_stem = item.path.file_stem().unwrap_or_default().to_string_lossy();
-                let raw_stem_lower = raw_stem.to_lowercase();
-                let sanitized_stem_lower =
-                    kfx_converter::KindleSync::sanitize_filename(&raw_stem).to_lowercase();
-                let sanitized_title_lower =
-                    kfx_converter::KindleSync::sanitize_filename(&item.title).to_lowercase();
-                let matches = raw_stem_lower == deleted_stem_lower
-                    || sanitized_stem_lower == deleted_stem_lower
-                    || sanitized_title_lower == deleted_stem_lower
-                    || sanitized_stem_lower == deleted_sanitized_lower;
-                if matches {
-                    item.status = if item.path.with_extension("kfx").exists() {
+                if Self::item_matches_deleted_kfx_stem(
+                    item,
+                    &deleted_stem_lower,
+                    &deleted_sanitized_lower,
+                ) {
+                    item.status = if existing_local_kfx.contains(&item.path.with_extension("kfx")) {
                         LocalEpubStatus::ConvertedLocal
                     } else {
                         LocalEpubStatus::Unconverted
@@ -881,16 +892,46 @@ impl KindleStudio {
 
         let target_path = file.full_path.clone();
         let display_name = file.name.clone();
+        let candidate_kfx_paths: Vec<PathBuf> = target_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|deleted_stem| {
+                let deleted_stem_lower = deleted_stem.to_lowercase();
+                let deleted_sanitized_lower =
+                    kfx_converter::KindleSync::sanitize_filename(deleted_stem).to_lowercase();
+                self.folder_state
+                    .items
+                    .iter()
+                    .filter(|item| {
+                        item.status == LocalEpubStatus::OnDevice
+                            && Self::item_matches_deleted_kfx_stem(
+                                item,
+                                &deleted_stem_lower,
+                                &deleted_sanitized_lower,
+                            )
+                    })
+                    .map(|item| item.path.with_extension("kfx"))
+                    .collect()
+            })
+            .unwrap_or_default();
         cx.notify();
 
         cx.spawn(async move |this, cx| {
             let mut delete_guard = DeleteGuard::new(this.clone(), cx.clone());
-            let (del_res, new_device) = cx
+            let (del_res, new_device, existing_local_kfx) = cx
                 .background_executor()
                 .spawn(async move {
                     let res = delete_device_file(Some(&allowed_root), &file);
                     let dev = detect_kindle_device();
-                    (res, dev)
+                    let existing_kfx: HashSet<PathBuf> = if res.is_ok() {
+                        candidate_kfx_paths
+                            .into_iter()
+                            .filter(|kfx_path| kfx_path.exists())
+                            .collect()
+                    } else {
+                        HashSet::new()
+                    };
+                    (res, dev, existing_kfx)
                 })
                 .await;
 
@@ -899,7 +940,12 @@ impl KindleStudio {
                 this.delete_in_progress = false;
                 match del_res {
                     Ok(_) => {
-                        this.apply_device_delete_success(&target_path, &display_name, new_device);
+                        this.apply_device_delete_success(
+                            &target_path,
+                            &display_name,
+                            new_device,
+                            &existing_local_kfx,
+                        );
                     }
                     Err(err) => {
                         this.status_message = Some((format_task_error("Delete", &err), true));
@@ -1246,12 +1292,18 @@ impl KindleStudio {
             return Err("Cannot transfer to Kindle: no Kindle device connected.".into());
         }
 
-        let selected_items: Vec<(PathBuf, String)> = self
+        let selected_items: Vec<(PathBuf, PathBuf, String)> = self
             .folder_state
             .items
             .iter()
             .filter(|i| i.is_selected)
-            .map(|i| (i.path.clone(), i.file_size_str.clone()))
+            .map(|i| {
+                (
+                    i.path.clone(),
+                    i.canonical_path.clone(),
+                    i.file_size_str.clone(),
+                )
+            })
             .collect();
 
         if selected_items.is_empty() {
@@ -1261,8 +1313,7 @@ impl KindleStudio {
         let mut accepted_items: Vec<(PathBuf, PathBuf, String)> =
             Vec::with_capacity(selected_items.len());
         let mut skipped_duplicates = 0usize;
-        for (path, file_size_str) in selected_items {
-            let norm = normalize_conversion_path(&path);
+        for (path, norm, file_size_str) in selected_items {
             if self.active_conversion_paths.contains(&norm)
                 || accepted_items
                     .iter()
@@ -1321,12 +1372,12 @@ impl KindleStudio {
             is_cancelled: false,
         });
 
-        let accepted_norms: std::collections::HashSet<PathBuf> = accepted_items
+        let accepted_norms: HashSet<PathBuf> = accepted_items
             .iter()
             .map(|(_, norm, _)| norm.clone())
             .collect();
         for item in self.folder_state.items.iter_mut() {
-            if item.is_selected && accepted_norms.contains(&normalize_conversion_path(&item.path)) {
+            if item.is_selected && accepted_norms.contains(&item.canonical_path) {
                 item.status = LocalEpubStatus::InQueue;
             }
         }
@@ -1334,7 +1385,10 @@ impl KindleStudio {
 
         let mut queued_tasks = VecDeque::with_capacity(count);
         for (path, norm, file_size_str) in accepted_items {
-            self.active_conversion_paths.insert(norm);
+            self.active_conversion_paths.insert(norm.clone());
+            self.active_canonical_by_raw
+                .entry(path.clone())
+                .or_insert(norm);
             let filename = path
                 .file_name()
                 .unwrap_or_default()
@@ -1562,8 +1616,9 @@ impl KindleStudio {
     pub(super) fn try_prepare_single_convert(
         &mut self,
         path: &Path,
+        canonical_path: Option<&Path>,
         sync_to_kindle: bool,
-    ) -> Result<(ConversionSettings, Option<String>), String> {
+    ) -> Result<(ConversionSettings, PathBuf, Option<String>), String> {
         if self.eject_in_progress {
             return Err("Cannot convert book while Kindle eject is in progress.".into());
         }
@@ -1573,7 +1628,16 @@ impl KindleStudio {
         if self.is_batch_active() {
             return Err("Cannot start single conversion while batch conversion is active.".into());
         }
-        let norm = normalize_conversion_path(path);
+        let norm = canonical_path
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                self.folder_state
+                    .items
+                    .iter()
+                    .find(|i| i.path == path)
+                    .map(|i| i.canonical_path.clone())
+            })
+            .unwrap_or_else(|| path.to_path_buf());
         if self.active_conversion_paths.contains(&norm)
             || self.folder_state.items.iter().any(|i| {
                 i.path == path
@@ -1598,25 +1662,26 @@ impl KindleStudio {
 
         let mut run_settings = self.settings.clone();
         run_settings.auto_deploy = sync_to_kindle;
-        Ok((run_settings, size_opt))
+        Ok((run_settings, norm, size_opt))
     }
 
     pub fn convert_single_epub(
         &mut self,
         path: PathBuf,
+        canonical_path: PathBuf,
         sync_to_kindle: bool,
         cx: &mut Context<Self>,
     ) {
-        let (run_settings, size_opt) = match self.try_prepare_single_convert(&path, sync_to_kindle)
-        {
-            Ok(ok) => ok,
-            Err(msg) => {
-                self.status_message = Some((msg, true));
-                cx.notify();
-                return;
-            }
-        };
-        self.enqueue_drop_epub_jobs(vec![(path, size_opt)], run_settings, cx);
+        let (run_settings, norm, size_opt) =
+            match self.try_prepare_single_convert(&path, Some(&canonical_path), sync_to_kindle) {
+                Ok(ok) => ok,
+                Err(msg) => {
+                    self.status_message = Some((msg, true));
+                    cx.notify();
+                    return;
+                }
+            };
+        self.enqueue_drop_epub_jobs(vec![(path, norm, size_opt)], run_settings, cx);
     }
 
     pub fn handle_incoming_path(&mut self, path: &Path, cx: &mut Context<Self>) {
@@ -1641,7 +1706,7 @@ impl KindleStudio {
             this.update(cx, |this, cx| {
                 let jobs = discovered
                     .into_iter()
-                    .map(|(p, sz)| (p, Some(sz)))
+                    .map(|entry| (entry.path, entry.canonical_path, Some(entry.size_str)))
                     .collect();
                 let settings = this.settings.clone();
                 this.enqueue_drop_epub_jobs(jobs, settings, cx);
@@ -1653,21 +1718,12 @@ impl KindleStudio {
 
     #[allow(dead_code)]
     pub fn process_epub_file(&mut self, path: &Path, cx: &mut Context<Self>) {
-        if self.eject_in_progress {
-            self.status_message = Some((
-                "Cannot convert book while Kindle eject is in progress.".into(),
-                true,
-            ));
-            cx.notify();
-            return;
-        }
-        let settings = self.settings.clone();
-        self.enqueue_drop_epub_jobs(vec![(path.to_path_buf(), None)], settings, cx);
+        self.handle_incoming_path(path, cx);
     }
 
     pub(super) fn enqueue_drop_jobs_state(
         &mut self,
-        items: Vec<(PathBuf, Option<String>)>,
+        items: Vec<(PathBuf, PathBuf, Option<String>)>,
         run_settings: ConversionSettings,
     ) -> Result<usize, String> {
         if items.is_empty() {
@@ -1679,12 +1735,14 @@ impl KindleStudio {
 
         let mut prepared = Vec::with_capacity(items.len());
         let mut skipped_duplicates = 0usize;
-        for (path, size_opt) in items {
-            let norm = normalize_conversion_path(&path);
-            if !self.active_conversion_paths.insert(norm) {
+        for (path, norm, size_opt) in items {
+            if !self.active_conversion_paths.insert(norm.clone()) {
                 skipped_duplicates += 1;
                 continue;
             }
+            self.active_canonical_by_raw
+                .entry(path.clone())
+                .or_insert(norm);
             let filename = path
                 .file_name()
                 .unwrap_or_default()
@@ -1767,7 +1825,7 @@ impl KindleStudio {
 
     fn enqueue_drop_epub_jobs(
         &mut self,
-        items: Vec<(PathBuf, Option<String>)>,
+        items: Vec<(PathBuf, PathBuf, Option<String>)>,
         run_settings: ConversionSettings,
         cx: &mut Context<Self>,
     ) {
@@ -2010,13 +2068,15 @@ mod tests {
     use crate::state::{
         ConversionOutcome, ConversionResult, ConversionSettings, ConversionTask, DeviceStatus,
         EpubSortField, KindleFile, LocalEpubItem, LocalEpubStatus, SortDirection, TaskOrigin,
-        TaskStatus, collect_incoming_epub_paths,
+        TaskStatus, canonicalize_path_fallback, collect_incoming_epub_paths,
     };
+    use std::collections::HashSet;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
 
     fn dummy_item(id: u64, path: PathBuf, selected: bool) -> LocalEpubItem {
+        let canonical_path = canonicalize_path_fallback(&path);
         let filename = path
             .file_name()
             .unwrap_or_default()
@@ -2025,6 +2085,7 @@ mod tests {
         LocalEpubItem {
             id,
             path,
+            canonical_path,
             filename: filename.clone(),
             title: filename,
             author: "Author".into(),
@@ -2035,6 +2096,11 @@ mod tests {
             is_selected: selected,
             status: LocalEpubStatus::Unconverted,
         }
+    }
+
+    fn drop_item(path: PathBuf, size_opt: Option<String>) -> (PathBuf, PathBuf, Option<String>) {
+        let canonical_path = canonicalize_path_fallback(&path);
+        (path, canonical_path, size_opt)
     }
 
     #[test]
@@ -2081,8 +2147,8 @@ mod tests {
         studio.tasks.clear();
 
         studio.settings.auto_deploy = true;
-        let (single_settings, _) = studio
-            .try_prepare_single_convert(&epub2, false)
+        let (single_settings, canon2, _) = studio
+            .try_prepare_single_convert(&epub2, None, false)
             .expect("Single convert should prepare");
         assert!(!single_settings.auto_deploy);
         assert!(
@@ -2091,7 +2157,7 @@ mod tests {
         );
 
         let spawned = studio
-            .enqueue_drop_jobs_state(vec![(epub2, None)], single_settings)
+            .enqueue_drop_jobs_state(vec![(epub2, canon2, None)], single_settings)
             .expect("Drop enqueue should succeed");
         assert_eq!(spawned, 1);
         let id2 = studio.tasks[0].id;
@@ -2110,7 +2176,7 @@ mod tests {
         assert!(studio.try_prepare_batch_run(true).is_err());
         assert!(
             studio
-                .try_prepare_single_convert(Path::new("/tmp/A.epub"), true)
+                .try_prepare_single_convert(Path::new("/tmp/A.epub"), None, true)
                 .is_err()
         );
         assert!(studio.try_begin_eject().is_err());
@@ -2151,13 +2217,13 @@ mod tests {
         assert!(studio.try_prepare_batch_run(false).is_err());
         assert!(
             studio
-                .try_prepare_single_convert(Path::new("/tmp/A.epub"), false)
+                .try_prepare_single_convert(Path::new("/tmp/A.epub"), None, false)
                 .is_err()
         );
         assert!(
             studio
                 .enqueue_drop_jobs_state(
-                    vec![(PathBuf::from("/tmp/A.epub"), None)],
+                    vec![drop_item(PathBuf::from("/tmp/A.epub"), None)],
                     ConversionSettings::default()
                 )
                 .is_err()
@@ -2299,7 +2365,7 @@ mod tests {
         let mut studio = KindleStudio::new_for_test();
         let jobs = discovered
             .into_iter()
-            .map(|(p, sz)| (p, Some(sz)))
+            .map(|entry| (entry.path, entry.canonical_path, Some(entry.size_str)))
             .collect();
         let to_spawn = studio
             .enqueue_drop_jobs_state(jobs, ConversionSettings::default())
@@ -2610,7 +2676,7 @@ mod tests {
         );
         assert!(
             studio
-                .try_prepare_single_convert(Path::new("/books/One.epub"), false)
+                .try_prepare_single_convert(Path::new("/books/One.epub"), None, false)
                 .is_err(),
             "Must reject single convert while cancelled batch workers are still draining"
         );
@@ -2631,7 +2697,10 @@ mod tests {
         // 1. 1 active drop worker + 1 newly dropped book spawns 1 additional worker (not throttled to 0)
         let first_spawn = studio
             .enqueue_drop_jobs_state(
-                vec![(PathBuf::from("/books/Drop1.epub"), Some("1 KB".into()))],
+                vec![drop_item(
+                    PathBuf::from("/books/Drop1.epub"),
+                    Some("1 KB".into()),
+                )],
                 ConversionSettings::default(),
             )
             .expect("Enqueue first drop job");
@@ -2644,7 +2713,10 @@ mod tests {
 
         let second_spawn = studio
             .enqueue_drop_jobs_state(
-                vec![(PathBuf::from("/books/Drop2.epub"), Some("1 KB".into()))],
+                vec![drop_item(
+                    PathBuf::from("/books/Drop2.epub"),
+                    Some("1 KB".into()),
+                )],
                 ConversionSettings::default(),
             )
             .expect("Enqueue second drop job");
@@ -2667,9 +2739,9 @@ mod tests {
         let under_batch_spawn = studio
             .enqueue_drop_jobs_state(
                 vec![
-                    (PathBuf::from("/books/D1.epub"), Some("1 KB".into())),
-                    (PathBuf::from("/books/D2.epub"), Some("1 KB".into())),
-                    (PathBuf::from("/books/D3.epub"), Some("1 KB".into())),
+                    drop_item(PathBuf::from("/books/D1.epub"), Some("1 KB".into())),
+                    drop_item(PathBuf::from("/books/D2.epub"), Some("1 KB".into())),
+                    drop_item(PathBuf::from("/books/D3.epub"), Some("1 KB".into())),
                 ],
                 ConversionSettings::default(),
             )
@@ -2685,7 +2757,10 @@ mod tests {
         let tasks_before = studio.tasks.len();
         let saturated_spawn = studio
             .enqueue_drop_jobs_state(
-                vec![(PathBuf::from("/books/D4.epub"), Some("1 KB".into()))],
+                vec![drop_item(
+                    PathBuf::from("/books/D4.epub"),
+                    Some("1 KB".into()),
+                )],
                 ConversionSettings::default(),
             )
             .expect("Enqueue while saturated");
@@ -3381,23 +3456,59 @@ mod tests {
 
         // Attempting to enqueue the same EPUB via drop queue or single convert must skip/reject it
         let to_spawn = studio
-            .enqueue_drop_jobs_state(vec![(epub_a.clone(), None)], ConversionSettings::default())
+            .enqueue_drop_jobs_state(
+                vec![drop_item(epub_a.clone(), None)],
+                ConversionSettings::default(),
+            )
             .unwrap();
         assert_eq!(to_spawn, 0);
         assert_eq!(studio.tasks.len(), 1);
         assert!(studio.status_message.is_some());
-        assert!(studio.try_prepare_single_convert(&epub_a, false).is_err());
+        assert!(
+            studio
+                .try_prepare_single_convert(&epub_a, None, false)
+                .is_err()
+        );
+
+        // Symlink pointing to the same canonical EPUB is also deduplicated across drop and single convert
+        #[cfg(unix)]
+        {
+            let link_a = temp.path().join("BookA_link.epub");
+            std::os::unix::fs::symlink(&epub_a, &link_a).unwrap();
+            let link_canon = canonicalize_path_fallback(&link_a);
+            assert_eq!(link_canon, canonicalize_path_fallback(&epub_a));
+            assert_eq!(
+                studio
+                    .enqueue_drop_jobs_state(
+                        vec![(link_a.clone(), link_canon.clone(), None)],
+                        ConversionSettings::default(),
+                    )
+                    .unwrap(),
+                0
+            );
+            assert!(
+                studio
+                    .try_prepare_single_convert(&link_a, Some(&link_canon), false)
+                    .is_err()
+            );
+        }
 
         // Distinct EPUB via drop queue is accepted
         let spawned_b = studio
-            .enqueue_drop_jobs_state(vec![(epub_b.clone(), None)], ConversionSettings::default())
+            .enqueue_drop_jobs_state(
+                vec![drop_item(epub_b.clone(), None)],
+                ConversionSettings::default(),
+            )
             .unwrap();
         assert_eq!(spawned_b, 1);
         assert_eq!(studio.tasks.len(), 2);
 
         // Duplicate drop of BookB is skipped
         let dup_b = studio
-            .enqueue_drop_jobs_state(vec![(epub_b.clone(), None)], ConversionSettings::default())
+            .enqueue_drop_jobs_state(
+                vec![drop_item(epub_b.clone(), None)],
+                ConversionSettings::default(),
+            )
             .unwrap();
         assert_eq!(dup_b, 0);
         assert_eq!(studio.tasks.len(), 2);
@@ -3419,7 +3530,10 @@ mod tests {
         studio.batch_cancel_token = None;
         studio.batch_queue = None;
         let re_spawn = studio
-            .enqueue_drop_jobs_state(vec![(epub_a.clone(), None)], ConversionSettings::default())
+            .enqueue_drop_jobs_state(
+                vec![drop_item(epub_a.clone(), None)],
+                ConversionSettings::default(),
+            )
             .unwrap();
         assert!(re_spawn >= 1);
         assert_eq!(studio.tasks.len(), 3);
@@ -3435,7 +3549,7 @@ mod tests {
         assert!(
             studio
                 .enqueue_drop_jobs_state(
-                    vec![(epub_a.clone(), None)],
+                    vec![drop_item(epub_a.clone(), None)],
                     ConversionSettings::default()
                 )
                 .is_ok()
@@ -3459,7 +3573,52 @@ mod tests {
                 sdr_error: None,
             }),
         );
-        assert!(studio.try_prepare_single_convert(&epub_a, false).is_ok());
+        assert!(
+            studio
+                .try_prepare_single_convert(&epub_a, None, false)
+                .is_ok()
+        );
+
+        // Enqueuing via symlink tracks active_canonical_by_raw and cleans up both maps on outcome
+        #[cfg(unix)]
+        {
+            studio.folder_state.items[0].status = LocalEpubStatus::Unconverted;
+            let tasks_before = studio.tasks.len();
+            let link_a = temp.path().join("BookA_link.epub");
+            let link_canon = canonicalize_path_fallback(&link_a);
+            studio
+                .enqueue_drop_jobs_state(
+                    vec![(link_a.clone(), link_canon.clone(), None)],
+                    ConversionSettings::default(),
+                )
+                .unwrap();
+            assert_eq!(studio.tasks.len(), tasks_before + 1);
+            assert_eq!(studio.tasks[0].filename, "BookA_link.epub");
+            assert_eq!(
+                studio.active_canonical_by_raw.get(&link_a),
+                Some(&link_canon)
+            );
+            assert!(studio.active_conversion_paths.contains(&link_canon));
+            assert!(
+                studio
+                    .try_prepare_single_convert(&epub_a, None, false)
+                    .is_err()
+            );
+            let link_task_id = studio.tasks[0].id;
+            studio.apply_conversion_outcome(
+                link_task_id,
+                &link_a,
+                None,
+                ConversionOutcome::Cancelled,
+            );
+            assert!(!studio.active_canonical_by_raw.contains_key(&link_a));
+            assert!(!studio.active_conversion_paths.contains(&link_canon));
+            assert!(
+                studio
+                    .try_prepare_single_convert(&epub_a, None, false)
+                    .is_ok()
+            );
+        }
     }
 
     #[test]
@@ -3628,7 +3787,13 @@ mod tests {
             used_gb: 1.5,
             ..studio.device.clone()
         };
-        studio.apply_device_delete_success(&dev_path_1, "OnlyDevice.kfx", updated_dev);
+        let existing_local_kfx = HashSet::from([local_kfx]);
+        studio.apply_device_delete_success(
+            &dev_path_1,
+            "OnlyDevice.kfx",
+            updated_dev,
+            &existing_local_kfx,
+        );
         assert!(studio.device_refresh_generation > gen_before);
         assert_eq!(
             studio.folder_state.items[0].status,
@@ -3640,9 +3805,14 @@ mod tests {
         );
         assert!((studio.device.used_gb - 1.5).abs() < 1e-6);
 
-        // Deleting second book transitions to ConvertedLocal (because local .kfx exists),
+        // Deleting second book transitions to ConvertedLocal (because local .kfx is in existing_local_kfx),
         // and disconnected new_device updates studio.device.connected to false.
-        studio.apply_device_delete_success(&dev_path_2, "AlsoLocal.kfx", DeviceStatus::default());
+        studio.apply_device_delete_success(
+            &dev_path_2,
+            "AlsoLocal.kfx",
+            DeviceStatus::default(),
+            &existing_local_kfx,
+        );
         assert_eq!(
             studio.folder_state.items[1].status,
             LocalEpubStatus::ConvertedLocal
