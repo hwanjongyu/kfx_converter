@@ -1180,7 +1180,15 @@ impl LemmaDictionary {
                         }
                     }
                 } else {
-                    if stem.len() >= 4 || (stem.len() >= 3 && stem.ends_with(['w', 'x', 'y'])) {
+                    let bytes = stem.as_bytes();
+                    let is_3letter_wxy =
+                        bytes.len() == 3 && stem.ends_with(['w', 'x', 'y']) && bytes[1] != bytes[2];
+                    let is_vcc_doubled = bytes.len() == 3
+                        && is_ascii_vowel(bytes[0])
+                        && !is_ascii_vowel(bytes[1])
+                        && bytes[1].is_ascii_alphabetic()
+                        && bytes[1] == bytes[2];
+                    if stem.len() >= 4 || is_3letter_wxy || is_vcc_doubled {
                         match probe_stem(stem) {
                             StemOutcome::Found(res) => return Some(res),
                             StemOutcome::CommonStop => return None,
@@ -1877,5 +1885,34 @@ mod tests {
                 "mid-sentence proper noun {proper_noun:?} must remain suppressed"
             );
         }
+    }
+
+    #[test]
+    fn test_vcc_3letter_doubled_consonant_stemming_guard() {
+        let dict = LemmaDictionary::new();
+
+        // 3-letter VCC doubled-consonant stems resolve cleanly ("err", "ebb", "eff", "ell")
+        assert_eq!(dict.lookup("erred", 3), Some((4, 11098)));
+        assert_eq!(dict.lookup("ebbed", 3), Some((5, 13129)));
+        assert_eq!(dict.lookup("effed", 3), Some((3, 79287)));
+        assert_eq!(dict.lookup("elled", 3), Some((4, 79913)));
+        // "inning" is a direct WWK1 entry; "inned" undoubles to stopword "in" in Step 4(c).
+        assert_eq!(dict.lookup("inning", 3), Some((3, 23983)));
+        assert_eq!(dict.lookup("inned", 3), None);
+
+        // Common absent VCC verbs return None (not in WWK1/BUILTIN_VOCABULARY)
+        assert_eq!(dict.lookup("added", 3), None);
+        assert_eq!(dict.lookup("adding", 3), None);
+        assert_eq!(dict.lookup("egged", 3), None);
+        assert_eq!(dict.lookup("egging", 3), None);
+        assert_eq!(dict.lookup("odded", 3), None);
+
+        // Regression guards: consonant-initial 3-letter acronyms and double-vowel stems blocked;
+        // "abbed" still falls through to "abbe" via +e.
+        assert_eq!(dict.lookup("cnned", 3), None);
+        assert_eq!(dict.lookup("wwwed", 3), None);
+        assert_eq!(dict.lookup("booing", 3), None);
+        assert_eq!(dict.lookup("seeing", 3), None);
+        assert_eq!(dict.lookup("abbed", 3), Some((2, 79008)));
     }
 }

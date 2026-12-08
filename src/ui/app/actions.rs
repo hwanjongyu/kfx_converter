@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -603,22 +603,73 @@ impl KindleStudio {
         if self.eject_in_progress {
             return false;
         }
-        for file in &mut files {
-            if file.author == "Unknown" {
-                let file_stem = file
-                    .full_path
-                    .file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string();
-                if let Some(item) = self.folder_state.items.iter().find(|i| {
-                    i.path
+        if files.iter().any(|f| f.author == "Unknown") && !self.folder_state.items.is_empty() {
+            let mut item_by_key: HashMap<String, usize> =
+                HashMap::with_capacity(self.folder_state.items.len() * 3);
+
+            // Tier 1 (highest precedence): raw_stem_lower
+            for (idx, item) in self.folder_state.items.iter().enumerate() {
+                if item.author == "Unknown" {
+                    continue;
+                }
+                let raw_stem = item.path.file_stem().unwrap_or_default().to_string_lossy();
+                let raw_stem_lower = raw_stem.to_lowercase();
+                if !raw_stem_lower.is_empty() {
+                    item_by_key.entry(raw_stem_lower).or_insert(idx);
+                }
+            }
+
+            // Tier 2: sanitized_stem_lower
+            for (idx, item) in self.folder_state.items.iter().enumerate() {
+                if item.author == "Unknown" {
+                    continue;
+                }
+                let raw_stem = item.path.file_stem().unwrap_or_default().to_string_lossy();
+                let sanitized_stem_lower =
+                    kfx_converter::KindleSync::sanitize_filename(&raw_stem).to_lowercase();
+                if !sanitized_stem_lower.is_empty() {
+                    item_by_key.entry(sanitized_stem_lower).or_insert(idx);
+                }
+            }
+
+            // Tier 3: sanitized_title_lower (and unsanitized title fallback for synthetic tests)
+            for (idx, item) in self.folder_state.items.iter().enumerate() {
+                if item.author == "Unknown" {
+                    continue;
+                }
+                let sanitized_title_lower =
+                    kfx_converter::KindleSync::sanitize_filename(&item.title).to_lowercase();
+                if !sanitized_title_lower.is_empty() {
+                    item_by_key.entry(sanitized_title_lower).or_insert(idx);
+                }
+                let raw_title_lower = item.title.to_lowercase();
+                if !raw_title_lower.is_empty() {
+                    item_by_key.entry(raw_title_lower).or_insert(idx);
+                }
+            }
+
+            for file in &mut files {
+                if file.author == "Unknown" {
+                    let file_stem_lower = file
+                        .full_path
                         .file_stem()
-                        .is_some_and(|s| s.to_string_lossy() == file_stem)
-                        || i.title.eq_ignore_ascii_case(&file.title)
-                }) {
-                    file.title = item.title.clone();
-                    file.author = item.author.clone();
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_lowercase();
+                    let file_title_lower = file.title.to_lowercase();
+                    let matched_idx = (!file_stem_lower.is_empty())
+                        .then(|| item_by_key.get(&file_stem_lower).copied())
+                        .flatten()
+                        .or_else(|| {
+                            (!file_title_lower.is_empty())
+                                .then(|| item_by_key.get(&file_title_lower).copied())
+                                .flatten()
+                        });
+                    if let Some(idx) = matched_idx {
+                        let item = &self.folder_state.items[idx];
+                        file.title = item.title.clone();
+                        file.author = item.author.clone();
+                    }
                 }
             }
         }
@@ -3989,5 +4040,99 @@ mod tests {
             studio.folder_state.items[0].status,
             LocalEpubStatus::Unconverted
         );
+    }
+
+    #[test]
+    fn test_apply_device_refresh_result_enrichment_precedence_and_sanitization() {
+        let make_folder_item = |id: u64, filename: &str, title: &str, author: &str| LocalEpubItem {
+            id,
+            path: PathBuf::from(format!("/epubs/{filename}")),
+            canonical_path: PathBuf::from(format!("/epubs/{filename}")),
+            filename: filename.into(),
+            title: title.into(),
+            author: author.into(),
+            file_size_bytes: 1024,
+            file_size_str: "1 KB".into(),
+            modified_timestamp: 100,
+            modified_str: "Just now".into(),
+            is_selected: false,
+            status: LocalEpubStatus::Unconverted,
+        };
+        let make_device_file = |name: &str, title: &str, author: &str| KindleFile {
+            name: name.into(),
+            title: title.into(),
+            author: author.into(),
+            format: "KFX".into(),
+            size_formatted: "1 KB".into(),
+            size_bytes: 1024,
+            modified: "Just now".into(),
+            modified_timestamp: 100,
+            full_path: PathBuf::from(format!("/kindle/documents/{name}")),
+            has_word_wise: false,
+            has_sdr: false,
+        };
+
+        let mut studio = KindleStudio::new_for_test();
+        studio.device_refresh_generation = 7;
+        studio.folder_state.items = vec![
+            // Unknown-author folder item must be skipped even when placed first.
+            make_folder_item(1, "Mystery.epub", "Mystery", "Unknown"),
+            make_folder_item(2, "mystery.epub", "Mystery: Solved", "Jane Doe"),
+            // Tier 3 (sanitized title) appears before Tier 2 (sanitized stem),
+            // which appears before Tier 1 (raw stem) for "What If__ Answer".
+            make_folder_item(3, "unrelated_a.epub", "What If?: Answer", "Tier3 Author"),
+            make_folder_item(4, "What If?: Answer.epub", "Tier2 Title", "Tier2 Author"),
+            make_folder_item(5, "what if__ answer.epub", "Tier1 Title", "Tier1 Author"),
+            // Tier 3 vs Tier 2 for sanitized DOS reserved stem ("CON" -> "book_CON").
+            make_folder_item(6, "unrelated_b.epub", "CON", "Title CON Author"),
+            make_folder_item(7, "CON.epub", "Stem CON Title", "Stem CON Author"),
+            // Sanitized title-only fallback (no stem match).
+            make_folder_item(
+                8,
+                "xkcd_guide.epub",
+                "What If?: Serious Scientific Answers",
+                "Randall Munroe",
+            ),
+            // Existing known-author device file must never be overwritten.
+            make_folder_item(9, "KnownBook.epub", "Local Title", "Local Author"),
+        ];
+
+        let files = vec![
+            make_device_file("Mystery.kfx", "Mystery", "Unknown"),
+            make_device_file("What If__ Answer.kfx", "What If__ Answer", "Unknown"),
+            make_device_file("book_CON.kfx", "book_CON", "Unknown"),
+            make_device_file(
+                "What If__ Serious Scientific Answers.kfx",
+                "What If__ Serious Scientific Answers",
+                "Unknown",
+            ),
+            make_device_file("KnownBook.kfx", "Device Title", "Original Author"),
+        ];
+
+        assert!(studio.apply_device_refresh_result(7, DeviceStatus::default(), files, false));
+        assert_eq!(studio.files.len(), 5);
+
+        // 1. Skipped Unknown folder item and resolved to known-author item (case-insensitive).
+        assert_eq!(studio.files[0].title, "Mystery: Solved");
+        assert_eq!(studio.files[0].author, "Jane Doe");
+
+        // 2. Strict precedence: Tier 1 (raw_stem_lower) wins over Tier 2 and Tier 3.
+        assert_eq!(studio.files[1].title, "Tier1 Title");
+        assert_eq!(studio.files[1].author, "Tier1 Author");
+
+        // 3. Strict precedence: Tier 2 (sanitized_stem_lower) wins over Tier 3.
+        assert_eq!(studio.files[2].title, "Stem CON Title");
+        assert_eq!(studio.files[2].author, "Stem CON Author");
+
+        // 4. Sanitized title matching enriches both title and author.
+        assert_eq!(
+            studio.files[3].title,
+            "What If?: Serious Scientific Answers"
+        );
+        assert_eq!(studio.files[3].author, "Randall Munroe");
+
+        // 5. Device files with author != "Unknown" remain untouched.
+        assert_eq!(studio.files[4].title, "Device Title");
+        assert_eq!(studio.files[4].author, "Original Author");
     }
 }

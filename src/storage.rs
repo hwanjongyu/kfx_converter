@@ -553,19 +553,18 @@ pub(crate) fn set_readonly_non_symlink(path: &Path, readonly: bool) -> io::Resul
 }
 
 fn is_chmod_unsupported(err: &io::Error) -> bool {
-    if err.kind() == io::ErrorKind::Unsupported {
-        return true;
-    }
     #[cfg(unix)]
     {
-        if matches!(
-            err.raw_os_error(),
-            Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
-        ) {
-            return true;
-        }
+        err.kind() == io::ErrorKind::Unsupported
+            || matches!(
+                err.raw_os_error(),
+                Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
+            )
     }
-    false
+    #[cfg(not(unix))]
+    {
+        err.kind() == io::ErrorKind::Unsupported
+    }
 }
 
 /// Clears the read-only attribute on an existing non-symlink destination so atomic overwrite succeeds.

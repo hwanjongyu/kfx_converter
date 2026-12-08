@@ -231,7 +231,12 @@ impl WordWiseBuilder {
         );
     }
 
-    /// Adds a gloss hint applying sliding-window and distance pacing guards.
+    /// Legacy monotonic flat-window helper that adds a gloss hint if pacing allows.
+    ///
+    /// Requires monotonically non-decreasing `start` positions and enforces flat
+    /// `max_glosses_per_window` while ignoring `max_glosses_per_window_by_tier`,
+    /// `min_word_gap`, `repeat_cooldown_chars`, and `max_occurrences_per_sense`.
+    /// Production `generate_from_book` uses `filter_raw_candidates_priority_paced` instead.
     /// Returns true if accepted, false if throttled/skipped to protect Kindle OS memory limit.
     pub fn add_gloss_paced(
         &mut self,
@@ -255,15 +260,22 @@ impl WordWiseBuilder {
         {
             return false;
         }
-        let cutoff = start.saturating_sub(self.pacing.window_size);
-        self.window_positions.retain(|&p| p >= cutoff);
-        if self.window_positions.len() >= self.pacing.max_glosses_per_window {
+        if self.pacing.max_glosses_per_window == 0 {
             return false;
+        }
+        if self.pacing.window_size > 0 {
+            self.window_positions
+                .retain(|&p| start.saturating_sub(p) < self.pacing.window_size);
+            if self.window_positions.len() >= self.pacing.max_glosses_per_window {
+                return false;
+            }
         }
 
         self.add_gloss(start, end, difficulty, sense_id, low_confidence);
         self.last_gloss_pos = Some(start);
-        self.window_positions.push(start);
+        if self.pacing.window_size > 0 {
+            self.window_positions.push(start);
+        }
         true
     }
 
@@ -298,7 +310,6 @@ impl WordWiseBuilder {
     ) -> Vec<WordWiseGloss> {
         if candidates.is_empty()
             || pacing.max_difficulty_level == 0
-            || pacing.max_glosses_per_window == 0
             || pacing.max_total_glosses == 0
             || pacing.max_occurrences_per_sense == Some(0)
         {
@@ -306,6 +317,13 @@ impl WordWiseBuilder {
         }
 
         let max_tier = pacing.max_difficulty_level.min(5);
+        let zero_window_quota = match pacing.max_glosses_per_window_by_tier {
+            Some(tiers) => tiers[..max_tier as usize].iter().all(|&q| q == 0),
+            None => pacing.max_glosses_per_window == 0,
+        };
+        if zero_window_quota {
+            return Vec::new();
+        }
 
         let mut filtered: Vec<&RawCandidate> = candidates
             .iter()
@@ -2907,6 +2925,218 @@ mod tests {
             vec![expected_p3_start],
             "Only sentence-start {target_title:?} after 'He left.' must emit in end-to-end Word Wise (got {:?})",
             builder.glosses
+        );
+    }
+
+    #[test]
+    fn test_priority_paced_uses_tier_caps_when_flat_window_is_zero() {
+        let candidates = vec![
+            WordWiseGloss {
+                start: 10,
+                end: Some(15),
+                difficulty: 1,
+                sense_id: 1,
+                low_confidence: false,
+            },
+            WordWiseGloss {
+                start: 50,
+                end: Some(55),
+                difficulty: 2,
+                sense_id: 2,
+                low_confidence: false,
+            },
+            WordWiseGloss {
+                start: 90,
+                end: Some(95),
+                difficulty: 3,
+                sense_id: 3,
+                low_confidence: false,
+            },
+        ];
+        let pacing = WordWisePacingConfig {
+            max_difficulty_level: 5,
+            min_distance: 0,
+            min_word_gap: 0,
+            max_glosses_per_window: 0,
+            max_glosses_per_window_by_tier: Some([2, 3, 5, 9, 14]),
+            window_size: 800,
+            frontmatter_skip_chars: 0,
+            max_total_glosses: 100,
+            repeat_cooldown_chars: 0,
+            max_occurrences_per_sense: None,
+            skip_headings: false,
+        };
+        let retained = WordWiseBuilder::filter_candidates_priority_paced(&candidates, &pacing);
+        assert_eq!(retained.len(), 3);
+        assert_eq!(
+            retained.iter().map(|g| g.sense_id).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn test_priority_paced_early_returns_when_active_tier_caps_are_all_zero() {
+        let candidates = vec![
+            WordWiseGloss {
+                start: 10,
+                end: Some(15),
+                difficulty: 1,
+                sense_id: 1,
+                low_confidence: false,
+            },
+            WordWiseGloss {
+                start: 50,
+                end: Some(55),
+                difficulty: 2,
+                sense_id: 2,
+                low_confidence: false,
+            },
+            WordWiseGloss {
+                start: 90,
+                end: Some(95),
+                difficulty: 3,
+                sense_id: 3,
+                low_confidence: false,
+            },
+        ];
+        let pacing = WordWisePacingConfig {
+            max_difficulty_level: 2,
+            min_distance: 0,
+            min_word_gap: 0,
+            max_glosses_per_window: 10,
+            max_glosses_per_window_by_tier: Some([0, 0, 5, 9, 14]),
+            window_size: 800,
+            frontmatter_skip_chars: 0,
+            max_total_glosses: 100,
+            repeat_cooldown_chars: 0,
+            max_occurrences_per_sense: None,
+            skip_headings: false,
+        };
+        let retained = WordWiseBuilder::filter_candidates_priority_paced(&candidates, &pacing);
+        assert!(retained.is_empty());
+    }
+
+    #[test]
+    fn test_add_gloss_paced_boundary_and_zero_edge_cases() {
+        // 1. Half-open window boundary [start - window_size, start):
+        //    start=60 accepted, start=159 rejected (99 < 100), start=160 accepted (100 evicts 60).
+        let mut builder = WordWiseBuilder::new("TESTASIN", "CR!TESTACR", "en", "en", "1")
+            .with_pacing(WordWisePacingConfig {
+                max_difficulty_level: 5,
+                min_distance: 0,
+                min_word_gap: 0,
+                max_glosses_per_window: 1,
+                max_glosses_per_window_by_tier: None,
+                window_size: 100,
+                frontmatter_skip_chars: 0,
+                max_total_glosses: 10,
+                repeat_cooldown_chars: 0,
+                max_occurrences_per_sense: None,
+                skip_headings: false,
+            });
+        assert!(builder.add_gloss_paced(60, None, 1, 101, false));
+        assert!(!builder.add_gloss_paced(159, None, 1, 102, false));
+        assert!(builder.add_gloss_paced(160, None, 1, 103, false));
+        assert_eq!(builder.gloss_count(), 2);
+
+        // 2. window_size == 0 and max_glosses_per_window == 0: always rejected.
+        let mut zero_quota = WordWiseBuilder::new("TESTASIN", "CR!TESTACR", "en", "en", "1")
+            .with_pacing(WordWisePacingConfig {
+                max_difficulty_level: 5,
+                min_distance: 0,
+                min_word_gap: 0,
+                max_glosses_per_window: 0,
+                max_glosses_per_window_by_tier: None,
+                window_size: 0,
+                frontmatter_skip_chars: 0,
+                max_total_glosses: 10,
+                repeat_cooldown_chars: 0,
+                max_occurrences_per_sense: None,
+                skip_headings: false,
+            });
+        assert!(!zero_quota.add_gloss_paced(50, None, 1, 201, false));
+        assert_eq!(zero_quota.gloss_count(), 0);
+
+        // 3. window_size == 0 with max_glosses_per_window >= 1 disables window throttling.
+        let mut zero_window = WordWiseBuilder::new("TESTASIN", "CR!TESTACR", "en", "en", "1")
+            .with_pacing(WordWisePacingConfig {
+                max_difficulty_level: 5,
+                min_distance: 0,
+                min_word_gap: 0,
+                max_glosses_per_window: 1,
+                max_glosses_per_window_by_tier: None,
+                window_size: 0,
+                frontmatter_skip_chars: 0,
+                max_total_glosses: 10,
+                repeat_cooldown_chars: 0,
+                max_occurrences_per_sense: None,
+                skip_headings: false,
+            });
+        assert!(zero_window.add_gloss_paced(50, None, 1, 301, false));
+        assert!(zero_window.add_gloss_paced(50, None, 1, 302, false));
+        assert!(zero_window.add_gloss_paced(51, None, 1, 303, false));
+        // `glosses` is keyed by `start`, so the second call at `50` overwrites `50` (`gloss_count() == 2`).
+        assert_eq!(zero_window.gloss_count(), 2);
+        assert!(zero_window.window_positions.is_empty());
+    }
+
+    #[test]
+    fn test_priority_paced_partial_zero_tier_caps_rejects_zero_tier_and_keeps_active_tiers() {
+        let candidates = vec![
+            WordWiseGloss {
+                start: 10,
+                end: Some(15),
+                difficulty: 1,
+                sense_id: 1,
+                low_confidence: false,
+            },
+            WordWiseGloss {
+                start: 50,
+                end: Some(55),
+                difficulty: 2,
+                sense_id: 2,
+                low_confidence: false,
+            },
+            WordWiseGloss {
+                start: 90,
+                end: Some(95),
+                difficulty: 3,
+                sense_id: 3,
+                low_confidence: false,
+            },
+            WordWiseGloss {
+                start: 130,
+                end: Some(135),
+                difficulty: 4,
+                sense_id: 4,
+                low_confidence: false,
+            },
+            WordWiseGloss {
+                start: 170,
+                end: Some(175),
+                difficulty: 5,
+                sense_id: 5,
+                low_confidence: false,
+            },
+        ];
+        let pacing = WordWisePacingConfig {
+            max_difficulty_level: 5,
+            min_distance: 0,
+            min_word_gap: 0,
+            max_glosses_per_window: 0,
+            max_glosses_per_window_by_tier: Some([0, 3, 5, 9, 14]),
+            window_size: 800,
+            frontmatter_skip_chars: 0,
+            max_total_glosses: 100,
+            repeat_cooldown_chars: 0,
+            max_occurrences_per_sense: None,
+            skip_headings: false,
+        };
+        let retained = WordWiseBuilder::filter_candidates_priority_paced(&candidates, &pacing);
+        assert_eq!(
+            retained.iter().map(|g| g.sense_id).collect::<Vec<_>>(),
+            vec![2, 3, 4, 5],
+            "Tier 1 (cap 0) must be rejected while active tiers 2..=5 remain eligible"
         );
     }
 }
