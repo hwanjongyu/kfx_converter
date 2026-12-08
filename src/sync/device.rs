@@ -1066,6 +1066,27 @@ pub(crate) fn extract_mtp_mount_root(root: &Path) -> &Path {
     }
 }
 
+/// Returns candidate GVFS mount directories on Linux, checking `$XDG_RUNTIME_DIR/gvfs`
+/// (when valid and absolute) before `/run/user/{uid}/gvfs` with deduplication.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn gvfs_candidate_dirs(
+    xdg_runtime_dir: Option<&std::ffi::OsStr>,
+    uid: u32,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(runtime_dir) = xdg_runtime_dir.filter(|v| !v.is_empty()) {
+        let path = Path::new(runtime_dir);
+        if path.is_absolute() {
+            dirs.push(path.join("gvfs"));
+        }
+    }
+    let fallback = PathBuf::from(format!("/run/user/{}/gvfs", uid));
+    if !dirs.iter().any(|d| d == &fallback) {
+        dirs.push(fallback);
+    }
+    dirs
+}
+
 /// Detects connected Kindle root directory and metadata (GVFS MTP or USB UMS mount).
 pub fn detect_device_info() -> Option<KindleDeviceInfo> {
     let env_override = std::env::var_os("KINDLE_ROOT")
@@ -1105,10 +1126,12 @@ pub(crate) fn detect_device_info_with_override(
     {
         // SAFETY: `libc::getuid` is a pure POSIX query with no arguments or pointer dereferences.
         let uid = unsafe { libc::getuid() };
-        let gvfs_dir = PathBuf::from(format!("/run/user/{}/gvfs", uid));
+        let xdg_runtime_dir = std::env::var_os("XDG_RUNTIME_DIR");
         let usb_kindle_present = probe_unmounted_usb_kindle().is_some();
-        if let Some(info) = detect_gvfs_mtp_kindle_in_dir(&gvfs_dir, usb_kindle_present) {
-            return Some(info);
+        for gvfs_dir in gvfs_candidate_dirs(xdg_runtime_dir.as_deref(), uid) {
+            if let Some(info) = detect_gvfs_mtp_kindle_in_dir(&gvfs_dir, usb_kindle_present) {
+                return Some(info);
+            }
         }
     }
 
@@ -2164,5 +2187,45 @@ mod tests {
         for code in [1u32, 2, 50] {
             assert!(!is_transient_windows_lock_error(code));
         }
+    }
+
+    #[test]
+    fn test_gvfs_candidate_dirs_respects_xdg_runtime_dir() {
+        use std::ffi::OsStr;
+
+        assert_eq!(
+            gvfs_candidate_dirs(Some(OsStr::new("/tmp/xdg_rt")), 1000),
+            vec![
+                PathBuf::from("/tmp/xdg_rt/gvfs"),
+                PathBuf::from("/run/user/1000/gvfs"),
+            ]
+        );
+        assert_eq!(
+            gvfs_candidate_dirs(Some(OsStr::new("/run/user/1000")), 1000),
+            vec![PathBuf::from("/run/user/1000/gvfs")]
+        );
+        for invalid in [
+            None,
+            Some(OsStr::new("")),
+            Some(OsStr::new("relative/path")),
+        ] {
+            assert_eq!(
+                gvfs_candidate_dirs(invalid, 1000),
+                vec![PathBuf::from("/run/user/1000/gvfs")]
+            );
+        }
+
+        // End-to-end check calling detect_gvfs_mtp_kindle_in_dir on a resolved $XDG_RUNTIME_DIR/gvfs temp dir
+        let temp = tempfile::tempdir().unwrap();
+        let candidates = gvfs_candidate_dirs(Some(temp.path().as_os_str()), 1000);
+        let xdg_gvfs = &candidates[0];
+        let docs = xdg_gvfs
+            .join("mtp:host=Amazon_Kindle_XDG")
+            .join("Internal Storage")
+            .join("documents");
+        std::fs::create_dir_all(&docs).unwrap();
+        let info = detect_gvfs_mtp_kindle_in_dir(xdg_gvfs, false)
+            .expect("GVFS MTP mount under $XDG_RUNTIME_DIR/gvfs must be detected");
+        assert_eq!(info.documents_dir, docs);
     }
 }

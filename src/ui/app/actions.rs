@@ -453,6 +453,21 @@ impl KindleStudio {
         }
     }
 
+    fn find_folder_item_index(&self, path: &Path, canonical_hint: Option<&Path>) -> Option<usize> {
+        self.folder_state
+            .items
+            .iter()
+            .position(|i| i.path == path)
+            .or_else(|| {
+                canonical_hint.and_then(|norm| {
+                    self.folder_state
+                        .items
+                        .iter()
+                        .position(|i| i.canonical_path == norm)
+                })
+            })
+    }
+
     pub(super) fn apply_conversion_progress(
         &mut self,
         task_id: u64,
@@ -492,17 +507,17 @@ impl KindleStudio {
             }
         }
 
-        if let Some(item) = self
-            .folder_state
-            .items
-            .iter_mut()
-            .find(|i| i.path == target_path)
+        let norm_opt = self
+            .active_canonical_by_raw
+            .get(target_path)
+            .map(PathBuf::as_path);
+        if let Some(idx) = self.find_folder_item_index(target_path, norm_opt)
             && matches!(
-                item.status,
+                self.folder_state.items[idx].status,
                 LocalEpubStatus::InQueue | LocalEpubStatus::Processing { .. }
             )
         {
-            let next_pct = match &item.status {
+            let next_pct = match &self.folder_state.items[idx].status {
                 LocalEpubStatus::Processing { progress: prev, .. } => pct_u8.max(*prev),
                 _ => pct_u8,
             };
@@ -510,8 +525,8 @@ impl KindleStudio {
                 stage: display_stage.clone(),
                 progress: next_pct,
             };
-            if item.status != next_item_status {
-                item.status = next_item_status;
+            if self.folder_state.items[idx].status != next_item_status {
+                self.folder_state.items[idx].status = next_item_status;
                 self.mark_folder_items_dirty();
                 changed = true;
             }
@@ -535,13 +550,17 @@ impl KindleStudio {
         batch_generation: Option<u64>,
         outcome: ConversionOutcome,
     ) {
-        if !target_path.as_os_str().is_empty() {
+        let effective_folder_path = if !target_path.as_os_str().is_empty() {
             let norm = self
                 .active_canonical_by_raw
                 .remove(target_path)
                 .unwrap_or_else(|| target_path.to_path_buf());
             self.active_conversion_paths.remove(&norm);
-        }
+            self.find_folder_item_index(target_path, Some(&norm))
+                .map(|idx| self.folder_state.items[idx].path.clone())
+        } else {
+            None
+        };
         if let ConversionOutcome::Finished(ref r) = outcome {
             self.last_output_path = Some(r.output_path.clone());
             if r.synced_to_device {
@@ -562,7 +581,7 @@ impl KindleStudio {
             &self.device,
             &mut self.status_message,
             task_id,
-            target_path,
+            effective_folder_path.as_deref().unwrap_or(target_path),
             outcome,
         );
         self.trim_task_history();
@@ -1639,26 +1658,21 @@ impl KindleStudio {
             })
             .unwrap_or_else(|| path.to_path_buf());
         if self.active_conversion_paths.contains(&norm)
-            || self.folder_state.items.iter().any(|i| {
-                i.path == path
-                    && matches!(
-                        i.status,
+            || self
+                .find_folder_item_index(path, Some(&norm))
+                .is_some_and(|idx| {
+                    matches!(
+                        self.folder_state.items[idx].status,
                         LocalEpubStatus::InQueue | LocalEpubStatus::Processing { .. }
                     )
-            })
+                })
         {
             return Err("Book conversion is already in progress.".into());
         }
 
-        let mut size_opt = None;
-        if let Some(item) = self.folder_state.items.iter_mut().find(|i| i.path == path) {
-            size_opt = Some(item.file_size_str.clone());
-            item.status = LocalEpubStatus::Processing {
-                stage: "Starting...".into(),
-                progress: 5,
-            };
-            self.mark_folder_items_dirty();
-        }
+        let size_opt = self
+            .find_folder_item_index(path, Some(&norm))
+            .map(|idx| self.folder_state.items[idx].file_size_str.clone());
 
         let mut run_settings = self.settings.clone();
         run_settings.auto_deploy = sync_to_kindle;
@@ -1735,10 +1749,15 @@ impl KindleStudio {
 
         let mut prepared = Vec::with_capacity(items.len());
         let mut skipped_duplicates = 0usize;
+        let mut folder_dirty = false;
         for (path, norm, size_opt) in items {
             if !self.active_conversion_paths.insert(norm.clone()) {
                 skipped_duplicates += 1;
                 continue;
+            }
+            if let Some(idx) = self.find_folder_item_index(&path, Some(&norm)) {
+                self.folder_state.items[idx].status = LocalEpubStatus::InQueue;
+                folder_dirty = true;
             }
             self.active_canonical_by_raw
                 .entry(path.clone())
@@ -1764,6 +1783,9 @@ impl KindleStudio {
                 path,
                 settings: run_settings.clone(),
             });
+        }
+        if folder_dirty {
+            self.mark_folder_items_dirty();
         }
 
         if skipped_duplicates > 0 {
@@ -1858,6 +1880,21 @@ impl KindleStudio {
             && !self.device.connected
     }
 
+    pub(super) fn mark_drop_job_started_state(&mut self, task_id: u64, path: &Path) {
+        if let Some(t) = self.tasks.iter_mut().find(|t| t.id == task_id) {
+            t.status = TaskStatus::Converting;
+            t.progress = 0.05;
+        }
+        let norm_opt = self.active_canonical_by_raw.get(path).map(PathBuf::as_path);
+        if let Some(idx) = self.find_folder_item_index(path, norm_opt) {
+            self.folder_state.items[idx].status = LocalEpubStatus::Processing {
+                stage: "Starting...".into(),
+                progress: 5,
+            };
+            self.mark_folder_items_dirty();
+        }
+    }
+
     fn spawn_drop_workers(&mut self, count: usize, cx: &mut Context<Self>) {
         for _ in 0..count {
             let q = self.drop_queue.clone();
@@ -1882,10 +1919,7 @@ impl KindleStudio {
                         .update(cx, |this, cx| {
                             current_device = this.device.clone();
                             refresh_gen = this.device_refresh_generation;
-                            if let Some(t) = this.tasks.iter_mut().find(|t| t.id == job.task_id) {
-                                t.status = TaskStatus::Converting;
-                                t.progress = 0.05;
-                            }
+                            this.mark_drop_job_started_state(job.task_id, &job.path);
                             cx.notify();
                         })
                         .is_err()
@@ -3819,5 +3853,141 @@ mod tests {
         );
         assert!(!studio.device.connected);
         assert!(studio.files.is_empty());
+    }
+
+    #[test]
+    fn test_single_convert_and_drop_queue_status_transitions() {
+        let mut studio = KindleStudio::new_for_test();
+        let epub_path = PathBuf::from("/books/QueuedBook.epub");
+        let symlink_path = PathBuf::from("/incoming/QueuedBook_link.epub");
+        studio.folder_state.items = vec![dummy_item(1, epub_path.clone(), false)];
+        let epoch_0 = studio.folder_data_epoch;
+
+        // 1. try_prepare_single_convert must NOT mutate item.status or bump folder_data_epoch
+        let (run_settings, norm, size_opt) = studio
+            .try_prepare_single_convert(&epub_path, Some(&epub_path), false)
+            .expect("Single convert should prepare");
+        assert_eq!(
+            studio.folder_state.items[0].status,
+            LocalEpubStatus::Unconverted
+        );
+        assert_eq!(studio.folder_data_epoch, epoch_0);
+
+        // 2. enqueue_drop_jobs_state transitions matching item to InQueue & bumps epoch (even if saturated)
+        studio.drop_active_workers = super::MAX_DROP_WORKERS;
+        let to_spawn = studio
+            .enqueue_drop_jobs_state(
+                vec![(epub_path.clone(), norm.clone(), size_opt.clone())],
+                run_settings.clone(),
+            )
+            .expect("Enqueue while saturated should succeed");
+        assert_eq!(to_spawn, 0);
+        assert_eq!(studio.tasks[0].status, TaskStatus::Queued);
+        assert_eq!(
+            studio.folder_state.items[0].status,
+            LocalEpubStatus::InQueue
+        );
+        assert!(studio.folder_data_epoch > epoch_0);
+
+        // 2b. Cancelling directly from InQueue (direct path) resets back to Unconverted
+        let queued_task_id = studio.tasks[0].id;
+        studio.apply_conversion_outcome(
+            queued_task_id,
+            &epub_path,
+            None,
+            ConversionOutcome::Cancelled,
+        );
+        assert_eq!(
+            studio.folder_state.items[0].status,
+            LocalEpubStatus::Unconverted
+        );
+
+        // 3. Re-enqueue and verify mark_drop_job_started_state transitions both task and folder item
+        studio
+            .enqueue_drop_jobs_state(vec![(epub_path.clone(), norm, size_opt)], run_settings)
+            .expect("Re-enqueue after InQueue cancel should succeed");
+        assert_eq!(
+            studio.folder_state.items[0].status,
+            LocalEpubStatus::InQueue
+        );
+
+        let epoch_queued = studio.folder_data_epoch;
+        let task_id = studio.tasks[0].id;
+        studio.mark_drop_job_started_state(task_id, &epub_path);
+        assert_eq!(studio.tasks[0].status, TaskStatus::Converting);
+        assert!((studio.tasks[0].progress - 0.05).abs() < f32::EPSILON);
+        assert_eq!(
+            studio.folder_state.items[0].status,
+            LocalEpubStatus::Processing {
+                stage: "Starting...".into(),
+                progress: 5,
+            }
+        );
+        assert!(studio.folder_data_epoch > epoch_queued);
+
+        // 4. Cancellation resets Processing back to Unconverted for direct path
+        studio.apply_conversion_outcome(task_id, &epub_path, None, ConversionOutcome::Cancelled);
+        assert_eq!(
+            studio.folder_state.items[0].status,
+            LocalEpubStatus::Unconverted
+        );
+
+        // 5. Symlink drop resolves canonical folder item across InQueue cancel, progress, and Processing cancel
+        let epoch_before_link = studio.folder_data_epoch;
+        studio
+            .enqueue_drop_jobs_state(
+                vec![(symlink_path.clone(), epub_path.clone(), Some("1 KB".into()))],
+                ConversionSettings::default(),
+            )
+            .expect("Symlink drop enqueue should succeed");
+        assert_eq!(
+            studio.folder_state.items[0].status,
+            LocalEpubStatus::InQueue
+        );
+        assert!(studio.folder_data_epoch > epoch_before_link);
+
+        // 5a. Cancelling symlink drop directly from InQueue resets canonical item to Unconverted
+        let link_queued_id = studio.tasks[0].id;
+        studio.apply_conversion_outcome(
+            link_queued_id,
+            &symlink_path,
+            None,
+            ConversionOutcome::Cancelled,
+        );
+        assert_eq!(
+            studio.folder_state.items[0].status,
+            LocalEpubStatus::Unconverted
+        );
+
+        // 5b. Re-enqueue symlink drop, advance progress, and cancel from Processing
+        studio
+            .enqueue_drop_jobs_state(
+                vec![(symlink_path.clone(), epub_path.clone(), Some("1 KB".into()))],
+                ConversionSettings::default(),
+            )
+            .expect("Symlink drop re-enqueue should succeed");
+        let link_task_id = studio.tasks[0].id;
+        assert!(studio.apply_conversion_progress(
+            link_task_id,
+            &symlink_path,
+            None,
+            0.42,
+            "Packaging"
+        ));
+        assert!(matches!(
+            studio.folder_state.items[0].status,
+            LocalEpubStatus::Processing { progress: 42, .. }
+        ));
+
+        studio.apply_conversion_outcome(
+            link_task_id,
+            &symlink_path,
+            None,
+            ConversionOutcome::Cancelled,
+        );
+        assert_eq!(
+            studio.folder_state.items[0].status,
+            LocalEpubStatus::Unconverted
+        );
     }
 }

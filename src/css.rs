@@ -64,6 +64,8 @@ impl StyleKeyRef for BorrowedStyleKey<'_> {
     }
 }
 
+pub const MAX_STYLE_CACHE_ENTRIES: usize = 16_384;
+
 type StyleTokenCache = HashMap<OwnedStyleKey, Vec<String>>;
 type StyleDeclCache = HashMap<OwnedStyleKey, String>;
 type StyleParsedDeclCache = HashMap<OwnedStyleKey, Arc<[(Cow<'static, str>, String)]>>;
@@ -76,11 +78,38 @@ pub struct ElementStyleCache {
     first_letter_cache: RefCell<StyleTokenCache>,
     decl_cache: RefCell<StyleDeclCache>,
     parsed_decl_cache: RefCell<StyleParsedDeclCache>,
+    link_unvisited_cache: RefCell<StyleTokenCache>,
+    link_visited_cache: RefCell<StyleTokenCache>,
 }
 
 impl ElementStyleCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn get_or_resolve_capped<V, F>(
+        cell: &RefCell<HashMap<OwnedStyleKey, V>>,
+        tag: &str,
+        class_attr: Option<&str>,
+        resolve: F,
+    ) -> V
+    where
+        V: Clone,
+        F: FnOnce(&str, Option<&str>) -> V,
+    {
+        let lookup = BorrowedStyleKey(tag, class_attr);
+        if let Some(cached) = cell.borrow().get(&lookup as &dyn StyleKeyRef) {
+            return cached.clone();
+        }
+        let resolved = resolve(tag, class_attr);
+        let mut map = cell.borrow_mut();
+        if map.len() < MAX_STYLE_CACHE_ENTRIES {
+            map.insert(
+                OwnedStyleKey(tag.to_string(), class_attr.map(str::to_string)),
+                resolved.clone(),
+            );
+        }
+        resolved
     }
 
     /// Resolves or retrieves cached element style tokens for `(tag, class_attr)` with zero-allocation lookups.
@@ -93,16 +122,7 @@ impl ElementStyleCache {
     where
         F: FnOnce(&str, Option<&str>) -> Vec<String>,
     {
-        let lookup = BorrowedStyleKey(tag, class_attr);
-        if let Some(cached) = self.style_cache.borrow().get(&lookup as &dyn StyleKeyRef) {
-            return cached.clone();
-        }
-        let resolved = resolve(tag, class_attr);
-        self.style_cache.borrow_mut().insert(
-            OwnedStyleKey(tag.to_string(), class_attr.map(|s| s.to_string())),
-            resolved.clone(),
-        );
-        resolved
+        Self::get_or_resolve_capped(&self.style_cache, tag, class_attr, resolve)
     }
 
     /// Resolves or retrieves cached `::first-letter` style tokens for `(tag, class_attr)` with zero-allocation lookups.
@@ -115,20 +135,7 @@ impl ElementStyleCache {
     where
         F: FnOnce(&str, Option<&str>) -> Vec<String>,
     {
-        let lookup = BorrowedStyleKey(tag, class_attr);
-        if let Some(cached) = self
-            .first_letter_cache
-            .borrow()
-            .get(&lookup as &dyn StyleKeyRef)
-        {
-            return cached.clone();
-        }
-        let resolved = resolve(tag, class_attr);
-        self.first_letter_cache.borrow_mut().insert(
-            OwnedStyleKey(tag.to_string(), class_attr.map(|s| s.to_string())),
-            resolved.clone(),
-        );
-        resolved
+        Self::get_or_resolve_capped(&self.first_letter_cache, tag, class_attr, resolve)
     }
 
     /// Resolves or retrieves cached stylesheet declaration strings for `(tag, class_attr)`
@@ -142,16 +149,7 @@ impl ElementStyleCache {
     where
         F: FnOnce(&str, Option<&str>) -> String,
     {
-        let lookup = BorrowedStyleKey(tag, class_attr);
-        if let Some(cached) = self.decl_cache.borrow().get(&lookup as &dyn StyleKeyRef) {
-            return cached.clone();
-        }
-        let resolved = resolve(tag, class_attr);
-        self.decl_cache.borrow_mut().insert(
-            OwnedStyleKey(tag.to_string(), class_attr.map(|s| s.to_string())),
-            resolved.clone(),
-        );
-        resolved
+        Self::get_or_resolve_capped(&self.decl_cache, tag, class_attr, resolve)
     }
 
     /// Resolves or retrieves cached pre-tokenized declaration slices for `(tag, class_attr)`
@@ -165,20 +163,35 @@ impl ElementStyleCache {
     where
         F: FnOnce(&str, Option<&str>) -> Vec<(Cow<'static, str>, String)>,
     {
-        let lookup = BorrowedStyleKey(tag, class_attr);
-        if let Some(cached) = self
-            .parsed_decl_cache
-            .borrow()
-            .get(&lookup as &dyn StyleKeyRef)
-        {
-            return Arc::clone(cached);
-        }
-        let resolved: Arc<[(Cow<'static, str>, String)]> = resolve(tag, class_attr).into();
-        self.parsed_decl_cache.borrow_mut().insert(
-            OwnedStyleKey(tag.to_string(), class_attr.map(|s| s.to_string())),
-            Arc::clone(&resolved),
-        );
-        resolved
+        Self::get_or_resolve_capped(&self.parsed_decl_cache, tag, class_attr, |t, c| {
+            resolve(t, c).into()
+        })
+    }
+
+    /// Resolves or retrieves cached `:link` style tokens for `(tag, class_attr)` with zero-allocation lookups.
+    pub fn get_or_resolve_link_unvisited<F>(
+        &self,
+        tag: &str,
+        class_attr: Option<&str>,
+        resolve: F,
+    ) -> Vec<String>
+    where
+        F: FnOnce(&str, Option<&str>) -> Vec<String>,
+    {
+        Self::get_or_resolve_capped(&self.link_unvisited_cache, tag, class_attr, resolve)
+    }
+
+    /// Resolves or retrieves cached `:visited` style tokens for `(tag, class_attr)` with zero-allocation lookups.
+    pub fn get_or_resolve_link_visited<F>(
+        &self,
+        tag: &str,
+        class_attr: Option<&str>,
+        resolve: F,
+    ) -> Vec<String>
+    where
+        F: FnOnce(&str, Option<&str>) -> Vec<String>,
+    {
+        Self::get_or_resolve_capped(&self.link_visited_cache, tag, class_attr, resolve)
     }
 
     /// Clears the cached entries.
@@ -187,6 +200,8 @@ impl ElementStyleCache {
         self.first_letter_cache.borrow_mut().clear();
         self.decl_cache.borrow_mut().clear();
         self.parsed_decl_cache.borrow_mut().clear();
+        self.link_unvisited_cache.borrow_mut().clear();
+        self.link_visited_cache.borrow_mut().clear();
     }
 }
 
@@ -2098,5 +2113,105 @@ mod tests {
                 .declarations_for("p", Some("kindle-ok"))
                 .contains("text-align:justify")
         );
+    }
+
+    #[test]
+    fn test_element_style_cache_cap_and_link_pseudo_caching() {
+        let cache = ElementStyleCache::new();
+        let total = MAX_STYLE_CACHE_ENTRIES + 64;
+
+        for i in 0..total {
+            let cls = format!("c{i}");
+            let expected_tok = format!("tok_{i}");
+            let res_style =
+                cache.get_or_resolve_style("p", Some(&cls), |_, _| vec![expected_tok.clone()]);
+            assert_eq!(res_style, vec![expected_tok.clone()]);
+
+            let res_fl = cache
+                .get_or_resolve_first_letter("p", Some(&cls), |_, _| vec![expected_tok.clone()]);
+            assert_eq!(res_fl, vec![expected_tok.clone()]);
+
+            let res_decl =
+                cache.get_or_resolve_declarations("p", Some(&cls), |_, _| expected_tok.clone());
+            assert_eq!(res_decl, expected_tok);
+
+            let res_parsed = cache.get_or_resolve_decls("p", Some(&cls), |_, _| {
+                vec![(Cow::Borrowed("color"), expected_tok.clone())]
+            });
+            assert_eq!(res_parsed.len(), 1);
+            assert_eq!(res_parsed[0].1, expected_tok);
+
+            let res_unvis = cache
+                .get_or_resolve_link_unvisited("a", Some(&cls), |_, _| vec![expected_tok.clone()]);
+            assert_eq!(res_unvis, vec![expected_tok.clone()]);
+
+            let res_vis = cache
+                .get_or_resolve_link_visited("a", Some(&cls), |_, _| vec![expected_tok.clone()]);
+            assert_eq!(res_vis, vec![expected_tok.clone()]);
+        }
+
+        assert_eq!(cache.style_cache.borrow().len(), MAX_STYLE_CACHE_ENTRIES);
+        assert_eq!(
+            cache.first_letter_cache.borrow().len(),
+            MAX_STYLE_CACHE_ENTRIES
+        );
+        assert_eq!(cache.decl_cache.borrow().len(), MAX_STYLE_CACHE_ENTRIES);
+        assert_eq!(
+            cache.parsed_decl_cache.borrow().len(),
+            MAX_STYLE_CACHE_ENTRIES
+        );
+        assert_eq!(
+            cache.link_unvisited_cache.borrow().len(),
+            MAX_STYLE_CACHE_ENTRIES
+        );
+        assert_eq!(
+            cache.link_visited_cache.borrow().len(),
+            MAX_STYLE_CACHE_ENTRIES
+        );
+
+        // Verify memoization & clear() for :link and :visited caches
+        cache.clear();
+        assert_eq!(cache.link_unvisited_cache.borrow().len(), 0);
+        assert_eq!(cache.link_visited_cache.borrow().len(), 0);
+
+        let mut unvis_calls = 0usize;
+        let u1 = cache.get_or_resolve_link_unvisited("a", Some("ext"), |_, _| {
+            unvis_calls += 1;
+            vec!["link_unvisited_color_blue".to_string()]
+        });
+        let u2 = cache.get_or_resolve_link_unvisited("a", Some("ext"), |_, _| {
+            unvis_calls += 1;
+            vec!["should_not_run".to_string()]
+        });
+        assert_eq!(u1, vec!["link_unvisited_color_blue".to_string()]);
+        assert_eq!(u2, u1);
+        assert_eq!(unvis_calls, 1);
+
+        let mut vis_calls = 0usize;
+        let v1 = cache.get_or_resolve_link_visited("a", Some("ext"), |_, _| {
+            vis_calls += 1;
+            vec!["link_visited_color_purple".to_string()]
+        });
+        let v2 = cache.get_or_resolve_link_visited("a", Some("ext"), |_, _| {
+            vis_calls += 1;
+            vec!["should_not_run".to_string()]
+        });
+        assert_eq!(v1, vec!["link_visited_color_purple".to_string()]);
+        assert_eq!(v2, v1);
+        assert_eq!(vis_calls, 1);
+
+        cache.clear();
+        let u3 = cache.get_or_resolve_link_unvisited("a", Some("ext"), |_, _| {
+            unvis_calls += 1;
+            vec!["recomputed".to_string()]
+        });
+        let v3 = cache.get_or_resolve_link_visited("a", Some("ext"), |_, _| {
+            vis_calls += 1;
+            vec!["recomputed_visited".to_string()]
+        });
+        assert_eq!(u3, vec!["recomputed".to_string()]);
+        assert_eq!(v3, vec!["recomputed_visited".to_string()]);
+        assert_eq!(unvis_calls, 2);
+        assert_eq!(vis_calls, 2);
     }
 }

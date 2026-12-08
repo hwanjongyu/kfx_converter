@@ -143,6 +143,8 @@ fn inspect_jpeg_sof(data: &[u8]) -> (bool, bool) {
         );
         if is_progressive_sof {
             progressive = true;
+        }
+        if is_any_sof && marker != 0xC0 {
             non_baseline = true;
         }
         if is_any_sof && seg_len >= 8 && data[pos + 7] == 4 {
@@ -208,6 +210,7 @@ impl CoverOptimizer {
         }
 
         let is_jpeg = data.starts_with(b"\xff\xd8");
+        let known_raster = has_known_raster_magic(data);
         let needs_jpeg_reencode = is_jpeg && is_cmyk_or_non_baseline_jpeg(data);
 
         // Fast-path: query header dimensions without full raster pixel decode
@@ -218,7 +221,7 @@ impl CoverOptimizer {
             {
                 return Err(CoverError::ImageTooLarge(w, h));
             }
-            if w <= max_dim && h <= max_dim && !needs_jpeg_reencode {
+            if w <= max_dim && h <= max_dim && known_raster && !needs_jpeg_reencode {
                 return Ok(data.to_vec());
             }
         }
@@ -226,7 +229,7 @@ impl CoverOptimizer {
         let img = Self::decode_with_safety_limits(data)?;
         let (w, h) = (img.width(), img.height());
 
-        if w <= max_dim && h <= max_dim && !needs_jpeg_reencode {
+        if w <= max_dim && h <= max_dim && known_raster && !needs_jpeg_reencode {
             // Already safe dimensions and standard baseline format, zero-cost bypass
             return Ok(data.to_vec());
         }
@@ -238,8 +241,8 @@ impl CoverOptimizer {
         };
 
         let mut out = Cursor::new(Vec::new());
-        let is_png = data.starts_with(b"\x89PNG");
-        if is_png && resized.color().has_alpha() {
+        let is_png = data.starts_with(b"\x89PNG\r\n\x1A\n");
+        if (is_png || !known_raster) && resized.color().has_alpha() {
             resized
                 .write_to(&mut out, image::ImageFormat::Png)
                 .map_err(Self::map_image_error)?;
@@ -773,5 +776,48 @@ mod tests {
         assert!(!is_progressive_jpeg(&resized_jpg));
         let (rw, rh) = CoverOptimizer::get_image_dimensions(&resized_jpg).unwrap();
         assert!(rw <= 2560 && rh <= 2560);
+    }
+
+    #[test]
+    fn test_non_baseline_sof_markers_and_magic_gate() {
+        // 1. Extended sequential (0xC1), lossless (0xC3), and arithmetic (0xC9) SOFs must be flagged
+        //    as non-baseline while keeping is_progressive_jpeg == false.
+        for sof_marker in [0xC1u8, 0xC3, 0xC5, 0xC7, 0xC9, 0xCB, 0xCD, 0xCF] {
+            let probe = [
+                0xFF, 0xD8, 0xFF, sof_marker, 0x00, 0x0B, 8, 0, 1, 0, 1, 3, 1, 17, 0,
+            ];
+            assert!(
+                !is_progressive_jpeg(&probe),
+                "SOF 0x{sof_marker:02X} must not set progressive"
+            );
+            assert!(
+                is_cmyk_or_non_baseline_jpeg(&probe),
+                "SOF 0x{sof_marker:02X} must be flagged as non-baseline"
+            );
+        }
+
+        // 2. 1-channel (grayscale) and 3-channel (YCbCr) SOF0 (0xC0) baseline JPEGs are allowed.
+        let gray_sof0 = [
+            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 8, 0, 1, 0, 1, 1, 1, 17, 0,
+        ];
+        let ycbcr_sof0 = [
+            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 8, 0, 1, 0, 1, 3, 1, 17, 0,
+        ];
+        assert!(!is_cmyk_or_non_baseline_jpeg(&gray_sof0));
+        assert!(!is_cmyk_or_non_baseline_jpeg(&ycbcr_sof0));
+
+        // 3. Inputs lacking known raster magic must never pass through verbatim via fast-path
+        for malformed in [
+            b"\xFF\xD8\x00\xC0\x00\x0B\x08\x00\x01\x00\x01\x03\x01\x11\x00".as_slice(),
+            b"RIFF\x10\x00\x00\x00WEBP".as_slice(),
+            b"BM\x1E\x00\x00\x00\x00\x00\x00\x00".as_slice(),
+        ] {
+            assert!(!has_known_raster_magic(malformed));
+            let res = CoverOptimizer::optimize_content_image(malformed, 2560);
+            assert!(
+                res.is_err(),
+                "Non-raster-magic input must be rejected rather than passed through verbatim"
+            );
+        }
     }
 }

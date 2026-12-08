@@ -580,12 +580,25 @@ impl EpubReader {
         // 4. Extract resources (images, fonts) and build href -> item_id lookup map
         let mut resources = HashMap::new();
         let mut href_to_id = HashMap::new();
+        let mut href_lc_to_id = HashMap::new();
         for item in &manifest_items {
             let full_path = Self::resolve_zip_path(&opf_dir, &item.href);
             let decoded_full_path = Self::decode_percent(&full_path);
             let clean_href = item.href.trim_start_matches("./").to_string();
             let decoded_href = Self::decode_percent(&item.href);
             let decoded_clean_href = Self::decode_percent(&clean_href);
+
+            for key in [
+                full_path.as_str(),
+                decoded_full_path.as_str(),
+                item.href.as_str(),
+                clean_href.as_str(),
+                decoded_href.as_str(),
+                decoded_clean_href.as_str(),
+                item.id.as_str(),
+            ] {
+                href_lc_to_id.insert(key.to_lowercase(), item.id.clone());
+            }
 
             href_to_id.insert(full_path.clone(), item.id.clone());
             href_to_id.insert(decoded_full_path, item.id.clone());
@@ -622,6 +635,12 @@ impl EpubReader {
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| item.href.clone());
             let decoded_file_name = Self::decode_percent(&file_name);
+            href_lc_to_id
+                .entry(file_name.to_lowercase())
+                .or_insert_with(|| item.id.clone());
+            href_lc_to_id
+                .entry(decoded_file_name.to_lowercase())
+                .or_insert_with(|| item.id.clone());
             href_to_id
                 .entry(file_name)
                 .or_insert_with(|| item.id.clone());
@@ -753,6 +772,7 @@ impl EpubReader {
                     xhtml::parse_xhtml_with_css_context_and_cache(
                         &xhtml,
                         &href_to_id,
+                        Some(&href_lc_to_id),
                         chapter_sheet,
                         Some(&link_ctx),
                         Some(chapter_cache),
@@ -761,6 +781,7 @@ impl EpubReader {
                     xhtml::parse_xhtml_with_css_context_and_cache(
                         &xhtml,
                         &href_to_id,
+                        Some(&href_lc_to_id),
                         &fallback_book_css,
                         Some(&link_ctx),
                         Some(&fallback_cache),
@@ -3496,5 +3517,95 @@ mod tests {
             style,
             spans
         );
+    }
+
+    #[test]
+    fn test_p2_8_mixed_case_image_paths_and_colliding_filenames() {
+        use std::io::Cursor;
+        use zip::ZipArchive;
+        use zip::write::SimpleFileOptions;
+
+        let tiny_png = [
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, b'I', b'D', b'A', b'T', 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+        ];
+
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            let opts =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+            zip.start_file("META-INF/container.xml", opts).unwrap();
+            std::io::Write::write_all(
+                &mut zip,
+                br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#,
+            )
+            .unwrap();
+
+            zip.start_file("OEBPS/content.opf", opts).unwrap();
+            std::io::Write::write_all(
+                &mut zip,
+                br#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Mixed Case Img</dc:title></metadata>
+  <manifest>
+    <item id="img_fig1" href="Images/Fig1.PNG" media-type="image/png"/>
+    <item id="img_c1" href="ch1/fig.jpg" media-type="image/jpeg"/>
+    <item id="img_c2" href="ch2/fig.jpg" media-type="image/jpeg"/>
+    <item id="ch1" href="Text/ch1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="ch1"/></spine>
+</package>"#,
+            )
+            .unwrap();
+
+            zip.start_file("OEBPS/Images/Fig1.PNG", opts).unwrap();
+            std::io::Write::write_all(&mut zip, &tiny_png).unwrap();
+            zip.start_file("OEBPS/ch1/fig.jpg", opts).unwrap();
+            std::io::Write::write_all(&mut zip, b"\xff\xd8\xff\xd9").unwrap();
+            zip.start_file("OEBPS/ch2/fig.jpg", opts).unwrap();
+            std::io::Write::write_all(&mut zip, b"\xff\xd8\xff\xd9").unwrap();
+
+            zip.start_file("OEBPS/Text/ch1.xhtml", opts).unwrap();
+            std::io::Write::write_all(
+                &mut zip,
+                br#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
+  <img src="../images/fig1.png" alt="Fig1"/>
+  <img src="../CH1/FIG.JPG" alt="C1"/>
+  <img src="../CH2/FIG.JPG" alt="C2"/>
+</body></html>"#,
+            )
+            .unwrap();
+            zip.finish().unwrap();
+        }
+
+        let mut archive = ZipArchive::new(Cursor::new(buf.into_inner())).unwrap();
+        let book = EpubReader::read_from_archive_with_limit(
+            &mut archive,
+            MAX_EPUB_UNCOMPRESSED_TOTAL,
+            false,
+        )
+        .expect("EPUB with mixed-case and colliding image paths must parse");
+
+        assert_eq!(book.sections.len(), 1);
+        let blocks = &book.sections[0].blocks;
+        assert_eq!(blocks.len(), 3);
+        let ids: Vec<&str> = blocks
+            .iter()
+            .map(|b| match b {
+                Block::Image { resource_id, .. } => resource_id.as_str(),
+                other => panic!("Expected Block::Image, got {:?}", other),
+            })
+            .collect();
+        assert_eq!(ids, vec!["img_fig1", "img_c1", "img_c2"]);
     }
 }

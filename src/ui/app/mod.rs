@@ -322,6 +322,9 @@ impl Drop for KindleStudio {
         if let Some(ref token) = self.batch_cancel_token {
             token.store(true, std::sync::atomic::Ordering::SeqCst);
         }
+        if let Some(token) = self.scan_cancel_token.take() {
+            token.store(true, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 
@@ -389,5 +392,26 @@ impl Render for KindleStudio {
                         .into_any_element(),
                 }),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::KindleStudio;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn test_drop_cancels_scan_cancel_token() {
+        let mut studio = KindleStudio::new_for_test();
+        let token = Arc::new(AtomicBool::new(false));
+        studio.scan_cancel_token = Some(token.clone());
+
+        drop(studio);
+
+        assert!(
+            token.load(Ordering::Acquire),
+            "KindleStudio::drop must signal scan_cancel_token"
+        );
     }
 }

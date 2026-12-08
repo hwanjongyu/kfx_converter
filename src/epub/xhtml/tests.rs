@@ -1541,3 +1541,369 @@ fn test_p1_b3_lists_ruby_images_caption_anchors_and_synthetic_ids() {
         );
     }
 }
+
+#[test]
+fn test_p2_4_void_img_strips_one_shot_start_tokens() {
+    let html_p = r#"<html><body><p class="pagebreak" style="text-align:center">Before<img src="a.jpg"/>After</p></body></html>"#;
+    let blocks_p = parse_xhtml_blocks_with_manifest(html_p, &HashMap::new());
+    assert_eq!(blocks_p.len(), 3);
+    let Block::Paragraph {
+        style: pre_style, ..
+    } = &blocks_p[0]
+    else {
+        panic!("Expected pre-image Paragraph, got {:?}", blocks_p[0]);
+    };
+    let pre_tokens: Vec<&str> = pre_style
+        .as_deref()
+        .unwrap_or("")
+        .split_whitespace()
+        .collect();
+    assert!(pre_tokens.contains(&"page_break_before"), "{pre_tokens:?}");
+    assert!(pre_tokens.contains(&"p_first"), "{pre_tokens:?}");
+    assert!(pre_tokens.contains(&"align_center"), "{pre_tokens:?}");
+
+    assert!(matches!(blocks_p[1], Block::Image { .. }));
+
+    let Block::Paragraph {
+        style: post_style, ..
+    } = &blocks_p[2]
+    else {
+        panic!("Expected post-image Paragraph, got {:?}", blocks_p[2]);
+    };
+    let post_tokens: Vec<&str> = post_style
+        .as_deref()
+        .unwrap_or("")
+        .split_whitespace()
+        .collect();
+    assert!(post_tokens.contains(&"align_center"), "{post_tokens:?}");
+    assert!(
+        !post_tokens.contains(&"page_break_before"),
+        "{post_tokens:?}"
+    );
+    assert!(!post_tokens.contains(&"p_first"), "{post_tokens:?}");
+
+    let html_h = r#"<html><body><h2 class="pagebreak" style="text-align:right">Title<img src="a.jpg"/>Sub</h2></body></html>"#;
+    let blocks_h = parse_xhtml_blocks_with_manifest(html_h, &HashMap::new());
+    assert_eq!(blocks_h.len(), 3);
+    let Block::Heading {
+        style: h_pre_style, ..
+    } = &blocks_h[0]
+    else {
+        panic!("Expected pre-image Heading, got {:?}", blocks_h[0]);
+    };
+    assert!(
+        h_pre_style
+            .as_deref()
+            .unwrap_or("")
+            .split_whitespace()
+            .any(|t| t == "page_break_before")
+    );
+    assert!(matches!(blocks_h[1], Block::Image { .. }));
+    let Block::Heading {
+        style: h_post_style,
+        ..
+    } = &blocks_h[2]
+    else {
+        panic!("Expected post-image Heading, got {:?}", blocks_h[2]);
+    };
+    let h_post_tokens: Vec<&str> = h_post_style
+        .as_deref()
+        .unwrap_or("")
+        .split_whitespace()
+        .collect();
+    assert!(h_post_tokens.contains(&"align_right"), "{h_post_tokens:?}");
+    assert!(
+        !h_post_tokens.contains(&"page_break_before"),
+        "{h_post_tokens:?}"
+    );
+
+    // Empty pre-image paragraph still keeps one-shot tokens on the post-image text
+    let html_empty_pre =
+        r#"<html><body><p class="pagebreak"><img src="a.jpg"/>After</p></body></html>"#;
+    let blocks_empty_pre = parse_xhtml_blocks_with_manifest(html_empty_pre, &HashMap::new());
+    assert_eq!(blocks_empty_pre.len(), 2);
+    assert!(matches!(blocks_empty_pre[0], Block::Image { .. }));
+    let Block::Paragraph {
+        style: after_style, ..
+    } = &blocks_empty_pre[1]
+    else {
+        panic!("Expected post-image Paragraph");
+    };
+    let after_tokens: Vec<&str> = after_style
+        .as_deref()
+        .unwrap_or("")
+        .split_whitespace()
+        .collect();
+    assert!(
+        after_tokens.contains(&"page_break_before"),
+        "{after_tokens:?}"
+    );
+    assert!(after_tokens.contains(&"p_first"), "{after_tokens:?}");
+}
+
+#[test]
+fn test_p2_5_implicit_paragraphs_consume_pending_page_break() {
+    let html_text =
+        r#"<html><body><div class="pagebreak">Bare text</div><p>Next</p></body></html>"#;
+    let blocks_text = parse_xhtml_blocks_with_manifest(html_text, &HashMap::new());
+    assert_eq!(blocks_text.len(), 2);
+    let Block::Paragraph {
+        style: s0,
+        spans: sp0,
+        ..
+    } = &blocks_text[0]
+    else {
+        panic!("Expected Paragraph[0]");
+    };
+    assert_eq!(sp0[0].text, "Bare text");
+    assert!(
+        s0.as_deref()
+            .unwrap_or("")
+            .split_whitespace()
+            .any(|t| t == "page_break_before"),
+        "Implicit paragraph should consume pending_page_break: {s0:?}"
+    );
+    let Block::Paragraph { style: s1, .. } = &blocks_text[1] else {
+        panic!("Expected Paragraph[1]");
+    };
+    assert!(
+        !s1.as_deref()
+            .unwrap_or("")
+            .split_whitespace()
+            .any(|t| t == "page_break_before"),
+        "Subsequent <p> must not receive leaked page_break_before: {s1:?}"
+    );
+
+    let html_ruby = r#"<html><body><hr style="page-break-after:always"/><ruby>漢<rt>かん</rt></ruby><p>After</p></body></html>"#;
+    let blocks_ruby = parse_xhtml_blocks_with_manifest(html_ruby, &HashMap::new());
+    assert_eq!(blocks_ruby.len(), 2); // implicit ruby p, After p
+    let Block::Paragraph { style: sr, .. } = &blocks_ruby[0] else {
+        panic!(
+            "Expected ruby Paragraph at blocks[0], got {:?}",
+            blocks_ruby[0]
+        );
+    };
+    assert!(
+        sr.as_deref()
+            .unwrap_or("")
+            .split_whitespace()
+            .any(|t| t == "page_break_before"),
+        "Implicit ruby paragraph should consume pending_page_break: {sr:?}"
+    );
+    let Block::Paragraph { style: sa, .. } = &blocks_ruby[1] else {
+        panic!("Expected After Paragraph at blocks[1]");
+    };
+    assert!(
+        !sa.as_deref()
+            .unwrap_or("")
+            .split_whitespace()
+            .any(|t| t == "page_break_before"),
+        "Following <p> must not receive leaked page_break_before: {sa:?}"
+    );
+
+    let html_dedup = r#"<html><body><div class="pagebreak"><blockquote class="pagebreak">Quoted</blockquote></div></body></html>"#;
+    let blocks_dedup = parse_xhtml_blocks_with_manifest(html_dedup, &HashMap::new());
+    assert_eq!(blocks_dedup.len(), 1);
+    let Block::Paragraph { style: sd, .. } = &blocks_dedup[0] else {
+        panic!("Expected Paragraph");
+    };
+    let pb_count = sd
+        .as_deref()
+        .unwrap_or("")
+        .split_whitespace()
+        .filter(|t| *t == "page_break_before")
+        .count();
+    assert_eq!(pb_count, 1, "page_break_before must appear once: {sd:?}");
+}
+
+#[test]
+fn test_p2_6_eof_table_before_list_overflow_and_saved_parent_blocks() {
+    // 1. Unclosed <table> inside unclosed <li> at EOF lands inside the list item
+    let html_tbl_in_li = r#"<html><body><ul><li>Lead<table><tr><td>Cell</td></tr>"#;
+    let blocks_tbl = parse_xhtml_blocks_with_manifest(html_tbl_in_li, &HashMap::new());
+    assert_eq!(blocks_tbl.len(), 1, "Expected single List: {blocks_tbl:?}");
+    let Block::List { items, .. } = &blocks_tbl[0] else {
+        panic!("Expected Block::List");
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].len(), 2);
+    assert_eq!(items[0][0].plain_text(), "Lead");
+    assert!(matches!(items[0][1], Block::Table { .. }));
+
+    // 2. 35 nested <ul><li> tags with text "Deep" at innermost unclosed <li> at EOF
+    let mut deep_html = String::from("<html><body>");
+    for _ in 0..35 {
+        deep_html.push_str("<ul><li>");
+    }
+    deep_html.push_str("Deep");
+    let blocks_deep = parse_xhtml_blocks_with_manifest(&deep_html, &HashMap::new());
+    assert_eq!(blocks_deep.len(), 1);
+    fn contains_text(blocks: &[Block], needle: &str) -> bool {
+        blocks.iter().any(|b| match b {
+            Block::Paragraph { .. } | Block::Heading { .. } => b.plain_text().contains(needle),
+            Block::List { items, .. } => items.iter().any(|item| contains_text(item, needle)),
+            _ => false,
+        })
+    }
+    assert!(
+        contains_text(&blocks_deep, "Deep"),
+        "Deep overflow list item text must not be dropped at EOF: {blocks_deep:?}"
+    );
+
+    // 3. Unclosed stray <li>Orphan followed by <ul><li>Child</li></ul> preserves "Orphan" before List
+    let html_orphan_closed = r#"<html><body><li>Orphan<ul><li>Child</li></ul></body></html>"#;
+    let blocks_orphan_closed =
+        parse_xhtml_blocks_with_manifest(html_orphan_closed, &HashMap::new());
+    assert_eq!(
+        blocks_orphan_closed.len(),
+        2,
+        "Orphan must be emitted before List on </ul>: {blocks_orphan_closed:?}"
+    );
+    assert_eq!(blocks_orphan_closed[0].plain_text(), "Orphan");
+    assert!(matches!(blocks_orphan_closed[1], Block::List { .. }));
+
+    // Also verify unclosed <ul> at EOF preserves saved_parent_blocks before List
+    let html_orphan_eof = r#"<html><body><li>Orphan<ul><li>Child"#;
+    let blocks_orphan_eof = parse_xhtml_blocks_with_manifest(html_orphan_eof, &HashMap::new());
+    assert_eq!(
+        blocks_orphan_eof.len(),
+        2,
+        "Orphan must be emitted before List at EOF: {blocks_orphan_eof:?}"
+    );
+    assert_eq!(blocks_orphan_eof[0].plain_text(), "Orphan");
+    assert!(matches!(blocks_orphan_eof[1], Block::List { .. }));
+}
+
+#[test]
+fn test_p2_8_href_lc_to_id_case_insensitive_image_lookup() {
+    let mut href_to_id = HashMap::new();
+    href_to_id.insert("OEBPS/Images/Fig1.PNG".to_string(), "img_fig1".to_string());
+    let mut href_lc_to_id = HashMap::new();
+    href_lc_to_id.insert("oebps/images/fig1.png".to_string(), "img_fig1".to_string());
+
+    let ctx = XhtmlLinkContext {
+        current_section_id: "section_1",
+        current_chapter_dir: "OEBPS/Text",
+        href_to_section: &HashMap::new(),
+        href_lc_to_section: None,
+    };
+
+    let (blocks, _) = parse_xhtml_with_css_context_and_cache(
+        r#"<html><body><img src="../images/fig1.png" alt="Fig"/></body></html>"#,
+        &href_to_id,
+        Some(&href_lc_to_id),
+        &CssStylesheet::new(),
+        Some(&ctx),
+        None,
+    );
+    assert_eq!(blocks.len(), 1);
+    let Block::Image { resource_id, .. } = &blocks[0] else {
+        panic!("Expected Image block");
+    };
+    assert_eq!(resource_id, "img_fig1");
+}
+
+#[test]
+fn test_p2_9_link_pseudo_parser_caching_integration() {
+    let mut sheet1 = CssStylesheet::new();
+    sheet1.add_css(
+        r#"
+        a:link { color: #0044AA; }
+        a.ext:visited { color: #551A8B; }
+        "#,
+    );
+    let mut sheet2 = CssStylesheet::new();
+    sheet2.add_css(
+        r#"
+        a:link { color: #CC0000; }
+        a.ext:visited { color: #112233; }
+        "#,
+    );
+    let shared_cache = crate::css::ElementStyleCache::new();
+    let html = r#"<html><body><p><a class="ext" href="https://example.com">Link</a> <a class="ext">Anchor</a></p></body></html>"#;
+
+    let extract_tokens = |blocks: &[Block]| -> (Vec<String>, Vec<String>) {
+        let Block::Paragraph { spans, .. } = &blocks[0] else {
+            panic!("Expected Paragraph block");
+        };
+        let href_tokens = spans
+            .iter()
+            .find(|s| s.text == "Link")
+            .unwrap()
+            .resolved_styles()
+            .custom_classes
+            .clone();
+        let no_href_tokens = spans
+            .iter()
+            .find(|s| s.text == "Anchor")
+            .unwrap()
+            .resolved_styles()
+            .custom_classes
+            .clone();
+        (href_tokens, no_href_tokens)
+    };
+
+    // 1. First parse populates ElementStyleCache for ("a", Some("ext"))
+    let (blocks1, _) = parse_xhtml_with_css_context_and_cache(
+        html,
+        &HashMap::new(),
+        None,
+        &sheet1,
+        None,
+        Some(&shared_cache),
+    );
+    let (href1, no_href1) = extract_tokens(&blocks1);
+    assert!(
+        href1.iter().any(|t| t == "link_unvisited_color_0044AA"),
+        "{href1:?}"
+    );
+    assert!(
+        href1.iter().any(|t| t == "link_visited_color_551A8B"),
+        "{href1:?}"
+    );
+    assert!(
+        no_href1
+            .iter()
+            .all(|t| !t.starts_with("link_unvisited_") && !t.starts_with("link_visited_")),
+        "Anchor without href must not receive link pseudo tokens: {no_href1:?}"
+    );
+
+    // 2. Second parse with a different stylesheet reuses cached :link/:visited tokens from shared_cache
+    let (blocks2, _) = parse_xhtml_with_css_context_and_cache(
+        html,
+        &HashMap::new(),
+        None,
+        &sheet2,
+        None,
+        Some(&shared_cache),
+    );
+    let (href2, _) = extract_tokens(&blocks2);
+    assert!(
+        href2.iter().any(|t| t == "link_unvisited_color_0044AA"),
+        "{href2:?}"
+    );
+    assert!(
+        href2.iter().any(|t| t == "link_visited_color_551A8B"),
+        "{href2:?}"
+    );
+
+    // 3. Clearing shared_cache invalidates :link/:visited entries so sheet2 takes effect
+    shared_cache.clear();
+    let (blocks3, _) = parse_xhtml_with_css_context_and_cache(
+        html,
+        &HashMap::new(),
+        None,
+        &sheet2,
+        None,
+        Some(&shared_cache),
+    );
+    let (href3, _) = extract_tokens(&blocks3);
+    assert!(
+        href3.iter().any(|t| t == "link_unvisited_color_CC0000"),
+        "{href3:?}"
+    );
+    assert!(
+        href3.iter().any(|t| t == "link_visited_color_112233"),
+        "{href3:?}"
+    );
+}

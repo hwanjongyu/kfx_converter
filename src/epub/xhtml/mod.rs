@@ -198,7 +198,7 @@ pub fn parse_xhtml_with_css_and_context(
     book_css: &CssStylesheet,
     link_ctx: Option<&XhtmlLinkContext<'_>>,
 ) -> (Vec<Block>, HashMap<String, String>) {
-    parse_xhtml_with_css_context_and_cache(xhtml, href_to_id, book_css, link_ctx, None)
+    parse_xhtml_with_css_context_and_cache(xhtml, href_to_id, None, book_css, link_ctx, None)
 }
 
 /// Parses XHTML like [`parse_xhtml_with_css_and_context`], additionally returning
@@ -213,6 +213,7 @@ pub fn parse_xhtml_with_warnings(
     let (blocks, footnotes) = parse_xhtml_core(
         xhtml,
         href_to_id,
+        None,
         book_css,
         link_ctx,
         None,
@@ -230,16 +231,26 @@ pub fn parse_xhtml_with_warnings(
 pub(crate) fn parse_xhtml_with_css_context_and_cache(
     xhtml: &str,
     href_to_id: &HashMap<String, String>,
+    href_lc_to_id: Option<&HashMap<String, String>>,
     book_css: &CssStylesheet,
     link_ctx: Option<&XhtmlLinkContext<'_>>,
     shared_cache: Option<&crate::css::ElementStyleCache>,
 ) -> (Vec<Block>, HashMap<String, String>) {
-    parse_xhtml_core(xhtml, href_to_id, book_css, link_ctx, shared_cache, None)
+    parse_xhtml_core(
+        xhtml,
+        href_to_id,
+        href_lc_to_id,
+        book_css,
+        link_ctx,
+        shared_cache,
+        None,
+    )
 }
 
 fn parse_xhtml_core(
     xhtml: &str,
     href_to_id: &HashMap<String, String>,
+    href_lc_to_id: Option<&HashMap<String, String>>,
     book_css: &CssStylesheet,
     link_ctx: Option<&XhtmlLinkContext<'_>>,
     shared_cache: Option<&crate::css::ElementStyleCache>,
@@ -267,5 +278,13 @@ fn parse_xhtml_core(
         &local_cache
     };
 
-    parser::XhtmlParser::new(href_to_id, &css, style_cache, link_ctx, warnings).parse(xhtml)
+    parser::XhtmlParser::new(
+        href_to_id,
+        href_lc_to_id,
+        &css,
+        style_cache,
+        link_ctx,
+        warnings,
+    )
+    .parse(xhtml)
 }

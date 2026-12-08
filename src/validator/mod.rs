@@ -67,6 +67,7 @@ pub(super) const SYM_EID: u32 = KfxSymbol::Eid as u32;
 pub(super) const SYM_BACKDROP_STYLE: u32 = KfxSymbol::BackdropStyle as u32;
 pub(super) const SYM_KEY: u32 = KfxSymbol::Key as u32;
 pub(super) const SYM_LOCATION_MAP: u32 = KfxSymbol::LocationMap as u32;
+pub(super) const SYM_LOCATIONS: u32 = KfxSymbol::Locations as u32;
 pub(super) const SYM_TEXT_COLOR: u32 = KfxSymbol::TextColor as u32;
 pub(super) const SYM_LINK_VISITED_STYLE: u32 = KfxSymbol::LinkVisitedStyle as u32;
 pub(super) const SYM_LINK_UNVISITED_STYLE: u32 = KfxSymbol::LinkUnvisitedStyle as u32;
@@ -155,6 +156,15 @@ pub struct ValidationReport {
     pub total_entities: usize,
     pub total_references_checked: usize,
     pub verified_chunk_types: Vec<u32>,
+}
+
+/// Cross-entity parity state accumulated across position/location maps during `validate_internal`.
+#[derive(Default)]
+struct PositionMapParityState {
+    pid_map_section_lengths: Option<HashMap<u32, usize>>,
+    spidm_section_lengths: HashMap<u32, usize>,
+    location_map_count: Option<usize>,
+    location_pid_map_count: Option<usize>,
 }
 
 /// Pre-flight validator for Yellowjacket KFX containers.
@@ -320,6 +330,13 @@ impl<'a> KfxPreflightValidator<'a> {
     /// Validates all entities and returns a detailed `ValidationReport` on success,
     /// or `ValidationError` on the first referential integrity failure.
     pub fn validate(&self) -> Result<ValidationReport, ValidationError> {
+        let (report, _) = self.validate_internal()?;
+        Ok(report)
+    }
+
+    fn validate_internal(
+        &self,
+    ) -> Result<(ValidationReport, PositionMapParityState), ValidationError> {
         let mut entity_map: HashMap<(u32, u32), &KfxEntity> =
             HashMap::with_capacity(self.entities.len());
         let mut defined_eids: HashSet<u32> = HashSet::with_capacity(self.entities.len());
@@ -551,6 +568,7 @@ impl<'a> KfxPreflightValidator<'a> {
             ref_count: 0,
         };
 
+        let mut parity_state = PositionMapParityState::default();
         for (ent, root_values) in &decoded_entities {
             if ent.chunk_type == SYM_ANCHOR {
                 Self::validate_anchor_entity(
@@ -564,7 +582,25 @@ impl<'a> KfxPreflightValidator<'a> {
                 ent.chunk_type,
                 SYM_POSITION_MAP | SYM_POSITION_ID_MAP | SYM_SECTION_POSITION_ID_MAP
             ) {
-                Self::validate_position_maps(ent, &root_values[0], &internal_eids, has_storylines)?;
+                Self::validate_position_maps(
+                    ent,
+                    &root_values[0],
+                    &internal_eids,
+                    has_storylines,
+                    &mut parity_state,
+                )?;
+            } else if ent.chunk_type == SYM_LOCATION_MAP {
+                parity_state.location_map_count = Self::validate_location_map(
+                    ent,
+                    &root_values[0],
+                    &internal_eids,
+                    &eid_text_utf16_lens,
+                    has_storylines,
+                )?;
+            } else if ent.chunk_type == SYM_YJ_LOCATION_PID_MAP {
+                let check_eids = has_storylines || !internal_eids.is_empty();
+                parity_state.location_pid_map_count =
+                    Self::validate_location_pid_map(ent, &root_values[0], check_eids)?;
             }
             walk_ctx.saw_contains = false;
             for val in root_values {
@@ -582,21 +618,60 @@ impl<'a> KfxPreflightValidator<'a> {
             }
         }
 
+        if let (Some(n550), Some(n621)) = (
+            parity_state.location_map_count,
+            parity_state.location_pid_map_count,
+        ) && n550 != n621
+        {
+            return Err(ValidationError::IllegalField {
+                chunk_type: SYM_YJ_LOCATION_PID_MAP,
+                eid: SINGLETON_ID,
+                field_id: SYM_LOCATIONS,
+                field_name: "locations".to_string(),
+                reason: format!(
+                    "yj.location_pid_map ($621) has {} PIDs, but location_map ($550) has {} entries",
+                    n621, n550
+                ),
+            });
+        }
+
+        if let Some(ref p265_lens) = parity_state.pid_map_section_lengths {
+            for (sec_sym, &spidm_len) in &parity_state.spidm_section_lengths {
+                if let Some(&p265_len) = p265_lens.get(sec_sym)
+                    && spidm_len != p265_len
+                {
+                    return Err(ValidationError::IllegalField {
+                        chunk_type: SYM_SECTION_POSITION_ID_MAP,
+                        eid: *sec_sym,
+                        field_id: SYM_LENGTH,
+                        field_name: "length".to_string(),
+                        reason: format!(
+                            "section_position_id_map ($609) running PID length {} does not match position_id_map ($265) length {}",
+                            spidm_len, p265_len
+                        ),
+                    });
+                }
+            }
+        }
+
         let mut sorted_chunk_types: Vec<u32> = verified_chunk_types.into_iter().collect();
         sorted_chunk_types.sort_unstable();
 
-        Ok(ValidationReport {
-            total_entities: self.entities.len(),
-            total_references_checked: walk_ctx.ref_count,
-            verified_chunk_types: sorted_chunk_types,
-        })
+        Ok((
+            ValidationReport {
+                total_entities: self.entities.len(),
+                total_references_checked: walk_ctx.ref_count,
+                verified_chunk_types: sorted_chunk_types,
+            },
+            parity_state,
+        ))
     }
 
     /// Validates a full packaged KFX container, ensuring non-empty entities, all 9 required
     /// core Yellowjacket singleton fragments, and section/storyline/`$609` consistency
     /// in addition to full referential integrity checks.
     pub fn validate_container(&self) -> Result<ValidationReport, ValidationError> {
-        let report = self.validate()?;
+        let (report, parity_state) = self.validate_internal()?;
         if self.entities.is_empty() {
             return Err(ValidationError::MissingRequiredEntity {
                 chunk_type: 0,
@@ -642,7 +717,7 @@ impl<'a> KfxPreflightValidator<'a> {
                     name: "storyline".to_string(),
                 });
             }
-            for sec_id in section_ids {
+            for &sec_id in &section_ids {
                 if !self
                     .entities
                     .iter()
@@ -653,6 +728,44 @@ impl<'a> KfxPreflightValidator<'a> {
                         name: format!(
                             "section_position_id_map ({})",
                             self.resolve_symbol_name(sec_id)
+                        ),
+                    });
+                }
+            }
+            let Some(ref p265_lens) = parity_state.pid_map_section_lengths else {
+                return Err(ValidationError::IllegalField {
+                    chunk_type: SYM_POSITION_ID_MAP,
+                    eid: SINGLETON_ID,
+                    field_id: SYM_CONTAINS,
+                    field_name: "contains".to_string(),
+                    reason: "position_id_map ($265) missing section length entries for non-empty container"
+                        .to_string(),
+                });
+            };
+            for &sec_id in &section_ids {
+                let Some(&p265_len) = p265_lens.get(&sec_id) else {
+                    return Err(ValidationError::IllegalField {
+                        chunk_type: SYM_POSITION_ID_MAP,
+                        eid: SINGLETON_ID,
+                        field_id: SYM_LENGTH,
+                        field_name: "length".to_string(),
+                        reason: format!(
+                            "position_id_map ($265) missing 'length' ($144) entry for section {}",
+                            self.resolve_symbol_name(sec_id)
+                        ),
+                    });
+                };
+                if let Some(&spidm_len) = parity_state.spidm_section_lengths.get(&sec_id)
+                    && spidm_len != p265_len
+                {
+                    return Err(ValidationError::IllegalField {
+                        chunk_type: SYM_SECTION_POSITION_ID_MAP,
+                        eid: sec_id,
+                        field_id: SYM_LENGTH,
+                        field_name: "length".to_string(),
+                        reason: format!(
+                            "section_position_id_map ($609) running PID length {} does not match position_id_map ($265) length {}",
+                            spidm_len, p265_len
                         ),
                     });
                 }
@@ -682,6 +795,7 @@ impl<'a> KfxPreflightValidator<'a> {
         root_val: &IonValue,
         internal_eids: &HashSet<i64>,
         has_storylines: bool,
+        parity_state: &mut PositionMapParityState,
     ) -> Result<(), ValidationError> {
         let check_eids = has_storylines || !internal_eids.is_empty();
         let root = Self::unwrap_annotated(root_val);
@@ -822,6 +936,7 @@ impl<'a> KfxPreflightValidator<'a> {
                     });
                 };
                 let mut prev_pid: Option<usize> = None;
+                let mut sec_lengths: HashMap<u32, usize> = HashMap::new();
                 for entry in entries {
                     let IonValue::Struct(efields) = entry else {
                         return Err(ValidationError::IllegalField {
@@ -877,21 +992,24 @@ impl<'a> KfxPreflightValidator<'a> {
                     }
                     prev_pid = Some(pid_u);
 
-                    if let Some((_, len_val)) = efields.iter().find(|(k, _)| *k == SYM_LENGTH) {
+                    let len_u = if let Some((_, len_val)) =
+                        efields.iter().find(|(k, _)| *k == SYM_LENGTH)
+                    {
                         match len_val {
                             IonValue::Int(len) => {
-                                let _ = usize::try_from(*len).map_err(|_| {
-                                    ValidationError::IllegalField {
-                                        chunk_type: SYM_POSITION_ID_MAP,
-                                        eid: ent.entity_id,
-                                        field_id: SYM_LENGTH,
-                                        field_name: "length".to_string(),
-                                        reason: format!(
-                                            "position_id_map ($265) 'length' ($144) must be non-negative usize, found {}",
-                                            len
-                                        ),
-                                    }
-                                })?;
+                                let lu = usize::try_from(*len).map_err(|_| {
+                                        ValidationError::IllegalField {
+                                            chunk_type: SYM_POSITION_ID_MAP,
+                                            eid: ent.entity_id,
+                                            field_id: SYM_LENGTH,
+                                            field_name: "length".to_string(),
+                                            reason: format!(
+                                                "position_id_map ($265) 'length' ($144) must be non-negative usize, found {}",
+                                                len
+                                            ),
+                                        }
+                                    })?;
+                                Some(lu)
                             }
                             other => {
                                 return Err(ValidationError::IllegalField {
@@ -906,7 +1024,9 @@ impl<'a> KfxPreflightValidator<'a> {
                                 });
                             }
                         }
-                    }
+                    } else {
+                        None
+                    };
 
                     if let Some((_, eid_val)) = efields.iter().find(|(k, _)| *k == SYM_EID) {
                         let IonValue::Int(eid) = eid_val else {
@@ -934,7 +1054,24 @@ impl<'a> KfxPreflightValidator<'a> {
                             });
                         }
                     }
+
+                    if let (Some((_, IonValue::Symbol(sec_sym))), Some(lu)) =
+                        (efields.iter().find(|(k, _)| *k == SYM_SECTION_NAME), len_u)
+                        && sec_lengths.insert(*sec_sym, lu).is_some()
+                    {
+                        return Err(ValidationError::IllegalField {
+                            chunk_type: SYM_POSITION_ID_MAP,
+                            eid: ent.entity_id,
+                            field_id: SYM_SECTION_NAME,
+                            field_name: "section_name".to_string(),
+                            reason: format!(
+                                "position_id_map ($265) contains duplicate section_name ($174) symbol {}",
+                                sec_sym
+                            ),
+                        });
+                    }
                 }
+                parity_state.pid_map_section_lengths = Some(sec_lengths);
                 Ok(())
             }
             SYM_SECTION_POSITION_ID_MAP => {
@@ -950,6 +1087,24 @@ impl<'a> KfxPreflightValidator<'a> {
                         ),
                     });
                 };
+                if let Some((_, sec_name_val)) = fields.iter().find(|(k, _)| *k == SYM_SECTION_NAME)
+                {
+                    match sec_name_val {
+                        IonValue::Symbol(s) if *s == ent.entity_id => {}
+                        other => {
+                            return Err(ValidationError::IllegalField {
+                                chunk_type: SYM_SECTION_POSITION_ID_MAP,
+                                eid: ent.entity_id,
+                                field_id: SYM_SECTION_NAME,
+                                field_name: "section_name".to_string(),
+                                reason: format!(
+                                    "section_position_id_map ($609) 'section_name' ($174) must equal Symbol({}), found {:?}",
+                                    ent.entity_id, other
+                                ),
+                            });
+                        }
+                    }
+                }
                 if let Some((_, eid_val)) = fields.iter().find(|(k, _)| *k == SYM_EID) {
                     let IonValue::Int(eid) = eid_val else {
                         return Err(ValidationError::IllegalField {
@@ -1130,10 +1285,279 @@ impl<'a> KfxPreflightValidator<'a> {
                         }
                     }
                 }
+                parity_state
+                    .spidm_section_lengths
+                    .insert(ent.entity_id, running_pid);
                 Ok(())
             }
             _ => Ok(()),
         }
+    }
+
+    /// Validates `$550 location_map` payload structure, internal EIDs, and UTF-16 offset bounds.
+    fn validate_location_map(
+        ent: &KfxEntity,
+        root_val: &IonValue,
+        internal_eids: &HashSet<i64>,
+        eid_text_utf16_lens: &HashMap<i64, usize>,
+        has_storylines: bool,
+    ) -> Result<Option<usize>, ValidationError> {
+        let check_eids = has_storylines || !internal_eids.is_empty();
+        let root = Self::unwrap_annotated(root_val);
+        if !check_eids && matches!(root, IonValue::Struct(fields) if fields.is_empty()) {
+            return Ok(None);
+        }
+        let IonValue::List(buckets) = root else {
+            return Err(ValidationError::IllegalField {
+                chunk_type: SYM_LOCATION_MAP,
+                eid: ent.entity_id,
+                field_id: 0,
+                field_name: "location_map".to_string(),
+                reason: format!("location_map ($550) must be a List, found {:?}", root),
+            });
+        };
+        if check_eids && buckets.is_empty() {
+            return Err(ValidationError::IllegalField {
+                chunk_type: SYM_LOCATION_MAP,
+                eid: ent.entity_id,
+                field_id: 0,
+                field_name: "location_map".to_string(),
+                reason: "location_map ($550) must not be empty when book has sections/EIDs"
+                    .to_string(),
+            });
+        }
+        let mut total_entries = 0usize;
+        for bucket in buckets {
+            let IonValue::Struct(bfields) = bucket else {
+                return Err(ValidationError::IllegalField {
+                    chunk_type: SYM_LOCATION_MAP,
+                    eid: ent.entity_id,
+                    field_id: 0,
+                    field_name: "location_map".to_string(),
+                    reason: format!(
+                        "location_map ($550) bucket must be a Struct, found {:?}",
+                        bucket
+                    ),
+                });
+            };
+            let Some((_, locs_val)) = bfields.iter().find(|(k, _)| *k == SYM_LOCATIONS) else {
+                return Err(ValidationError::IllegalField {
+                    chunk_type: SYM_LOCATION_MAP,
+                    eid: ent.entity_id,
+                    field_id: SYM_LOCATIONS,
+                    field_name: "locations".to_string(),
+                    reason: "location_map ($550) bucket missing 'locations' ($182)".to_string(),
+                });
+            };
+            let IonValue::List(entries) = locs_val else {
+                return Err(ValidationError::IllegalField {
+                    chunk_type: SYM_LOCATION_MAP,
+                    eid: ent.entity_id,
+                    field_id: SYM_LOCATIONS,
+                    field_name: "locations".to_string(),
+                    reason: format!(
+                        "location_map ($550) 'locations' ($182) must be a List, found {:?}",
+                        locs_val
+                    ),
+                });
+            };
+            for entry in entries {
+                let IonValue::Struct(efields) = entry else {
+                    return Err(ValidationError::IllegalField {
+                        chunk_type: SYM_LOCATION_MAP,
+                        eid: ent.entity_id,
+                        field_id: SYM_LOCATIONS,
+                        field_name: "locations".to_string(),
+                        reason: format!(
+                            "location_map ($550) location entry must be a Struct, found {:?}",
+                            entry
+                        ),
+                    });
+                };
+                let eid = match efields.iter().find(|(k, _)| *k == SYM_ID).map(|(_, v)| v) {
+                    Some(IonValue::Int(eid)) if *eid >= 0 => *eid,
+                    other => {
+                        return Err(ValidationError::IllegalField {
+                            chunk_type: SYM_LOCATION_MAP,
+                            eid: ent.entity_id,
+                            field_id: SYM_ID,
+                            field_name: "id".to_string(),
+                            reason: format!(
+                                "location_map ($550) entry requires non-negative Int 'id' ($155), found {:?}",
+                                other
+                            ),
+                        });
+                    }
+                };
+                if check_eids && !internal_eids.contains(&eid) {
+                    return Err(ValidationError::IllegalField {
+                        chunk_type: SYM_LOCATION_MAP,
+                        eid: ent.entity_id,
+                        field_id: SYM_ID,
+                        field_name: "id".to_string(),
+                        reason: format!(
+                            "location_map ($550) references unknown internal EID {}",
+                            eid
+                        ),
+                    });
+                }
+                let off_u = match efields.iter().find(|(k, _)| *k == SYM_OFFSET).map(|(_, v)| v) {
+                    Some(IonValue::Int(off)) => usize::try_from(*off).map_err(|_| {
+                        ValidationError::IllegalField {
+                            chunk_type: SYM_LOCATION_MAP,
+                            eid: ent.entity_id,
+                            field_id: SYM_OFFSET,
+                            field_name: "offset".to_string(),
+                            reason: format!(
+                                "location_map ($550) 'offset' ($143) must be non-negative usize, found {}",
+                                off
+                            ),
+                        }
+                    })?,
+                    other => {
+                        return Err(ValidationError::IllegalField {
+                            chunk_type: SYM_LOCATION_MAP,
+                            eid: ent.entity_id,
+                            field_id: SYM_OFFSET,
+                            field_name: "offset".to_string(),
+                            reason: format!(
+                                "location_map ($550) entry requires non-negative Int 'offset' ($143), found {:?}",
+                                other
+                            ),
+                        });
+                    }
+                };
+                if let Some(&max_len) = eid_text_utf16_lens.get(&eid)
+                    && off_u > max_len
+                {
+                    return Err(ValidationError::IllegalField {
+                        chunk_type: SYM_LOCATION_MAP,
+                        eid: ent.entity_id,
+                        field_id: SYM_OFFSET,
+                        field_name: "offset".to_string(),
+                        reason: format!(
+                            "location_map ($550) offset ($143) {} exceeds target EID {} UTF-16 length {}",
+                            off_u, eid, max_len
+                        ),
+                    });
+                }
+                total_entries += 1;
+            }
+        }
+        Ok(Some(total_entries))
+    }
+
+    /// Validates `$621 yj.location_pid_map` payload structure and strictly increasing PIDs.
+    fn validate_location_pid_map(
+        ent: &KfxEntity,
+        root_val: &IonValue,
+        check_eids: bool,
+    ) -> Result<Option<usize>, ValidationError> {
+        let root = Self::unwrap_annotated(root_val);
+        if !check_eids && matches!(root, IonValue::Struct(fields) if fields.is_empty()) {
+            return Ok(None);
+        }
+        let IonValue::List(buckets) = root else {
+            return Err(ValidationError::IllegalField {
+                chunk_type: SYM_YJ_LOCATION_PID_MAP,
+                eid: ent.entity_id,
+                field_id: 0,
+                field_name: "yj.location_pid_map".to_string(),
+                reason: format!(
+                    "yj.location_pid_map ($621) must be a List, found {:?}",
+                    root
+                ),
+            });
+        };
+        if check_eids && buckets.is_empty() {
+            return Err(ValidationError::IllegalField {
+                chunk_type: SYM_YJ_LOCATION_PID_MAP,
+                eid: ent.entity_id,
+                field_id: 0,
+                field_name: "yj.location_pid_map".to_string(),
+                reason: "yj.location_pid_map ($621) must not be empty when book has sections/EIDs"
+                    .to_string(),
+            });
+        }
+        let mut prev_pid: Option<usize> = None;
+        let mut total_pids = 0usize;
+        for bucket in buckets {
+            let IonValue::Struct(bfields) = bucket else {
+                return Err(ValidationError::IllegalField {
+                    chunk_type: SYM_YJ_LOCATION_PID_MAP,
+                    eid: ent.entity_id,
+                    field_id: 0,
+                    field_name: "yj.location_pid_map".to_string(),
+                    reason: format!(
+                        "yj.location_pid_map ($621) bucket must be a Struct, found {:?}",
+                        bucket
+                    ),
+                });
+            };
+            let Some((_, locs_val)) = bfields.iter().find(|(k, _)| *k == SYM_LOCATIONS) else {
+                return Err(ValidationError::IllegalField {
+                    chunk_type: SYM_YJ_LOCATION_PID_MAP,
+                    eid: ent.entity_id,
+                    field_id: SYM_LOCATIONS,
+                    field_name: "locations".to_string(),
+                    reason: "yj.location_pid_map ($621) bucket missing 'locations' ($182)"
+                        .to_string(),
+                });
+            };
+            let IonValue::List(pids) = locs_val else {
+                return Err(ValidationError::IllegalField {
+                    chunk_type: SYM_YJ_LOCATION_PID_MAP,
+                    eid: ent.entity_id,
+                    field_id: SYM_LOCATIONS,
+                    field_name: "locations".to_string(),
+                    reason: format!(
+                        "yj.location_pid_map ($621) 'locations' ($182) must be a List, found {:?}",
+                        locs_val
+                    ),
+                });
+            };
+            for item in pids {
+                let IonValue::Int(pid) = item else {
+                    return Err(ValidationError::IllegalField {
+                        chunk_type: SYM_YJ_LOCATION_PID_MAP,
+                        eid: ent.entity_id,
+                        field_id: SYM_LOCATIONS,
+                        field_name: "locations".to_string(),
+                        reason: format!(
+                            "yj.location_pid_map ($621) PID entries must be Int, found {:?}",
+                            item
+                        ),
+                    });
+                };
+                let pid_u = usize::try_from(*pid).map_err(|_| ValidationError::IllegalField {
+                    chunk_type: SYM_YJ_LOCATION_PID_MAP,
+                    eid: ent.entity_id,
+                    field_id: SYM_LOCATIONS,
+                    field_name: "locations".to_string(),
+                    reason: format!(
+                        "yj.location_pid_map ($621) PID must be non-negative usize, found {}",
+                        pid
+                    ),
+                })?;
+                if let Some(prev) = prev_pid
+                    && pid_u <= prev
+                {
+                    return Err(ValidationError::IllegalField {
+                        chunk_type: SYM_YJ_LOCATION_PID_MAP,
+                        eid: ent.entity_id,
+                        field_id: SYM_LOCATIONS,
+                        field_name: "locations".to_string(),
+                        reason: format!(
+                            "yj.location_pid_map ($621) PID {} is not strictly increasing (previous {})",
+                            pid_u, prev
+                        ),
+                    });
+                }
+                prev_pid = Some(pid_u);
+                total_pids += 1;
+            }
+        }
+        Ok(Some(total_pids))
     }
 
     /// Validates a `$164 external_resource` entity for required schema fields (`$175`, `$165`, `$161`, `$166`),
