@@ -2,7 +2,7 @@
 //! Decouples input formats (EPUB) from output formats (KFX).
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// Returns the length of `s` measured in UTF-16 code units (BMP = 1, non-BMP = 2),
@@ -852,6 +852,20 @@ impl Clone for TocItem {
 pub const DEFAULT_MAX_SECTION_CHARS: usize = 1_000_000;
 pub const DEFAULT_MAX_SECTION_BLOCKS: usize = 10_000;
 
+fn allocate_unique_section_id(base: &str, used_ids: &mut HashSet<String>) -> String {
+    if used_ids.insert(base.to_string()) {
+        return base.to_string();
+    }
+    let mut suffix = 2usize;
+    loop {
+        let cand = format!("{}_{}", base, suffix);
+        if used_ids.insert(cand.clone()) {
+            return cand;
+        }
+        suffix += 1;
+    }
+}
+
 impl BookIR {
     /// Fragments sections exceeding character or block limits into smaller sequential sections.
     /// This prevents Kindle reader KPPMainApp (Hermes JS/KUX) from hitting the 240MB pmond memory ceiling.
@@ -892,6 +906,7 @@ impl BookIR {
         let mut sec_orig_ids: Vec<String> = Vec::new();
         let mut section_first_part_map: HashMap<String, String> = HashMap::new();
         let mut anchor_part_map: HashMap<(String, String), String> = HashMap::new();
+        let mut used_ids: HashSet<String> = self.sections.iter().map(|s| s.id.clone()).collect();
         let mut actually_split = false;
 
         for (section, (needs_split, cached_chars)) in std::mem::take(&mut self.sections)
@@ -907,6 +922,7 @@ impl BookIR {
             let mut current_blocks = Vec::new();
             let mut current_chars = 0;
             let mut part_idx = 1;
+            let mut first_part_id: Option<String> = None;
             let orig_id = section.id.clone();
             let orig_title = section.title.clone();
 
@@ -922,7 +938,13 @@ impl BookIR {
                         || current_chars + block_chars > max_chars
                         || current_blocks.len() >= max_blocks)
                 {
-                    let part_id = format!("{}_p{}", orig_id, part_idx);
+                    let part_id = allocate_unique_section_id(
+                        &format!("{}_p{}", orig_id, part_idx),
+                        &mut used_ids,
+                    );
+                    if first_part_id.is_none() {
+                        first_part_id = Some(part_id.clone());
+                    }
                     for b in &current_blocks {
                         for anchor in collect_block_anchors(b, true) {
                             anchor_part_map
@@ -951,7 +973,14 @@ impl BookIR {
                 let final_id = if part_idx == 1 {
                     orig_id.clone()
                 } else {
-                    format!("{}_p{}", orig_id, part_idx)
+                    let allocated = allocate_unique_section_id(
+                        &format!("{}_p{}", orig_id, part_idx),
+                        &mut used_ids,
+                    );
+                    if first_part_id.is_none() {
+                        first_part_id = Some(allocated.clone());
+                    }
+                    allocated
                 };
                 let final_title = if part_idx == 1 {
                     orig_title
@@ -975,9 +1004,11 @@ impl BookIR {
                 });
             }
 
-            if part_idx > 1 {
+            if part_idx > 1
+                && let Some(first_id) = first_part_id
+            {
                 actually_split = true;
-                section_first_part_map.insert(orig_id.clone(), format!("{}_p1", orig_id));
+                section_first_part_map.entry(orig_id).or_insert(first_id);
             }
         }
         self.sections = new_sections;
@@ -1218,6 +1249,36 @@ impl BookIR {
             .unwrap_or(false)
     }
 
+    fn allocate_cover_section_id(&self) -> String {
+        let candidate = "cover";
+        if !self.sections.iter().any(|s| s.id == candidate) {
+            return candidate.to_string();
+        }
+        let mut suffix = 2usize;
+        loop {
+            let cand = format!("{}_{}", candidate, suffix);
+            if !self.sections.iter().any(|s| s.id == cand) {
+                return cand;
+            }
+            suffix += 1;
+        }
+    }
+
+    fn build_synthetic_cover_section(&self, cover_res_id: String) -> Section {
+        Section {
+            id: self.allocate_cover_section_id(),
+            title: "Cover".to_string(),
+            blocks: vec![Block::Image {
+                id: "cover_img_block".to_string(),
+                resource_id: cover_res_id,
+                alt: Some("Cover".to_string()),
+                width: None,
+                height: None,
+                href: None,
+            }],
+        }
+    }
+
     /// Returns a borrow of `self.sections` (zero-copy when already normalized with a cover section
     /// or when no cover resource exists), or an owned `Vec<Section>` with the synthetic cover
     /// section prepended at index 0.
@@ -1226,18 +1287,7 @@ impl BookIR {
             && !self.first_section_contains_cover(&cover_res_id)
         {
             let mut sections = Vec::with_capacity(self.sections.len() + 1);
-            sections.push(Section {
-                id: "cover".to_string(),
-                title: "Cover".to_string(),
-                blocks: vec![Block::Image {
-                    id: "cover_img_block".to_string(),
-                    resource_id: cover_res_id,
-                    alt: Some("Cover".to_string()),
-                    width: None,
-                    height: None,
-                    href: None,
-                }],
-            });
+            sections.push(self.build_synthetic_cover_section(cover_res_id));
             sections.extend(self.sections.iter().cloned());
             return Cow::Owned(sections);
         }
@@ -1259,18 +1309,7 @@ impl BookIR {
         if let Some(cover_res_id) = self.resolve_cover_resource_id()
             && !self.first_section_contains_cover(&cover_res_id)
         {
-            let cover_section = Section {
-                id: "cover".to_string(),
-                title: "Cover".to_string(),
-                blocks: vec![Block::Image {
-                    id: "cover_img_block".to_string(),
-                    resource_id: cover_res_id,
-                    alt: Some("Cover".to_string()),
-                    width: None,
-                    height: None,
-                    href: None,
-                }],
-            };
+            let cover_section = self.build_synthetic_cover_section(cover_res_id);
             self.sections.insert(0, cover_section);
         }
     }
@@ -3289,5 +3328,329 @@ mod tests {
                 "ResourceKeyIndex mismatch for query {query:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_fragment_large_sections_dedups_colliding_part_ids() {
+        let mut book = BookIR::default();
+        book.sections.push(Section {
+            id: "sec1".to_string(),
+            title: "Chapter 1".to_string(),
+            blocks: vec![
+                Block::Paragraph {
+                    id: "b1".to_string(),
+                    spans: vec![
+                        TextSpan {
+                            text: "Self".to_string(),
+                            anchor_id: Some("p1_anchor".to_string()),
+                            href: Some("sec1".to_string()),
+                            ..Default::default()
+                        },
+                        TextSpan {
+                            text: "Part2".to_string(),
+                            href: Some("sec1#p2_anchor".to_string()),
+                            ..Default::default()
+                        },
+                        TextSpan {
+                            text: "SameSectionToPart2".to_string(),
+                            href: Some("#p2_anchor".to_string()),
+                            ..Default::default()
+                        },
+                        TextSpan {
+                            text: "SamePartAnchor".to_string(),
+                            href: Some("#p1_anchor".to_string()),
+                            ..Default::default()
+                        },
+                        TextSpan {
+                            text: "Keep".to_string(),
+                            href: Some("sec1_p1#keep".to_string()),
+                            ..Default::default()
+                        },
+                    ],
+                    style: None,
+                },
+                Block::Paragraph {
+                    id: "b2".to_string(),
+                    spans: vec![TextSpan {
+                        text: "Second part".to_string(),
+                        anchor_id: Some("p2_anchor".to_string()),
+                        ..Default::default()
+                    }],
+                    style: None,
+                },
+            ],
+        });
+        book.sections.push(Section {
+            id: "sec1_p1".to_string(),
+            title: "Existing P1".to_string(),
+            blocks: vec![Block::Paragraph {
+                id: "b_keep".to_string(),
+                spans: vec![TextSpan {
+                    text: "Kept".to_string(),
+                    anchor_id: Some("keep".to_string()),
+                    ..Default::default()
+                }],
+                style: None,
+            }],
+        });
+        book.sections.push(Section {
+            id: "sec1_p2".to_string(),
+            title: "Existing P2".to_string(),
+            blocks: vec![Block::Paragraph {
+                id: "b_p2".to_string(),
+                spans: vec![TextSpan {
+                    text: "Preexisting P2".to_string(),
+                    ..Default::default()
+                }],
+                style: None,
+            }],
+        });
+
+        book.toc.push(TocItem {
+            title: "Sec 1".to_string(),
+            target_section: "sec1".to_string(),
+            target_anchor: None,
+            children: Vec::new(),
+        });
+        book.toc.push(TocItem {
+            title: "Existing P1".to_string(),
+            target_section: "sec1_p1".to_string(),
+            target_anchor: Some("keep".to_string()),
+            children: Vec::new(),
+        });
+        book.page_list.push(PageEntry {
+            page_number: "1".to_string(),
+            target_section: "sec1".to_string(),
+            target_anchor: None,
+        });
+        book.page_list.push(PageEntry {
+            page_number: "2".to_string(),
+            target_section: "sec1".to_string(),
+            target_anchor: Some("p2_anchor".to_string()),
+        });
+
+        book.fragment_large_sections(10_000, 1);
+
+        let ids: Vec<&str> = book.sections.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["sec1_p1_2", "sec1_p2_2", "sec1_p1", "sec1_p2"]);
+
+        assert_eq!(book.toc[0].target_section, "sec1_p1_2");
+        assert_eq!(book.toc[1].target_section, "sec1_p1");
+        assert_eq!(book.page_list[0].target_section, "sec1_p1_2");
+        assert_eq!(book.page_list[1].target_section, "sec1_p2_2");
+
+        if let Block::Paragraph { spans, .. } = &book.sections[0].blocks[0] {
+            assert_eq!(spans[0].href.as_deref(), Some("sec1_p1_2"));
+            assert_eq!(spans[1].href.as_deref(), Some("sec1_p2_2#p2_anchor"));
+            assert_eq!(spans[2].href.as_deref(), Some("sec1_p2_2#p2_anchor"));
+            assert_eq!(spans[3].href.as_deref(), Some("#p1_anchor"));
+            assert_eq!(spans[4].href.as_deref(), Some("sec1_p1#keep"));
+        } else {
+            panic!("expected paragraph");
+        }
+    }
+
+    #[test]
+    fn test_cover_section_dedups_existing_cover_id() {
+        let mut book = BookIR::default();
+        book.metadata.title = "Cover ID Collision".to_string();
+        book.metadata.cover_image_id = Some("cover.jpg".to_string());
+        book.resources.insert(
+            "cover.jpg".to_string(),
+            ResourceAsset {
+                id: "cover.jpg".to_string(),
+                mime_type: "image/jpeg".to_string(),
+                data: vec![0xFF, 0xD8, 0xFF, 0xD9],
+            },
+        );
+        book.sections.push(Section {
+            id: "cover".to_string(),
+            title: "Title page".to_string(),
+            blocks: vec![Block::Paragraph {
+                id: "title_p".to_string(),
+                spans: vec![TextSpan {
+                    text: "Title page".to_string(),
+                    ..Default::default()
+                }],
+                style: None,
+            }],
+        });
+        book.toc.push(TocItem {
+            title: "Title Page".to_string(),
+            target_section: "cover".to_string(),
+            target_anchor: None,
+            children: Vec::new(),
+        });
+
+        // 1. sections_with_cover prepends "cover_2" without mutating self.sections
+        {
+            let with_cover = book.sections_with_cover();
+            assert_eq!(with_cover.len(), 2);
+            assert_eq!(with_cover[0].id, "cover_2");
+            assert!(with_cover[0].is_cover_section(0));
+            assert_eq!(with_cover[1].id, "cover");
+        }
+
+        // 2. ensure_cover_section prepends "cover_2" and preserves original "cover" at index 1
+        book.ensure_cover_section();
+        assert_eq!(book.sections.len(), 2);
+        assert_eq!(book.sections[0].id, "cover_2");
+        assert!(book.sections[0].is_cover_section(0));
+        assert_eq!(book.sections[1].id, "cover");
+
+        // Idempotent on second call
+        book.ensure_cover_section();
+        assert_eq!(book.sections.len(), 2);
+        assert_eq!(book.sections[0].id, "cover_2");
+
+        // 3. Packaging & resolving TOC target "cover" resolves to index 1 ("cover"), not index 0 ("cover_2")
+        let mut packager = crate::packager::KfxPackager::new(&book, "EBOK");
+        let mut buf = std::io::Cursor::new(Vec::new());
+        packager
+            .package(&mut buf)
+            .expect("packaging should succeed");
+
+        let decode_struct = |data: &[u8]| -> Vec<(u32, crate::ion::IonValue)> {
+            let mut r = crate::ion::IonReader::new(data);
+            match r.decode_value().expect("valid ion") {
+                crate::ion::IonValue::Struct(fields) => fields,
+                other => panic!("expected Struct, got {other:?}"),
+            }
+        };
+
+        let doc_data = packager
+            .entities
+            .iter()
+            .find(|e| e.chunk_type == crate::symbols::SYM_DOCUMENT_DATA)
+            .expect("document_data");
+        let reading_orders = decode_struct(&doc_data.data)
+            .into_iter()
+            .find(|(k, _)| *k == crate::symbols::KfxSymbol::ReadingOrders as u32)
+            .map(|(_, v)| v)
+            .expect("reading_orders");
+        let crate::ion::IonValue::List(orders) = reading_orders else {
+            panic!("expected List");
+        };
+        let crate::ion::IonValue::Struct(order_fields) = &orders[0] else {
+            panic!("expected Struct");
+        };
+        let crate::ion::IonValue::List(sec_syms) = order_fields
+            .iter()
+            .find(|(k, _)| *k == crate::symbols::KfxSymbol::Sections as u32)
+            .map(|(_, v)| v)
+            .expect("sections")
+        else {
+            panic!("expected sections list");
+        };
+        assert_eq!(sec_syms.len(), 2);
+        let first_block_eid_for_sec = |sec_sym_val: &crate::ion::IonValue| -> i64 {
+            let crate::ion::IonValue::Symbol(sec_sym) = sec_sym_val else {
+                panic!("expected Symbol");
+            };
+            let sec_ent = packager
+                .entities
+                .iter()
+                .find(|e| e.chunk_type == crate::symbols::SYM_SECTION && e.entity_id == *sec_sym)
+                .expect("section entity");
+            let crate::ion::IonValue::List(page_templates) = decode_struct(&sec_ent.data)
+                .into_iter()
+                .find(|(k, _)| *k == crate::symbols::KfxSymbol::PageTemplates as u32)
+                .map(|(_, v)| v)
+                .expect("page_templates")
+            else {
+                panic!("expected page_templates List");
+            };
+            let crate::ion::IonValue::Struct(pt_fields) = &page_templates[0] else {
+                panic!("expected page_template Struct");
+            };
+            let crate::ion::IonValue::Symbol(story_sym) = pt_fields
+                .iter()
+                .find(|(k, _)| *k == crate::symbols::KfxSymbol::StoryName as u32)
+                .map(|(_, v)| v)
+                .expect("story_name")
+            else {
+                panic!("expected story_name Symbol");
+            };
+            let story_ent = packager
+                .entities
+                .iter()
+                .find(|e| {
+                    e.chunk_type == crate::symbols::SYM_STORYLINE && e.entity_id == *story_sym
+                })
+                .expect("storyline entity");
+            let crate::ion::IonValue::List(content_list) = decode_struct(&story_ent.data)
+                .into_iter()
+                .find(|(k, _)| *k == crate::symbols::KfxSymbol::ContentList as u32)
+                .map(|(_, v)| v)
+                .expect("content_list")
+            else {
+                panic!("expected content_list");
+            };
+            let crate::ion::IonValue::Struct(block_fields) = &content_list[0] else {
+                panic!("expected block Struct");
+            };
+            let crate::ion::IonValue::Int(eid) = block_fields
+                .iter()
+                .find(|(k, _)| *k == crate::symbols::KfxSymbol::Id as u32)
+                .map(|(_, v)| v)
+                .expect("block id")
+            else {
+                panic!("expected Int block id");
+            };
+            *eid
+        };
+        let sec0_eid = first_block_eid_for_sec(&sec_syms[0]);
+        let sec1_eid = first_block_eid_for_sec(&sec_syms[1]);
+        assert_ne!(sec0_eid, sec1_eid);
+
+        let sym_nav_container = crate::symbols::KfxSymbol::NavContainer as u32;
+        let sym_nav_type = crate::symbols::KfxSymbol::NavType as u32;
+        let sym_toc = crate::symbols::KfxSymbol::Toc as u32;
+        let sym_entries = crate::symbols::KfxSymbol::Entries as u32;
+        let toc_nav = packager
+            .entities
+            .iter()
+            .find(|e| {
+                e.chunk_type == sym_nav_container
+                    && decode_struct(&e.data).iter().any(|(k, v)| {
+                        *k == sym_nav_type && v == &crate::ion::IonValue::Symbol(sym_toc)
+                    })
+            })
+            .expect("TOC nav_container");
+        let crate::ion::IonValue::List(entries) = decode_struct(&toc_nav.data)
+            .into_iter()
+            .find(|(k, _)| *k == sym_entries)
+            .map(|(_, v)| v)
+            .expect("entries")
+        else {
+            panic!("expected entries List");
+        };
+        let crate::ion::IonValue::Annotated(_, inner) = &entries[0] else {
+            panic!("expected Annotated NavUnit");
+        };
+        let crate::ion::IonValue::Struct(unit_fields) = inner.as_ref() else {
+            panic!("expected Struct NavUnit");
+        };
+        let crate::ion::IonValue::Struct(pos_fields) = unit_fields
+            .iter()
+            .find(|(k, _)| *k == crate::symbols::KfxSymbol::TargetPosition as u32)
+            .map(|(_, v)| v)
+            .expect("target_position")
+        else {
+            panic!("expected target_position Struct");
+        };
+        let crate::ion::IonValue::Int(toc_target_eid) = pos_fields
+            .iter()
+            .find(|(k, _)| *k == crate::symbols::KfxSymbol::Id as u32)
+            .map(|(_, v)| v)
+            .expect("target id")
+        else {
+            panic!("expected target id Int");
+        };
+        assert_eq!(
+            *toc_target_eid, sec1_eid,
+            "TOC target 'cover' must resolve to index 1 (original cover section), not index 0 (synthetic cover_2)"
+        );
+        assert_ne!(*toc_target_eid, sec0_eid);
     }
 }

@@ -425,7 +425,8 @@ impl EpubReader {
         Ok(metadata)
     }
 
-    /// Opens and parses an EPUB file into a normalized `BookIR`.
+    /// Opens and parses an EPUB file into an unnormalized `BookIR`.
+    /// Callers should invoke [`BookIR::normalize`] before packaging or Word Wise generation.
     pub fn read_from_file<P: AsRef<Path>>(path: P) -> Result<BookIR, EpubError> {
         Self::read_from_file_with_total_limit(path, MAX_EPUB_UNCOMPRESSED_TOTAL)
     }

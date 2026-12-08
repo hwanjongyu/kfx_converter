@@ -384,6 +384,7 @@ fn test_validator_recursion_depth_limit() {
         ext_res_to_raw: &empty_ext_raw,
         saw_contains: false,
         ref_count: 0,
+        in_cem_entity_deps: false,
     };
     let walk_err = validator
         .walk_value(&root_129, &ent_129, &mut ctx, 0)
@@ -3436,5 +3437,169 @@ fn test_validator_p2_7_location_map_location_pid_map_and_609_265_length_parity()
             field_id: SYM_LENGTH,
             ..
         })
+    ));
+}
+
+#[test]
+fn test_validator_p3_4_cem_entity_dependencies_malformed_nested_lists() {
+    fn encode(val: &IonValue) -> Vec<u8> {
+        let mut w = IonWriter::new();
+        w.write_bvm();
+        w.write_value(val);
+        w.into_bytes()
+    }
+
+    let mut symbols = LocalSymbols::new();
+    let sec_sym = symbols.intern("c_sec_1");
+    let story_sym = symbols.intern("c_sec_1-story");
+    let missing_sym = symbols.intern("missing_eid");
+
+    let sec_ent = KfxEntity {
+        entity_id: sec_sym,
+        chunk_type: SYM_SECTION,
+        data: encode(&IonValue::Struct(vec![
+            (SYM_SECTION_NAME, IonValue::Symbol(sec_sym)),
+            (SYM_STORY_NAME, IonValue::Symbol(story_sym)),
+        ])),
+    };
+    let story_ent = KfxEntity {
+        entity_id: story_sym,
+        chunk_type: SYM_STORYLINE,
+        data: encode(&IonValue::Struct(vec![(
+            SYM_STORY_NAME,
+            IonValue::Symbol(story_sym),
+        )])),
+    };
+
+    // 1. Malformed non-List SYM_MANDATORY_DEPENDENCIES inside SYM_ENTITY_DEPENDENCIES -> IllegalField
+    let cem_non_list_254 = KfxEntity {
+        entity_id: SINGLETON_ID,
+        chunk_type: SYM_CONTAINER_ENTITY_MAP,
+        data: encode(&IonValue::Struct(vec![
+            (
+                SYM_CONTAINS,
+                IonValue::List(vec![IonValue::Symbol(sec_sym), IonValue::Symbol(story_sym)]),
+            ),
+            (
+                SYM_ENTITY_DEPENDENCIES,
+                IonValue::List(vec![IonValue::Struct(vec![
+                    (SYM_ID, IonValue::Symbol(sec_sym)),
+                    (SYM_MANDATORY_DEPENDENCIES, IonValue::Int(123)),
+                ])]),
+            ),
+        ])),
+    };
+    assert!(matches!(
+        KfxPreflightValidator::new(
+            &[sec_ent.clone(), story_ent.clone(), cem_non_list_254],
+            Some(&symbols)
+        )
+        .validate(),
+        Err(ValidationError::IllegalField {
+            chunk_type: SYM_CONTAINER_ENTITY_MAP,
+            field_id: SYM_MANDATORY_DEPENDENCIES,
+            ..
+        })
+    ));
+
+    // 2. Non-Symbol item in SYM_OPTIONAL_DEPENDENCIES inside SYM_ENTITY_DEPENDENCIES -> IllegalField
+    let cem_bad_item_255 = KfxEntity {
+        entity_id: SINGLETON_ID,
+        chunk_type: SYM_CONTAINER_ENTITY_MAP,
+        data: encode(&IonValue::Struct(vec![
+            (
+                SYM_CONTAINS,
+                IonValue::List(vec![IonValue::Symbol(sec_sym), IonValue::Symbol(story_sym)]),
+            ),
+            (
+                SYM_ENTITY_DEPENDENCIES,
+                IonValue::List(vec![IonValue::Struct(vec![
+                    (SYM_ID, IonValue::Symbol(sec_sym)),
+                    (
+                        SYM_OPTIONAL_DEPENDENCIES,
+                        IonValue::List(vec![IonValue::Int(7)]),
+                    ),
+                ])]),
+            ),
+        ])),
+    };
+    assert!(matches!(
+        KfxPreflightValidator::new(
+            &[sec_ent.clone(), story_ent.clone(), cem_bad_item_255],
+            Some(&symbols)
+        )
+        .validate(),
+        Err(ValidationError::IllegalField {
+            chunk_type: SYM_CONTAINER_ENTITY_MAP,
+            field_id: SYM_OPTIONAL_DEPENDENCIES,
+            ..
+        })
+    ));
+
+    // 3. Missing EID in SYM_MANDATORY_DEPENDENCIES inside SYM_ENTITY_DEPENDENCIES -> MissingFragment
+    let cem_missing_eid_254 = KfxEntity {
+        entity_id: SINGLETON_ID,
+        chunk_type: SYM_CONTAINER_ENTITY_MAP,
+        data: encode(&IonValue::Struct(vec![
+            (
+                SYM_CONTAINS,
+                IonValue::List(vec![IonValue::Symbol(sec_sym), IonValue::Symbol(story_sym)]),
+            ),
+            (
+                SYM_ENTITY_DEPENDENCIES,
+                IonValue::List(vec![IonValue::Struct(vec![
+                    (SYM_ID, IonValue::Symbol(sec_sym)),
+                    (
+                        SYM_MANDATORY_DEPENDENCIES,
+                        IonValue::List(vec![IonValue::Symbol(missing_sym)]),
+                    ),
+                ])]),
+            ),
+        ])),
+    };
+    assert!(matches!(
+        KfxPreflightValidator::new(
+            &[sec_ent.clone(), story_ent.clone(), cem_missing_eid_254],
+            Some(&symbols)
+        )
+        .validate(),
+        Err(ValidationError::MissingFragment {
+            field_id: SYM_MANDATORY_DEPENDENCIES,
+            target_sym,
+            expected_chunk: 0,
+            ..
+        }) if target_sym == missing_sym
+    ));
+
+    // 4. Missing EID in SYM_OPTIONAL_DEPENDENCIES inside SYM_ENTITY_DEPENDENCIES -> MissingFragment
+    let cem_missing_eid_255 = KfxEntity {
+        entity_id: SINGLETON_ID,
+        chunk_type: SYM_CONTAINER_ENTITY_MAP,
+        data: encode(&IonValue::Struct(vec![
+            (
+                SYM_CONTAINS,
+                IonValue::List(vec![IonValue::Symbol(sec_sym), IonValue::Symbol(story_sym)]),
+            ),
+            (
+                SYM_ENTITY_DEPENDENCIES,
+                IonValue::List(vec![IonValue::Struct(vec![
+                    (SYM_ID, IonValue::Symbol(sec_sym)),
+                    (
+                        SYM_OPTIONAL_DEPENDENCIES,
+                        IonValue::List(vec![IonValue::Symbol(missing_sym)]),
+                    ),
+                ])]),
+            ),
+        ])),
+    };
+    assert!(matches!(
+        KfxPreflightValidator::new(&[sec_ent, story_ent, cem_missing_eid_255], Some(&symbols))
+            .validate(),
+        Err(ValidationError::MissingFragment {
+            field_id: SYM_OPTIONAL_DEPENDENCIES,
+            target_sym,
+            expected_chunk: 0,
+            ..
+        }) if target_sym == missing_sym
     ));
 }

@@ -1013,22 +1013,26 @@ pub(crate) fn clean_stale_sdr_files_unlocked(
                 .map(|s| s.to_lowercase())
                 .unwrap_or_default();
 
-            if fname_lower.contains(".bad_file")
+            let is_stale = fname_lower.contains(".bad_file")
                 || stale_exts.iter().any(|ext| fname_lower.ends_with(ext))
-                || (purge_word_wise && fname_lower.ends_with(".kll"))
+                || (purge_word_wise && fname_lower.ends_with(".kll"));
+
+            let is_orphaned_sidecar = !is_stale
+                && (fname_lower.ends_with(".kll") || fname_lower.ends_with(".asc"))
+                && !valid_stems.is_empty()
+                && {
+                    let stem_id = path
+                        .file_stem()
+                        .and_then(|n| n.to_str())
+                        .and_then(|s| s.rsplit('.').next())
+                        .map(|s| s.to_lowercase());
+                    !stem_id.is_some_and(|id| valid_stems.contains(&id))
+                };
+
+            if (is_stale || is_orphaned_sidecar)
+                && crate::storage::prepare_writable_non_symlink(&path).is_ok()
             {
                 let _ = std::fs::remove_file(&path);
-            } else if (fname_lower.ends_with(".kll") || fname_lower.ends_with(".asc"))
-                && !valid_stems.is_empty()
-            {
-                let stem_id = path
-                    .file_stem()
-                    .and_then(|n| n.to_str())
-                    .and_then(|s| s.rsplit('.').next())
-                    .map(|s| s.to_lowercase());
-                if !stem_id.is_some_and(|id| valid_stems.contains(&id)) {
-                    let _ = std::fs::remove_file(&path);
-                }
             }
         } else if meta.is_dir() && path.file_name().is_some_and(|n| n == "data") {
             let pag_cache = path.join(".pagination.cache");
@@ -1246,6 +1250,74 @@ mod tests {
         assert!(keep_cid_asc.exists());
         assert!(!stale_kll.exists());
         assert!(!stale_asc.exists());
+    }
+
+    #[test]
+    fn test_clean_stale_sdr_files_removes_readonly_stale_and_preserves_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let sdr = temp.path().join("ReadonlyBook.sdr");
+        std::fs::create_dir_all(&sdr).unwrap();
+
+        let stale_han = sdr.join("stale.han");
+        let orphaned_kll = sdr.join("LanguageLayer.en.OLDASIN.kll");
+        let valid_kll = sdr.join("LanguageLayer.en.NEWASIN.kll");
+
+        std::fs::write(&stale_han, b"stale_han").unwrap();
+        std::fs::write(&orphaned_kll, b"orphaned_kll").unwrap();
+        std::fs::write(&valid_kll, b"valid_kll").unwrap();
+
+        for p in [&stale_han, &orphaned_kll, &valid_kll] {
+            let mut perms = std::fs::metadata(p).unwrap().permissions();
+            perms.set_readonly(true);
+            std::fs::set_permissions(p, perms).unwrap();
+        }
+
+        #[cfg(unix)]
+        let (outside_target_kll, outside_target_han, link_kll, link_han) = {
+            let outside = temp.path().join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            let target_kll = outside.join("target.kll");
+            let target_han = outside.join("target.han");
+            std::fs::write(&target_kll, b"keep_kll").unwrap();
+            std::fs::write(&target_han, b"keep_han").unwrap();
+            let sym_kll = sdr.join("LanguageLayer.en.OLDASIN.symlink.kll");
+            let sym_han = sdr.join("linked.han");
+            std::os::unix::fs::symlink(&target_kll, &sym_kll).unwrap();
+            std::os::unix::fs::symlink(&target_han, &sym_han).unwrap();
+            (target_kll, target_han, sym_kll, sym_han)
+        };
+
+        KindleSync::clean_stale_sdr_files(&sdr, Some("NEWASIN"), false);
+
+        assert!(
+            !stale_han.exists(),
+            "Read-only stale .han file must be removed"
+        );
+        assert!(
+            !orphaned_kll.exists(),
+            "Read-only orphaned .kll file must be removed"
+        );
+        assert!(
+            valid_kll.exists(),
+            "Read-only valid sidecar .kll must be preserved"
+        );
+
+        #[cfg(unix)]
+        {
+            assert!(
+                std::fs::symlink_metadata(&link_kll).is_ok(),
+                "Symlinked .kll in .sdr must be preserved"
+            );
+            assert!(
+                std::fs::symlink_metadata(&link_han).is_ok(),
+                "Symlinked .han in .sdr must be preserved"
+            );
+            assert!(outside_target_kll.exists());
+            assert!(outside_target_han.exists());
+        }
+
+        // Restore writable permissions on preserved valid file for clean tempdir cleanup on Windows
+        crate::storage::prepare_writable_non_symlink(&valid_kll).unwrap();
     }
 
     #[cfg(unix)]

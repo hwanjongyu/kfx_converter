@@ -566,6 +566,7 @@ impl<'a> KfxPreflightValidator<'a> {
             ext_res_to_raw: &ext_res_to_raw,
             saw_contains: false,
             ref_count: 0,
+            in_cem_entity_deps: false,
         };
 
         let mut parity_state = PositionMapParityState::default();
