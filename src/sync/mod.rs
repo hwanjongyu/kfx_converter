@@ -100,6 +100,17 @@ impl KindleSync {
         catalog::delete_book_file(full_path)
     }
 
+    /// Computes the `.sdr` directory path that `sync_to_device` will deploy to for
+    /// `(device_root, kfx_source, book_title)`, matching both flat and in-place subfolder targets.
+    #[inline]
+    pub(crate) fn expected_sync_sdr_dir(
+        device_root: &Path,
+        kfx_source: &Path,
+        book_title: &str,
+    ) -> PathBuf {
+        transfer::expected_sync_sdr_dir(device_root, kfx_source, book_title)
+    }
+
     /// Synchronizes a converted KFX file, multi-identifier cover thumbnails, and optional sidecars to the Kindle.
     #[inline]
     #[allow(clippy::too_many_arguments)]

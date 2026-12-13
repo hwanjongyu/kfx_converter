@@ -1378,7 +1378,7 @@ fn extract_stylesheet_link_href(e: &quick_xml::events::BytesStart<'_>) -> Option
     for attr in e.attributes().flatten() {
         let key = attr.key.as_ref();
         if key.eq_ignore_ascii_case("rel") {
-            let val = crate::epub::unescape_attr_value(&attr);
+            let val = crate::util::unescape_attr_value(&attr);
             if val
                 .split_whitespace()
                 .any(|tok| tok.eq_ignore_ascii_case("stylesheet"))
@@ -1386,7 +1386,7 @@ fn extract_stylesheet_link_href(e: &quick_xml::events::BytesStart<'_>) -> Option
                 is_stylesheet = true;
             }
         } else if key.eq_ignore_ascii_case("href") {
-            let val = crate::epub::unescape_attr_value(&attr);
+            let val = crate::util::unescape_attr_value(&attr);
             let trimmed = val.trim();
             if !trimmed.is_empty() {
                 href = Some(trimmed.to_string());

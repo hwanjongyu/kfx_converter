@@ -1084,7 +1084,7 @@ impl<'a> KfxPackager<'a> {
                 .book
                 .resources
                 .get(&resolved_res_id)
-                .and_then(|a| crate::enhancements::CoverOptimizer::get_image_dimensions(&a.data))
+                .and_then(|a| crate::media::CoverOptimizer::get_image_dimensions(&a.data))
                 .is_some_and(|(w, h)| w <= 64 && h <= 64);
 
             let img_style = if is_cover || is_tiny_icon {

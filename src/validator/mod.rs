@@ -1738,7 +1738,7 @@ impl<'a> KfxPreflightValidator<'a> {
                 });
             }
 
-            match crate::enhancements::CoverOptimizer::get_image_dimensions(&raw_417.data) {
+            match crate::media::CoverOptimizer::get_image_dimensions(&raw_417.data) {
                 Some((actual_w, actual_h)) => {
                     let (actual_w_i64, actual_h_i64) = (actual_w as i64, actual_h as i64);
                     match declared_dims {

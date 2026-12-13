@@ -270,8 +270,9 @@ fn log_pipeline_event(log_path: Option<&Path>, message: &str) {
     append_conversion_log_at(path, message);
 }
 
-use crate::enhancements::{CoverOptimizer, WordWiseBuilder};
+use crate::enhancements::{SdrDeployer, WordWiseBuilder};
 use crate::epub::{EpubError, EpubReader};
+use crate::media::CoverOptimizer;
 use crate::packager::{KfxPackager, PackagerError};
 use crate::sync::{KindleSync, SyncError};
 
@@ -615,11 +616,8 @@ impl ConversionPipeline {
         let mut sdr_error = None;
         let sdr_path = output_path.with_extension("sdr");
         let skip_local_sdr = target_root.as_ref().is_some_and(|device_root| {
-            let device_sdr = crate::sync::transfer::expected_sync_sdr_dir(
-                device_root,
-                &output_path,
-                &ir.metadata.title,
-            );
+            let device_sdr =
+                KindleSync::expected_sync_sdr_dir(device_root, &output_path, &ir.metadata.title);
             paths_match_target_dir(&sdr_path, &device_sdr)
         });
         if skip_local_sdr {
@@ -631,7 +629,7 @@ impl ConversionPipeline {
                     kll_bytes.is_some()
                 ),
             );
-        } else if let Err(e) = crate::enhancements::SdrDeployer::deploy(
+        } else if let Err(e) = SdrDeployer::deploy(
             &sdr_path,
             &asin,
             Some(&content_id),

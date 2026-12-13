@@ -58,6 +58,361 @@ pub fn is_opening_quote(c: char) -> bool {
     matches!(c, '“' | '‘' | '"' | '\'' | '«' | '‹' | '「' | '『')
 }
 
+/// Decodes XML and HTML named and numeric entities safely from a `BytesText` event.
+///
+/// In `quick-xml` 0.42+, entity references inside element content are emitted separately as
+/// `Event::GeneralRef` (handled via `decode_general_ref`); this helper normalizes line endings
+/// via `BytesText::html_content` and falls back to [`decode_html_entities`] if any literal `&`
+/// sequences remain.
+pub fn unescape_xml_or_html(e: &quick_xml::events::BytesText) -> String {
+    let content = e.html_content();
+    if content.contains('&') {
+        decode_html_entities(&content)
+    } else {
+        content.into_owned()
+    }
+}
+
+/// Decodes a `quick_xml::events::BytesRef` (`Event::GeneralRef`) into its UTF-8 text.
+///
+/// Resolves numeric character references (`&#160;`, `&#x2014;`, `&#x1F680;`), XML/HTML named
+/// entities (`&amp;`, `&nbsp;`, `&mdash;`, etc.), and preserves unknown/malformed references as
+/// `&name;`.
+pub(crate) fn decode_general_ref(e: &quick_xml::events::BytesRef<'_>) -> String {
+    if let Ok(Some(ch)) = e.resolve_char_ref() {
+        return ch.to_string();
+    }
+    if let Some(decoded) = decode_named_entity(e.as_ref()) {
+        return decoded.to_string();
+    }
+    format!("&{};", e.as_ref())
+}
+
+pub(crate) fn unescape_attr_value(attr: &quick_xml::events::attributes::Attribute<'_>) -> String {
+    match attr.normalized_value_with(quick_xml::XmlVersion::Implicit1_0, 1, decode_named_entity) {
+        Ok(s) => s.into_owned(),
+        Err(_) => decode_html_entities(attr.value.as_ref()),
+    }
+}
+
+fn decode_named_entity(name: &str) -> Option<&'static str> {
+    match name {
+        // Core XML
+        "amp" => Some("&"),
+        "lt" => Some("<"),
+        "gt" => Some(">"),
+        "quot" => Some("\""),
+        "apos" => Some("'"),
+        // Spacing & typography
+        "nbsp" => Some("\u{00A0}"),
+        "ensp" => Some("\u{2002}"),
+        "emsp" => Some("\u{2003}"),
+        "thinsp" => Some("\u{2009}"),
+        "zwnj" => Some("\u{200C}"),
+        "zwj" => Some("\u{200D}"),
+        "lrm" => Some("\u{200E}"),
+        "rlm" => Some("\u{200F}"),
+        "shy" => Some(""),
+        "ndash" => Some("–"),
+        "mdash" => Some("—"),
+        "hellip" => Some("…"),
+        "lsquo" => Some("‘"),
+        "rsquo" => Some("’"),
+        "sbquo" => Some("‚"),
+        "ldquo" => Some("“"),
+        "rdquo" => Some("”"),
+        "bdquo" => Some("„"),
+        "laquo" => Some("«"),
+        "raquo" => Some("»"),
+        "lsaquo" => Some("‹"),
+        "rsaquo" => Some("›"),
+        "bull" => Some("•"),
+        "middot" => Some("·"),
+        "dagger" => Some("†"),
+        "Dagger" => Some("‡"),
+        "permil" => Some("‰"),
+        "prime" => Some("′"),
+        "Prime" => Some("″"),
+        "oline" => Some("‾"),
+        "frasl" => Some("⁄"),
+        "copy" => Some("©"),
+        "reg" => Some("®"),
+        "trade" => Some("™"),
+        "euro" => Some("€"),
+        "pound" => Some("£"),
+        "yen" => Some("¥"),
+        "cent" => Some("¢"),
+        "curren" => Some("¤"),
+        "sect" => Some("§"),
+        "para" => Some("¶"),
+        "deg" => Some("°"),
+        "plusmn" => Some("±"),
+        "times" => Some("×"),
+        "divide" => Some("÷"),
+        "minus" => Some("−"),
+        "iexcl" => Some("¡"),
+        "iquest" => Some("¿"),
+        "brvbar" => Some("¦"),
+        "uml" => Some("¨"),
+        "ordf" => Some("ª"),
+        "ordm" => Some("º"),
+        "not" => Some("¬"),
+        "macr" => Some("¯"),
+        "sup1" => Some("¹"),
+        "sup2" => Some("²"),
+        "sup3" => Some("³"),
+        "acute" => Some("´"),
+        "micro" => Some("µ"),
+        "cedil" => Some("¸"),
+        "frac14" => Some("¼"),
+        "frac12" => Some("½"),
+        "frac34" => Some("¾"),
+        "circ" => Some("ˆ"),
+        "tilde" => Some("˜"),
+        // Math & symbols
+        "lowast" => Some("∗"),
+        "radic" => Some("√"),
+        "infin" => Some("∞"),
+        "ang" => Some("∠"),
+        "and" => Some("∧"),
+        "or" => Some("∨"),
+        "cap" => Some("∩"),
+        "cup" => Some("∪"),
+        "int" => Some("∫"),
+        "there4" => Some("∴"),
+        "sim" => Some("∼"),
+        "cong" => Some("≅"),
+        "asymp" => Some("≈"),
+        "ne" => Some("≠"),
+        "equiv" => Some("≡"),
+        "le" => Some("≤"),
+        "ge" => Some("≥"),
+        "sub" => Some("⊂"),
+        "sup" => Some("⊃"),
+        "nsub" => Some("⊄"),
+        "sube" => Some("⊆"),
+        "supe" => Some("⊇"),
+        "oplus" => Some("⊕"),
+        "otimes" => Some("⊗"),
+        "perp" => Some("⊥"),
+        "sdot" => Some("⋅"),
+        "larr" => Some("←"),
+        "uarr" => Some("↑"),
+        "rarr" => Some("→"),
+        "darr" => Some("↓"),
+        "harr" => Some("↔"),
+        "crarr" => Some("↵"),
+        "loz" => Some("◊"),
+        "spades" => Some("♠"),
+        "clubs" => Some("♣"),
+        "hearts" => Some("♥"),
+        "diams" => Some("♦"),
+        // Latin-1 & Latin Extended-A
+        "Agrave" => Some("À"),
+        "Aacute" => Some("Á"),
+        "Acirc" => Some("Â"),
+        "Atilde" => Some("Ã"),
+        "Auml" => Some("Ä"),
+        "Aring" => Some("Å"),
+        "AElig" => Some("Æ"),
+        "Ccedil" => Some("Ç"),
+        "Egrave" => Some("È"),
+        "Eacute" => Some("É"),
+        "Ecirc" => Some("Ê"),
+        "Euml" => Some("Ë"),
+        "Igrave" => Some("Ì"),
+        "Iacute" => Some("Í"),
+        "Icirc" => Some("Î"),
+        "Iuml" => Some("Ï"),
+        "ETH" => Some("Ð"),
+        "Ntilde" => Some("Ñ"),
+        "Ograve" => Some("Ò"),
+        "Oacute" => Some("Ó"),
+        "Ocirc" => Some("Ô"),
+        "Otilde" => Some("Õ"),
+        "Ouml" => Some("Ö"),
+        "Oslash" => Some("Ø"),
+        "Ugrave" => Some("Ù"),
+        "Uacute" => Some("Ú"),
+        "Ucirc" => Some("Û"),
+        "Uuml" => Some("Ü"),
+        "Yacute" => Some("Ý"),
+        "THORN" => Some("Þ"),
+        "szlig" => Some("ß"),
+        "agrave" => Some("à"),
+        "aacute" => Some("á"),
+        "acirc" => Some("â"),
+        "atilde" => Some("ã"),
+        "auml" => Some("ä"),
+        "aring" => Some("å"),
+        "aelig" => Some("æ"),
+        "ccedil" => Some("ç"),
+        "egrave" => Some("è"),
+        "eacute" => Some("é"),
+        "ecirc" => Some("ê"),
+        "euml" => Some("ë"),
+        "igrave" => Some("ì"),
+        "iacute" => Some("í"),
+        "icirc" => Some("î"),
+        "iuml" => Some("ï"),
+        "eth" => Some("ð"),
+        "ntilde" => Some("ñ"),
+        "ograve" => Some("ò"),
+        "oacute" => Some("ó"),
+        "ocirc" => Some("ô"),
+        "otilde" => Some("õ"),
+        "ouml" => Some("ö"),
+        "oslash" => Some("ø"),
+        "ugrave" => Some("ù"),
+        "uacute" => Some("ú"),
+        "ucirc" => Some("û"),
+        "uuml" => Some("ü"),
+        "yacute" => Some("ý"),
+        "thorn" => Some("þ"),
+        "yuml" => Some("ÿ"),
+        "OElig" => Some("Œ"),
+        "oelig" => Some("œ"),
+        "Scaron" => Some("Š"),
+        "scaron" => Some("š"),
+        "Yuml" => Some("Ÿ"),
+        // Greek
+        "Alpha" => Some("Α"),
+        "Beta" => Some("Β"),
+        "Gamma" => Some("Γ"),
+        "Delta" => Some("Δ"),
+        "Epsilon" => Some("Ε"),
+        "Zeta" => Some("Ζ"),
+        "Eta" => Some("Η"),
+        "Theta" => Some("Θ"),
+        "Iota" => Some("Ι"),
+        "Kappa" => Some("Κ"),
+        "Lambda" => Some("Λ"),
+        "Mu" => Some("Μ"),
+        "Nu" => Some("Ν"),
+        "Xi" => Some("Ξ"),
+        "Omicron" => Some("Ο"),
+        "Pi" => Some("Π"),
+        "Rho" => Some("Ρ"),
+        "Sigma" => Some("Σ"),
+        "Tau" => Some("Τ"),
+        "Upsilon" => Some("Υ"),
+        "Phi" => Some("Φ"),
+        "Chi" => Some("Χ"),
+        "Psi" => Some("Ψ"),
+        "Omega" => Some("Ω"),
+        "alpha" => Some("α"),
+        "beta" => Some("β"),
+        "gamma" => Some("γ"),
+        "delta" => Some("δ"),
+        "epsilon" => Some("ε"),
+        "zeta" => Some("ζ"),
+        "eta" => Some("η"),
+        "theta" => Some("θ"),
+        "iota" => Some("ι"),
+        "kappa" => Some("κ"),
+        "lambda" => Some("λ"),
+        "mu" => Some("μ"),
+        "nu" => Some("ν"),
+        "xi" => Some("ξ"),
+        "omicron" => Some("ο"),
+        "pi" => Some("π"),
+        "rho" => Some("ρ"),
+        "sigmaf" => Some("ς"),
+        "sigma" => Some("σ"),
+        "tau" => Some("τ"),
+        "upsilon" => Some("υ"),
+        "phi" => Some("φ"),
+        "chi" => Some("χ"),
+        "psi" => Some("ψ"),
+        "omega" => Some("ω"),
+        "thetasym" => Some("ϑ"),
+        "upsih" => Some("ϒ"),
+        "piv" => Some("ϖ"),
+        _ => None,
+    }
+}
+
+pub fn decode_html_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    const MAX_ENTITY_LOOKAHEAD: usize = 16;
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut copy_from = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] != b'&' {
+            i += 1;
+            continue;
+        }
+        let lookahead_end = (i + 1 + MAX_ENTITY_LOOKAHEAD).min(bytes.len());
+        let mut semi_pos = None;
+        let mut j = i + 1;
+        while j < lookahead_end {
+            let b = bytes[j];
+            if b == b';' {
+                semi_pos = Some(j);
+                break;
+            }
+            if b == b'&' || b == b'<' || b.is_ascii_whitespace() || !b.is_ascii() {
+                break;
+            }
+            j += 1;
+        }
+
+        if let Some(end_pos) = semi_pos
+            && end_pos > i + 1
+            && let Ok(entity) = std::str::from_utf8(&bytes[i + 1..end_pos])
+        {
+            if let Some(hex_or_dec) = entity.strip_prefix('#') {
+                let decoded_char = if let Some(hex) = hex_or_dec
+                    .strip_prefix('x')
+                    .or_else(|| hex_or_dec.strip_prefix('X'))
+                {
+                    if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        u32::from_str_radix(hex, 16)
+                            .ok()
+                            .filter(|&cp| cp != 0)
+                            .and_then(char::from_u32)
+                    } else {
+                        None
+                    }
+                } else if !hex_or_dec.is_empty() && hex_or_dec.bytes().all(|b| b.is_ascii_digit()) {
+                    hex_or_dec
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|&cp| cp != 0)
+                        .and_then(char::from_u32)
+                } else {
+                    None
+                };
+
+                if let Some(ch) = decoded_char {
+                    out.push_str(&s[copy_from..i]);
+                    out.push(ch);
+                    i = end_pos + 1;
+                    copy_from = i;
+                    continue;
+                }
+            } else if let Some(replacement) = decode_named_entity(entity) {
+                out.push_str(&s[copy_from..i]);
+                out.push_str(replacement);
+                i = end_pos + 1;
+                copy_from = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    if copy_from < bytes.len() {
+        out.push_str(&s[copy_from..]);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

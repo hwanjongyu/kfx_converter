@@ -213,13 +213,11 @@ Amazon's Kindle firmware enforces strict security and metadata rules before load
 `WordWisePlugin_GetDecorationsFlow_GetWordWiseDecorationsCacheMiss`
 and completely suppress gloss rendering.
 
-### 7.1 Mandatory ASIN Format (`^B[0-9A-Z]{9}$`)
-Kindle OS validates book ASINs against Amazon's official regex:
-$$\text{Regex: } \mathbf{\text{\textasciicircum B[0-9A-Z]\{9\}\$}}$$
+### 7.1 Unified ASIN Policy (`$490` `content_id` & `B`+9 `.kll` Alias)
+`kfx-converter` enforces a unified dual-form ASIN policy across KFX packaging and `.sdr` sidecar deployment:
 
-- **The Problem**: If a converter populates the ASIN field with a 32-character MD5/SHA1 hash (e.g. `034BE348BEAA0CDDBF568FB246A84883`) or a UUID, the firmware's sidecar loader ignores the `.kll` file.
-- **The Solution**: If the EPUB lacks a pre-existing Amazon ASIN, `kfx-converter` deterministically generates a conforming 10-character ASIN derived from the content hash:
-  $$\text{ASIN} = \text{"B"} + \text{content\_id}[0..9]$$
+- **Primary KFX `$490 book_metadata` `"ASIN"` (`32-char content_id`)**: `KfxPackager::new_with_content_type` sets `$490` `"ASIN"` equal to the 32-character uppercase hexadecimal `content_id` (e.g., `034BE348BEAA0CDDBF568FB246A84883`). This is required so Kindle OS lockscreen cover thumbnail lookups (`thumbnail_{content_id}_{cde_content_type}_portrait.jpg`) and Calibre sideloading routines match consistently.
+- **Sidecar `.kll` Alias (`^B[0-9A-Z]{9}$`)**: Because some Kindle `WordWisePlugin` / firmware builds probe `.kll` sidecars using a 10-character Amazon ASIN (`"B" + content_id[0..9]`), `SdrDeployer` (`collect_sidecar_stems` + `normalize_asin_10`) deploys matching `.kll` sidecar aliases for **both** the 32-character `ASIN`/`content_id` stem and the normalized 10-character `B`+9 alias (`resolve_asin` is retained in `packager::symbols` as the public legacy/alias generator).
 
 ### 7.2 Content Type Invariant (`cde_content_type = "EBOK"`)
 In `book_metadata` ($490), `cde_content_type` **MUST** be set to `"EBOK"`. If marked as `"PDOC"` (Personal Document), the Kindle firmware completely disables Word Wise, X-Ray, and End Actions.
