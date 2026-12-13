@@ -6,8 +6,11 @@
 use super::DEVICE_SYNC_LOCK;
 use super::sanitize::collect_sidecar_stems;
 use super::types::{KindleBookFile, SyncError};
+use crate::storage::{
+    encode_gio_uri_segment, join_path_or_gio_uri, remove_dir_all_non_symlink,
+    validate_gio_uri_prefix, validate_gio_uri_segment_raw,
+};
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -64,31 +67,6 @@ fn parse_gio_list_line(line: &str) -> Option<(String, u64, GioEntryKind)> {
         _ => GioEntryKind::Other,
     };
     Some((name.to_string(), bytes, kind))
-}
-
-fn encode_gio_uri_segment(segment: &str) -> Result<String, std::io::Error> {
-    if segment.is_empty()
-        || segment == "."
-        || segment == ".."
-        || segment.contains('/')
-        || segment.contains('\\')
-        || segment.contains('\0')
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("Invalid GIO URI segment {:?}", segment),
-        ));
-    }
-
-    let mut out = String::with_capacity(segment.len());
-    for &b in segment.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(b as char);
-        } else {
-            let _ = write!(&mut out, "%{b:02X}");
-        }
-    }
-    Ok(out)
 }
 
 fn resolve_gio_sdr_uri(
@@ -385,6 +363,7 @@ pub fn scan_device_files(doc_path: &Path) -> Vec<KindleBookFile> {
 }
 
 fn verify_non_symlink_parent(raw_parent: &Path) -> std::io::Result<()> {
+    crate::storage::reject_symlink_ancestors_chain(raw_parent)?;
     let meta = std::fs::symlink_metadata(raw_parent)?;
     if meta.file_type().is_symlink() {
         return Err(std::io::Error::new(
@@ -400,128 +379,6 @@ fn verify_non_symlink_parent(raw_parent: &Path) -> std::io::Result<()> {
             std::io::ErrorKind::InvalidInput,
             format!("Parent path {:?} is not a directory", raw_parent),
         ));
-    }
-    Ok(())
-}
-
-fn clear_readonly_recursive_non_symlink(dir: &Path, max_depth: usize) -> std::io::Result<()> {
-    let meta = match std::fs::symlink_metadata(dir) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        return Ok(());
-    }
-
-    // Best-effort clear read-only on directory so Unix 0o555 dirs allow unlinking children.
-    let _ = crate::storage::set_readonly_non_symlink(dir, false);
-
-    let entries = match std::fs::read_dir(dir) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-
-    for entry in entries.flatten() {
-        let entry_path = entry.path();
-        let entry_meta = match std::fs::symlink_metadata(&entry_path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        };
-        if entry_meta.file_type().is_symlink() {
-            continue;
-        }
-        if entry_meta.file_type().is_dir() {
-            if max_depth > 0 {
-                clear_readonly_recursive_non_symlink(&entry_path, max_depth - 1)?;
-            }
-        } else if entry_meta.file_type().is_file() {
-            crate::storage::prepare_writable_non_symlink(&entry_path)?;
-        }
-    }
-    Ok(())
-}
-
-fn validate_gio_uri_segment_raw(seg: &str) -> Result<(), std::io::Error> {
-    if seg.is_empty() || seg == "." || seg == ".." {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("Invalid GIO URI segment {:?}", seg),
-        ));
-    }
-    let decoded = crate::util::decode_percent(seg);
-    if decoded.is_empty()
-        || decoded == "."
-        || decoded == ".."
-        || decoded.contains('/')
-        || decoded.contains('\\')
-        || decoded.contains('\0')
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!("Unsafe GIO URI segment {:?}", seg),
-        ));
-    }
-    Ok(())
-}
-
-fn validate_gio_uri_prefix(uri: &str, require_path_segments: bool) -> Result<(), std::io::Error> {
-    if uri
-        .chars()
-        .any(|c| c == '\0' || c.is_control() || matches!(c, '?' | '#' | '\\'))
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("Forbidden character in GIO URI {:?}", uri),
-        ));
-    }
-    let rest = uri
-        .strip_prefix("mtp://")
-        .or_else(|| uri.strip_prefix("gio://"))
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("Unsupported GIO URI scheme {:?}", uri),
-            )
-        })?;
-    let (authority, path_opt) = match rest.split_once('/') {
-        Some((auth, path)) => (auth, Some(path)),
-        None => (rest, None),
-    };
-    if authority.is_empty() || authority == "." || authority == ".." {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("Invalid GIO URI authority in {:?}", uri),
-        ));
-    }
-    let decoded_auth = crate::util::decode_percent(authority);
-    if decoded_auth.is_empty()
-        || decoded_auth == "."
-        || decoded_auth == ".."
-        || decoded_auth.contains('/')
-        || decoded_auth.contains('\\')
-        || decoded_auth.contains('\0')
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!("Unsafe GIO URI authority in {:?}", uri),
-        ));
-    }
-    match path_opt {
-        Some(path_part) => {
-            for seg in path_part.split('/') {
-                validate_gio_uri_segment_raw(seg)?;
-            }
-        }
-        None if require_path_segments => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("GIO URI missing path segments: {:?}", uri),
-            ));
-        }
-        None => {}
     }
     Ok(())
 }
@@ -793,6 +650,9 @@ pub fn delete_book_file_safe(
     };
 
     let (target_path, effective_parent, canon_root_opt) = if let Some(root) = allowed_root {
+        if full_path.strip_prefix(root).is_ok() {
+            crate::storage::reject_symlink_ancestors_under(root, full_path)?;
+        }
         let canon_root = root.canonicalize()?;
         let canon_parent = raw_parent.canonicalize()?;
         if !canon_parent.starts_with(&canon_root) {
@@ -897,12 +757,7 @@ pub fn delete_book_file_safe(
         } else {
             verify_non_symlink_parent(&effective_parent)?;
         }
-        clear_readonly_recursive_non_symlink(&sdr_path, 8)?;
-        match std::fs::remove_dir_all(&sdr_path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
+        remove_dir_all_non_symlink(&sdr_path, 8)?;
     }
 
     Ok(())
@@ -974,9 +829,12 @@ pub(crate) fn clean_stale_sdr_files_unlocked(
                         );
                     }
                 }
-            } else if kind == GioEntryKind::Directory && entry_name == "data" {
-                let pag_cache_uri = format!("{child_uri}/.pagination.cache");
-                let _ = remove_gio_dir_recursive_safe(&pag_cache_uri, 4);
+            } else if kind == GioEntryKind::Directory
+                && entry_name == "data"
+                && let Ok(pag_cache_uri) =
+                    join_path_or_gio_uri(Path::new(&child_uri), ".pagination.cache")
+            {
+                let _ = remove_gio_dir_recursive_safe(&pag_cache_uri.to_string_lossy(), 4);
             }
         }
 
@@ -1040,7 +898,7 @@ pub(crate) fn clean_stale_sdr_files_unlocked(
                 && !cache_meta.file_type().is_symlink()
                 && cache_meta.is_dir()
             {
-                let _ = std::fs::remove_dir_all(&pag_cache);
+                let _ = remove_dir_all_non_symlink(&pag_cache, 4);
             }
         }
     }
@@ -1516,6 +1374,55 @@ mod tests {
             std::fs::read(victim_sdr.join("cover.jpg")).unwrap(),
             b"KEEP_COVER"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_delete_book_file_safe_none_root_rejects_symlinked_grandparent_and_sdr_symlink() {
+        use std::io::ErrorKind;
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let real_root = temp.path().join("real_root");
+        let real_sub = real_root.join("Author");
+        std::fs::create_dir_all(&real_sub).unwrap();
+
+        let book_kfx = real_sub.join("Novel.kfx");
+        let book_sdr = real_sub.join("Novel.sdr");
+        std::fs::write(&book_kfx, b"KEEP_NOVEL").unwrap();
+        std::fs::create_dir_all(&book_sdr).unwrap();
+        std::fs::write(book_sdr.join("cover.jpg"), b"KEEP_SDR_COVER").unwrap();
+
+        let link_grandparent = temp.path().join("link_grandparent");
+        symlink(&real_root, &link_grandparent).unwrap();
+
+        let err_grandparent = KindleSync::delete_book_file_safe(
+            None,
+            &link_grandparent.join("Author").join("Novel.kfx"),
+        )
+        .unwrap_err();
+        assert_eq!(err_grandparent.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read(&book_kfx).unwrap(), b"KEEP_NOVEL");
+        assert_eq!(
+            std::fs::read(book_sdr.join("cover.jpg")).unwrap(),
+            b"KEEP_SDR_COVER"
+        );
+
+        // Symlink planted inside .sdr must fail closed without touching outside victim
+        let outside = temp.path().join("outside_victim");
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_file = outside.join("secret.txt");
+        std::fs::write(&outside_file, b"SECRET").unwrap();
+
+        let trap_book = real_root.join("Trap.kfx");
+        let trap_sdr = real_root.join("Trap.sdr");
+        std::fs::write(&trap_book, b"TRAP").unwrap();
+        std::fs::create_dir_all(&trap_sdr).unwrap();
+        symlink(&outside_file, trap_sdr.join("trap.kll")).unwrap();
+
+        let err_trap = KindleSync::delete_book_file_safe(Some(&real_root), &trap_book).unwrap_err();
+        assert_eq!(err_trap.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read(&outside_file).unwrap(), b"SECRET");
     }
 
     #[test]

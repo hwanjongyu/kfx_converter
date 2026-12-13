@@ -3,8 +3,46 @@
 use quick_xml::Reader as XmlReader;
 use quick_xml::events::Event;
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use zip::ZipArchive;
+
+/// Transparent `Read + Seek` adapter that counts actual bytes pulled via `Read::read`
+/// into a shared atomic counter (ignoring `Seek` offsets).
+pub(crate) struct CountingReader<R> {
+    inner: R,
+    bytes_read: Arc<AtomicU64>,
+}
+
+impl<R> CountingReader<R> {
+    pub(crate) fn new(inner: R, bytes_read: Arc<AtomicU64>) -> Self {
+        Self { inner, bytes_read }
+    }
+}
+
+impl<R: Read> Read for CountingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.bytes_read.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+impl<R: Seek> Seek for CountingReader<R> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+pub(crate) fn open_counted_zip_archive<R: Read + Seek>(
+    reader: R,
+) -> Result<(ZipArchive<CountingReader<R>>, Arc<AtomicU64>), EpubError> {
+    let bytes_read = Arc::new(AtomicU64::new(0));
+    let counting = CountingReader::new(reader, Arc::clone(&bytes_read));
+    let archive = ZipArchive::new(counting)?;
+    Ok((archive, bytes_read))
+}
 
 use crate::epub::EpubError;
 pub use crate::util::{collapse_zip_path, decode_percent, resolve_zip_path};
@@ -78,6 +116,17 @@ pub fn read_entry_bytes<R: Read + ?Sized>(
     max_entry_bytes: u64,
     budget: &mut DecompressionBudget,
 ) -> Result<Vec<u8>, EpubError> {
+    read_entry_bytes_counted(entry, max_entry_bytes, budget, None)
+}
+
+/// Streams a ZIP entry in bounded 64 KiB chunks while metering actual compressed bytes pulled
+/// through `stream_counter` (or falling back to the ZIP header `compressed_size()` when `None`).
+pub(crate) fn read_entry_bytes_counted<R: Read + ?Sized>(
+    entry: &mut zip::read::ZipFile<'_, R>,
+    max_entry_bytes: u64,
+    budget: &mut DecompressionBudget,
+    stream_counter: Option<&AtomicU64>,
+) -> Result<Vec<u8>, EpubError> {
     let entry_name = entry.name()?.into_owned();
     let declared_size = entry.size();
     let compressed = entry.compressed_size();
@@ -88,6 +137,7 @@ pub fn read_entry_bytes<R: Read + ?Sized>(
         compressed,
         max_entry_bytes,
         budget,
+        stream_counter,
     )
 }
 
@@ -95,19 +145,46 @@ fn read_bounded_stream<R: Read>(
     reader: &mut R,
     entry_name: &str,
     declared_size: u64,
-    compressed: u64,
+    fallback_compressed: u64,
     max_entry_bytes: u64,
     budget: &mut DecompressionBudget,
+    stream_counter: Option<&AtomicU64>,
 ) -> Result<Vec<u8>, EpubError> {
-    budget.charge_compressed(compressed);
+    if stream_counter.is_none() {
+        budget.charge_compressed(fallback_compressed);
+    }
+    let mut prev_stream_bytes = stream_counter
+        .map(|c| c.load(Ordering::Relaxed))
+        .unwrap_or(0);
+    let mut entry_compressed: u64 = if stream_counter.is_some() {
+        0
+    } else {
+        fallback_compressed
+    };
+
     let mut out = Vec::with_capacity(declared_size.min(max_entry_bytes).min(64 * 1024) as usize);
     let mut entry_read: u64 = 0;
     let mut buf = [0u8; 64 * 1024];
 
     loop {
         match reader.read(&mut buf) {
-            Ok(0) => break,
+            Ok(0) => {
+                if let Some(counter) = stream_counter {
+                    let delta = counter
+                        .load(Ordering::Relaxed)
+                        .saturating_sub(prev_stream_bytes);
+                    budget.charge_compressed(delta);
+                }
+                break;
+            }
             Ok(n) => {
+                if let Some(counter) = stream_counter {
+                    let now = counter.load(Ordering::Relaxed);
+                    let delta = now.saturating_sub(prev_stream_bytes);
+                    prev_stream_bytes = now;
+                    entry_compressed = entry_compressed.saturating_add(delta);
+                    budget.charge_compressed(delta);
+                }
                 entry_read = entry_read.checked_add(n as u64).ok_or_else(|| {
                     EpubError::Security(format!(
                         "Member '{}' decompressed size overflows u64",
@@ -122,13 +199,13 @@ fn read_bounded_stream<R: Read>(
                 }
                 budget.charge(n as u64)?;
                 if entry_read > MAX_ZERO_COMPRESSED_ENTRY_BYTES {
-                    if compressed == 0 {
+                    if entry_compressed == 0 {
                         return Err(EpubError::Security(format!(
                             "Member '{}' exceeds {} byte limit with zero compressed size",
                             entry_name, MAX_ZERO_COMPRESSED_ENTRY_BYTES
                         )));
                     }
-                    let ratio = (entry_read as f64) / (compressed as f64);
+                    let ratio = (entry_read as f64) / (entry_compressed as f64);
                     if ratio > MAX_COMPRESSION_RATIO {
                         return Err(EpubError::Security(format!(
                             "Member '{}' actual compression ratio {:.1}:1 exceeds limit",
@@ -171,7 +248,16 @@ pub fn read_entry_string<R: Read + ?Sized>(
     max_entry_bytes: u64,
     budget: &mut DecompressionBudget,
 ) -> Result<String, EpubError> {
-    let bytes = read_entry_bytes(entry, max_entry_bytes, budget)?;
+    read_entry_string_counted(entry, max_entry_bytes, budget, None)
+}
+
+pub(crate) fn read_entry_string_counted<R: Read + ?Sized>(
+    entry: &mut zip::read::ZipFile<'_, R>,
+    max_entry_bytes: u64,
+    budget: &mut DecompressionBudget,
+    stream_counter: Option<&AtomicU64>,
+) -> Result<String, EpubError> {
+    let bytes = read_entry_bytes_counted(entry, max_entry_bytes, budget, stream_counter)?;
     String::from_utf8(bytes)
         .map_err(|e| EpubError::Invalid(format!("Invalid UTF-8 in EPUB entry: {}", e)))
 }
@@ -184,7 +270,17 @@ pub fn read_entry_string_lossy_fallback<R: Read + ?Sized>(
     budget: &mut DecompressionBudget,
     chapter_path: &str,
 ) -> Result<String, EpubError> {
-    let bytes = read_entry_bytes(entry, max_entry_bytes, budget)?;
+    read_entry_string_lossy_fallback_counted(entry, max_entry_bytes, budget, chapter_path, None)
+}
+
+pub(crate) fn read_entry_string_lossy_fallback_counted<R: Read + ?Sized>(
+    entry: &mut zip::read::ZipFile<'_, R>,
+    max_entry_bytes: u64,
+    budget: &mut DecompressionBudget,
+    chapter_path: &str,
+    stream_counter: Option<&AtomicU64>,
+) -> Result<String, EpubError> {
+    let bytes = read_entry_bytes_counted(entry, max_entry_bytes, budget, stream_counter)?;
     match String::from_utf8(bytes) {
         Ok(s) => Ok(s),
         Err(e) => {
@@ -399,10 +495,19 @@ pub fn find_opf_path_with_budget<R: Read + std::io::Seek>(
     archive: &mut ZipArchive<R>,
     budget: &mut DecompressionBudget,
 ) -> Result<String, EpubError> {
+    find_opf_path_with_budget_counted(archive, budget, None)
+}
+
+pub(crate) fn find_opf_path_with_budget_counted<R: Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
+    budget: &mut DecompressionBudget,
+    stream_counter: Option<&AtomicU64>,
+) -> Result<String, EpubError> {
     let mut entry = open_zip_entry(archive, "META-INF/container.xml")
         .map_err(|_| EpubError::Invalid("META-INF/container.xml not found".to_string()))?;
 
-    let content = read_entry_string(&mut entry, MAX_METADATA_BYTES, budget)?;
+    let content =
+        read_entry_string_counted(&mut entry, MAX_METADATA_BYTES, budget, stream_counter)?;
 
     let mut xml_reader = XmlReader::from_str(&content);
     let mut buf = Vec::new();
@@ -438,6 +543,44 @@ pub fn find_opf_path<R: Read + std::io::Seek>(
 ) -> Result<String, EpubError> {
     let mut budget = DecompressionBudget::new(MAX_EPUB_UNCOMPRESSED_TOTAL);
     find_opf_path_with_budget(archive, &mut budget)
+}
+
+/// Patches the `compressed_size` (u32 LE) in every Local File Header (`PK\x03\x04`) and
+/// Central Directory File Header (`PK\x01\x02`) whose entry name matches `target_name`.
+#[cfg(test)]
+pub(crate) fn spoof_zip_compressed_size(
+    zip_bytes: &mut [u8],
+    target_name: &str,
+    spoofed_compressed: u32,
+) {
+    let name_bytes = target_name.as_bytes();
+    let spoof_le = spoofed_compressed.to_le_bytes();
+    let mut patched_lfh = 0usize;
+    let mut patched_cd = 0usize;
+
+    for i in 0..zip_bytes.len().saturating_sub(30) {
+        if &zip_bytes[i..i + 4] == b"PK\x03\x04" {
+            let name_len = u16::from_le_bytes([zip_bytes[i + 26], zip_bytes[i + 27]]) as usize;
+            let start = i + 30;
+            if start + name_len <= zip_bytes.len()
+                && &zip_bytes[start..start + name_len] == name_bytes
+            {
+                zip_bytes[i + 18..i + 22].copy_from_slice(&spoof_le);
+                patched_lfh += 1;
+            }
+        } else if i + 46 <= zip_bytes.len() && &zip_bytes[i..i + 4] == b"PK\x01\x02" {
+            let name_len = u16::from_le_bytes([zip_bytes[i + 28], zip_bytes[i + 29]]) as usize;
+            let start = i + 46;
+            if start + name_len <= zip_bytes.len()
+                && &zip_bytes[start..start + name_len] == name_bytes
+            {
+                zip_bytes[i + 20..i + 24].copy_from_slice(&spoof_le);
+                patched_cd += 1;
+            }
+        }
+    }
+    assert_eq!(patched_lfh, 1, "Expected 1 LFH match for {target_name}");
+    assert_eq!(patched_cd, 1, "Expected 1 CD match for {target_name}");
 }
 
 #[cfg(test)]
@@ -497,6 +640,7 @@ mod tests {
             0,
             MAX_CHAPTER_XHTML_BYTES,
             &mut budget,
+            None,
         )
         .expect("<= 1 MiB entry with zero compressed size must be allowed");
         assert_eq!(ok.len(), small.len());
@@ -512,6 +656,7 @@ mod tests {
             0,
             MAX_CHAPTER_XHTML_BYTES,
             &mut budget2,
+            None,
         )
         .expect_err("> 1 MiB entry with zero compressed size must be rejected");
         match err {
@@ -539,6 +684,7 @@ mod tests {
             100,
             MAX_CHAPTER_XHTML_BYTES,
             &mut budget,
+            None,
         )
         .expect_err("128 KiB entry with 100-byte compressed size (>100:1) must be rejected");
         assert!(matches!(
@@ -607,5 +753,111 @@ mod tests {
                 "ZipEntryIndex mismatch for {query:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_counted_zip_archive_rejects_spoofed_compressed_size_deflate_bomb() {
+        let payload = vec![b'A'; 256 * 1024];
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut buf);
+            let opts =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            zip.start_file("OEBPS/bomb.xhtml", opts).unwrap();
+            zip.write_all(&payload).unwrap();
+            zip.finish().unwrap();
+        }
+        let mut zip_bytes = buf.into_inner();
+        let spoofed_compressed: u32 = 50_000_000;
+        spoof_zip_compressed_size(&mut zip_bytes, "OEBPS/bomb.xhtml", spoofed_compressed);
+
+        let (mut archive, stream_counter) =
+            open_counted_zip_archive(Cursor::new(zip_bytes)).unwrap();
+        let mut entry = archive.by_index(0).unwrap();
+        assert_eq!(entry.compressed_size(), u64::from(spoofed_compressed));
+
+        let mut budget = DecompressionBudget::new(MAX_EPUB_UNCOMPRESSED_TOTAL);
+        let err = read_entry_bytes_counted(
+            &mut entry,
+            MAX_CHAPTER_XHTML_BYTES,
+            &mut budget,
+            Some(&stream_counter),
+        )
+        .expect_err(
+            "Counted ZIP read must reject deflate bomb despite spoofed header compressed_size",
+        );
+        assert!(
+            matches!(err, EpubError::Security(ref msg) if msg.contains("actual compression ratio")),
+            "Expected actual compression ratio Security error, got {:?}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_counted_zip_archive_catches_sub_threshold_spoofed_header_and_meters_stored_stream() {
+        // 1. A 256 KiB deflated bomb (~250 compressed bytes) with header compressed_size spoofed
+        //    to 3,000 bytes yields a header ratio of 87.4:1 (<= 100:1 MAX_COMPRESSION_RATIO),
+        //    which would bypass header-only checks. CountingReader meters actual compressed bytes
+        //    and rejects it.
+        let bomb_payload = vec![b'A'; 256 * 1024];
+        let mut bomb_buf = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut bomb_buf);
+            let opts =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            zip.start_file("OEBPS/sneaky.xhtml", opts).unwrap();
+            zip.write_all(&bomb_payload).unwrap();
+            zip.finish().unwrap();
+        }
+        let mut bomb_zip = bomb_buf.into_inner();
+        spoof_zip_compressed_size(&mut bomb_zip, "OEBPS/sneaky.xhtml", 3_000);
+
+        let (mut archive, stream_counter) =
+            open_counted_zip_archive(Cursor::new(bomb_zip)).unwrap();
+        let mut entry = archive.by_index(0).unwrap();
+        assert_eq!(entry.compressed_size(), 3_000);
+
+        let mut budget = DecompressionBudget::new(MAX_EPUB_UNCOMPRESSED_TOTAL);
+        let err = read_entry_bytes_counted(
+            &mut entry,
+            MAX_CHAPTER_XHTML_BYTES,
+            &mut budget,
+            Some(&stream_counter),
+        )
+        .expect_err("CountingReader must reject bomb even when spoofed header ratio is < 100:1");
+        assert!(
+            matches!(err, EpubError::Security(ref msg) if msg.contains("actual compression ratio")),
+            "Expected actual compression ratio Security error, got {:?}",
+            err
+        );
+
+        // 2. Valid Stored entry > 64 KiB meters exact compressed stream bytes into budget
+        let stored_payload = vec![b'S'; 128 * 1024];
+        let mut stored_buf = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut stored_buf);
+            let opts =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            zip.start_file("OEBPS/image.bin", opts).unwrap();
+            zip.write_all(&stored_payload).unwrap();
+            zip.finish().unwrap();
+        }
+        let (mut stored_archive, stored_counter) =
+            open_counted_zip_archive(Cursor::new(stored_buf.into_inner())).unwrap();
+        let mut stored_entry = stored_archive.by_index(0).unwrap();
+        let mut stored_budget = DecompressionBudget::new(MAX_EPUB_UNCOMPRESSED_TOTAL);
+        let read_back = read_entry_bytes_counted(
+            &mut stored_entry,
+            MAX_CHAPTER_XHTML_BYTES,
+            &mut stored_budget,
+            Some(&stored_counter),
+        )
+        .expect("Valid Stored entry > 64 KiB must succeed under CountingReader");
+        assert_eq!(read_back.len(), stored_payload.len());
+        assert_eq!(stored_budget.total_compressed, stored_payload.len() as u64);
+        assert_eq!(
+            stored_budget.total_decompressed,
+            stored_payload.len() as u64
+        );
     }
 }

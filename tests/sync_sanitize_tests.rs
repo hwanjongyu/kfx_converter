@@ -354,3 +354,57 @@ fn test_delete_book_file_safe_removes_readonly_kfx_and_sdr_files() {
         "Companion .sdr directory with read-only files must be deleted"
     );
 }
+
+#[test]
+fn test_sync_to_device_preserves_hash_and_percent_titles_and_rejects_symlink_leaf() {
+    let temp = common::temp_dir();
+    let device_root = temp.path().join("kindle");
+    let docs_dir = device_root.join("documents");
+    fs::create_dir_all(&docs_dir).unwrap();
+
+    let src_dir = temp.path().join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    let kfx_src = src_dir.join("Book #1 100% Edition.kfx");
+    fs::write(&kfx_src, b"KFX_HASH_PCT").unwrap();
+
+    let fake_jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+    let synced = KindleSync::sync_to_device(
+        &device_root,
+        &kfx_src,
+        "Book #1 100% Edition",
+        "B00HASH100",
+        None,
+        Some("EBOK"),
+        Some("en"),
+        Some(&fake_jpeg),
+        Some(b"SQLite format 3\0KLL"),
+    )
+    .expect("sync_to_device must preserve # and % characters in local KFX/SDR names");
+
+    assert_eq!(synced, docs_dir.join("Book #1 100% Edition.kfx"));
+    assert!(synced.is_file());
+    let sdr_dir = docs_dir.join("Book #1 100% Edition.sdr");
+    assert!(sdr_dir.is_dir());
+    assert!(sdr_dir.join("cover.jpg").is_file());
+    assert!(sdr_dir.join("LanguageLayer.en.B00HASH100.kll").is_file());
+    assert!(
+        device_root
+            .join("system")
+            .join("thumbnails")
+            .join("thumbnail_B00HASH100_EBOK_portrait.jpg")
+            .is_file()
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let victim = temp.path().join("leaf_victim.txt");
+        fs::write(&victim, b"KEEP_VICTIM").unwrap();
+        let leaf_link = docs_dir.join("leaf_link.kfx");
+        symlink(&victim, &leaf_link).unwrap();
+
+        let err = KindleSync::write_bytes(&leaf_link, b"OVERWRITE").unwrap_err();
+        assert!(matches!(err, SyncError::SecurityViolation(_)));
+        assert_eq!(fs::read(&victim).unwrap(), b"KEEP_VICTIM");
+    }
+}

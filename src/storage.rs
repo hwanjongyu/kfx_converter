@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -24,10 +25,214 @@ pub(crate) fn is_gio_uri(path: &Path) -> bool {
     s.starts_with("mtp://") || s.starts_with("gio://")
 }
 
+/// Pure component-anchored check verifying whether `path` resides under a live Linux GVFS
+/// MTP mount (`/run/user/<uid>/gvfs/mtp:<mount>` or `$XDG_RUNTIME_DIR/gvfs/mtp:<mount>`).
+pub(crate) fn is_gvfs_mtp_path_with(
+    path: &Path,
+    uid: u32,
+    xdg_runtime_dir: Option<&std::ffi::OsStr>,
+) -> bool {
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return false;
+    }
+
+    let mut bases = Vec::with_capacity(2);
+    if let Some(rt) = xdg_runtime_dir.filter(|v| !v.is_empty()) {
+        let rt_path = Path::new(rt);
+        if rt_path.is_absolute()
+            && !rt_path
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+        {
+            bases.push(rt_path.join("gvfs"));
+        }
+    }
+    let run_user_gvfs = PathBuf::from(format!("/run/user/{uid}/gvfs"));
+    if !bases.iter().any(|b| b == &run_user_gvfs) {
+        bases.push(run_user_gvfs);
+    }
+
+    bases.into_iter().any(|gvfs_base| {
+        let Ok(rel) = path.strip_prefix(&gvfs_base) else {
+            return false;
+        };
+        let Some(Component::Normal(mount)) = rel.components().next() else {
+            return false;
+        };
+        let mount_str = mount.to_string_lossy();
+        mount_str.starts_with("mtp:") && mount_str.len() > "mtp:".len()
+    })
+}
+
+fn is_gvfs_mtp_path(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: `libc::geteuid` has no side effects and takes no pointer arguments.
+        let uid = unsafe { libc::geteuid() } as u32;
+        let xdg = std::env::var_os("XDG_RUNTIME_DIR");
+        is_gvfs_mtp_path_with(path, uid, xdg.as_deref())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 /// Returns `true` when `path` targets a GVFS/MTP virtual filesystem mount or URI.
 #[allow(dead_code)]
 pub(crate) fn is_mtp_path(path: &Path) -> bool {
-    is_gio_uri(path) || path.to_string_lossy().contains("/gvfs/mtp:")
+    is_gio_uri(path) || is_gvfs_mtp_path(path)
+}
+
+/// Percent-encodes a single validated path segment for `mtp://` / `gio://` URIs.
+pub(crate) fn encode_gio_uri_segment(segment: &str) -> io::Result<String> {
+    if segment.is_empty()
+        || segment == "."
+        || segment == ".."
+        || segment.contains('/')
+        || segment.contains('\\')
+        || segment.contains('\0')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Invalid GIO URI segment {:?}", segment),
+        ));
+    }
+
+    let mut out = String::with_capacity(segment.len());
+    for &b in segment.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    Ok(out)
+}
+
+/// Validates a raw (possibly already percent-encoded) GIO URI segment against traversal/separators.
+pub(crate) fn validate_gio_uri_segment_raw(seg: &str) -> io::Result<()> {
+    if seg.is_empty() || seg == "." || seg == ".." {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Invalid GIO URI segment {:?}", seg),
+        ));
+    }
+    let decoded = crate::util::decode_percent(seg);
+    if decoded.is_empty()
+        || decoded == "."
+        || decoded == ".."
+        || decoded.contains('/')
+        || decoded.contains('\\')
+        || decoded.contains('\0')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("Unsafe GIO URI segment {:?}", seg),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a `mtp://` or `gio://` URI prefix, authority, and all path segments.
+pub(crate) fn validate_gio_uri_prefix(uri: &str, require_path_segments: bool) -> io::Result<()> {
+    if uri
+        .chars()
+        .any(|c| c == '\0' || c.is_control() || matches!(c, '?' | '#' | '\\'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Forbidden character in GIO URI {:?}", uri),
+        ));
+    }
+    let rest = uri
+        .strip_prefix("mtp://")
+        .or_else(|| uri.strip_prefix("gio://"))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Unsupported GIO URI scheme {:?}", uri),
+            )
+        })?;
+    let (authority, path_opt) = match rest.split_once('/') {
+        Some((auth, path)) => (auth, Some(path)),
+        None => (rest, None),
+    };
+    if authority.is_empty() || authority == "." || authority == ".." {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Invalid GIO URI authority in {:?}", uri),
+        ));
+    }
+    let decoded_auth = crate::util::decode_percent(authority);
+    if decoded_auth.is_empty()
+        || decoded_auth == "."
+        || decoded_auth == ".."
+        || decoded_auth.contains('/')
+        || decoded_auth.contains('\\')
+        || decoded_auth.contains('\0')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("Unsafe GIO URI authority in {:?}", uri),
+        ));
+    }
+    match path_opt {
+        Some(path_part) => {
+            for seg in path_part.split('/') {
+                validate_gio_uri_segment_raw(seg)?;
+            }
+        }
+        None if require_path_segments => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("GIO URI missing path segments: {:?}", uri),
+            ));
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+/// Joins a single validated path segment onto either a local filesystem `Path`
+/// or a `mtp://` / `gio://` URI (percent-encoding the segment for GIO).
+pub(crate) fn join_path_or_gio_uri(base: &Path, segment: &str) -> io::Result<PathBuf> {
+    if is_gio_uri(base) {
+        let base_str = base.to_str().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("GIO URI {:?} is not valid UTF-8", base),
+            )
+        })?;
+        let base_trimmed = base_str.strip_suffix('/').unwrap_or(base_str);
+        validate_gio_uri_prefix(base_trimmed, false)?;
+        let encoded = encode_gio_uri_segment(segment)?;
+        Ok(PathBuf::from(format!("{base_trimmed}/{encoded}")))
+    } else {
+        if segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || segment.contains('/')
+            || segment.contains('\\')
+            || segment.contains('\0')
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Invalid path segment {:?}", segment),
+            ));
+        }
+        Ok(base.join(segment))
+    }
+}
+
+/// Folds multiple single segments through [`join_path_or_gio_uri`].
+pub(crate) fn join_path_or_gio_uri_segments(base: &Path, segments: &[&str]) -> io::Result<PathBuf> {
+    let mut cur = base.to_path_buf();
+    for seg in segments {
+        cur = join_path_or_gio_uri(&cur, seg)?;
+    }
+    Ok(cur)
 }
 
 const MAX_COMMAND_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
@@ -491,11 +696,98 @@ pub(crate) fn ensure_non_symlink_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Sets the read-only attribute on an existing non-symlink file without following symlinks.
+#[cfg(windows)]
+const INVALID_HANDLE_VALUE: *mut core::ffi::c_void = -1isize as *mut core::ffi::c_void;
+#[cfg(windows)]
+const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+#[cfg(windows)]
+const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+#[cfg(windows)]
+const FILE_SHARE_READ: u32 = 0x0001;
+#[cfg(windows)]
+const FILE_SHARE_WRITE: u32 = 0x0002;
+#[cfg(windows)]
+const FILE_SHARE_DELETE: u32 = 0x0004;
+#[cfg(windows)]
+const OPEN_EXISTING: u32 = 3;
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_READONLY: u32 = 0x0001;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_NORMAL: u32 = 0x0080;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+#[cfg(windows)]
+const FILE_BASIC_INFO_CLASS: i32 = 0;
+
+#[cfg(windows)]
+#[repr(C)]
+struct FileBasicInfo {
+    creation_time: i64,
+    last_access_time: i64,
+    last_write_time: i64,
+    change_time: i64,
+    file_attributes: u32,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+// SAFETY: Declarations match the Windows kernel32 ABI signatures for opening reparse-safe
+// handles and querying/updating `FileBasicInfo` attributes.
+unsafe extern "system" {
+    fn CreateFileW(
+        lpFileName: *const u16,
+        dwDesiredAccess: u32,
+        dwShareMode: u32,
+        lpSecurityAttributes: *const core::ffi::c_void,
+        dwCreationDisposition: u32,
+        dwFlagsAndAttributes: u32,
+        hTemplateFile: *mut core::ffi::c_void,
+    ) -> *mut core::ffi::c_void;
+    fn GetFileInformationByHandleEx(
+        hFile: *mut core::ffi::c_void,
+        FileInformationClass: i32,
+        lpFileInformation: *mut core::ffi::c_void,
+        dwBufferSize: u32,
+    ) -> i32;
+    fn SetFileInformationByHandle(
+        hFile: *mut core::ffi::c_void,
+        FileInformationClass: i32,
+        lpFileInformation: *const core::ffi::c_void,
+        dwBufferSize: u32,
+    ) -> i32;
+    fn CloseHandle(hObject: *mut core::ffi::c_void) -> i32;
+}
+
+#[cfg(windows)]
+struct WinHandleGuard(*mut core::ffi::c_void);
+
+#[cfg(windows)]
+impl Drop for WinHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            // SAFETY: `self.0` is an open kernel32 handle owned exclusively by this guard.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Sets the read-only attribute on an existing non-symlink file or directory without following
+/// symlinks/reparse points.
 /// On Unix, uses `O_NOFOLLOW` + fd-based `set_permissions` (`fchmod`) to close the path TOCTOU window,
 /// modifying only the owner write bit (`0o200`) when clearing read-only so VFAT (`fmask=0022`) succeeds.
+/// On Windows, opens a handle with `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS`
+/// and updates `FileBasicInfo` directly on the open handle.
 #[allow(dead_code)]
-#[cfg_attr(not(unix), allow(clippy::permissions_set_readonly_false))]
+#[cfg_attr(
+    all(not(unix), not(windows)),
+    allow(clippy::permissions_set_readonly_false)
+)]
 pub(crate) fn set_readonly_non_symlink(path: &Path, readonly: bool) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -534,7 +826,98 @@ pub(crate) fn set_readonly_non_symlink(path: &Path, readonly: bool) -> io::Resul
         Ok(())
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        if path.as_os_str().encode_wide().any(|u| u == 0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Path contains interior NUL: {:?}", path),
+            ));
+        }
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: `wide` is a valid NUL-terminated UTF-16 path buffer; null pointers are valid
+        // for optional `lpSecurityAttributes` and `hTemplateFile`.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let _handle_guard = WinHandleGuard(handle);
+
+        let mut info = FileBasicInfo {
+            creation_time: 0,
+            last_access_time: 0,
+            last_write_time: 0,
+            change_time: 0,
+            file_attributes: 0,
+        };
+        // SAFETY: `_handle_guard` owns a valid open handle and `info` is an initialized
+        // `FileBasicInfo` buffer of exact size `size_of::<FileBasicInfo>()`.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FILE_BASIC_INFO_CLASS,
+                (&mut info as *mut FileBasicInfo).cast::<core::ffi::c_void>(),
+                std::mem::size_of::<FileBasicInfo>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("Refusing symlink/reparse point path: {:?}", path),
+            ));
+        }
+        let is_ro = (info.file_attributes & FILE_ATTRIBUTE_READONLY) != 0;
+        if is_ro == readonly {
+            return Ok(());
+        }
+        let next_attrs = if readonly {
+            info.file_attributes | FILE_ATTRIBUTE_READONLY
+        } else {
+            let cleared = info.file_attributes & !FILE_ATTRIBUTE_READONLY;
+            if cleared == 0 {
+                FILE_ATTRIBUTE_NORMAL
+            } else {
+                cleared
+            }
+        };
+        let next_info = FileBasicInfo {
+            creation_time: 0,
+            last_access_time: 0,
+            last_write_time: 0,
+            change_time: 0,
+            file_attributes: next_attrs,
+        };
+        // SAFETY: `_handle_guard` owns an open handle with `FILE_WRITE_ATTRIBUTES` and
+        // `next_info` is a valid `FileBasicInfo` of exact size `size_of::<FileBasicInfo>()`.
+        let set_ok = unsafe {
+            SetFileInformationByHandle(
+                handle,
+                FILE_BASIC_INFO_CLASS,
+                (&next_info as *const FileBasicInfo).cast::<core::ffi::c_void>(),
+                std::mem::size_of::<FileBasicInfo>() as u32,
+            )
+        };
+        if set_ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    #[cfg(all(not(unix), not(windows)))]
     {
         let meta = std::fs::symlink_metadata(path)?;
         if meta.file_type().is_symlink() {
@@ -598,14 +981,500 @@ pub(crate) fn prepare_writable_non_symlink(path: &Path) -> io::Result<()> {
 #[allow(dead_code)]
 pub(crate) fn ensure_dir_exists_safe(dir: &Path) -> io::Result<()> {
     if is_gio_uri(dir) {
+        let dir_str = dir.to_str().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("GIO URI {:?} is not valid UTF-8", dir),
+            )
+        })?;
+        validate_gio_uri_prefix(dir_str, true)?;
         return run_gio_mkdir_with_timeout(dir, Duration::from_secs(15));
     }
     match ensure_non_symlink_dir(dir) {
         Ok(()) => Ok(()),
-        Err(err) if is_mtp_path(dir) && err.kind() != io::ErrorKind::PermissionDenied => {
+        Err(err)
+            if is_gvfs_mtp_path(dir)
+                && !matches!(
+                    err.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::AlreadyExists
+                ) =>
+        {
             run_gio_mkdir_with_timeout(dir, Duration::from_secs(15))
         }
         Err(err) => Err(err),
+    }
+}
+
+#[cfg(unix)]
+mod unix_fd {
+    use super::{is_chmod_unsupported, is_os_root_symlink};
+    use std::ffi::{CStr, CString};
+    use std::io;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::path::{Component, Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) struct UnlinkOnDrop<'a> {
+        pub(super) dir_fd: &'a OwnedFd,
+        pub(super) name: CString,
+        pub(super) armed: bool,
+    }
+
+    impl Drop for UnlinkOnDrop<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                // SAFETY: `self.dir_fd` is an open directory fd and `self.name` is a valid `CString`.
+                unsafe {
+                    libc::unlinkat(self.dir_fd.as_raw_fd(), self.name.as_ptr(), 0);
+                }
+            }
+        }
+    }
+
+    pub(super) fn open_dir_at(
+        base_fd: RawFd,
+        c_name: &CStr,
+        follow_symlink: bool,
+    ) -> io::Result<OwnedFd> {
+        let mut flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+        if !follow_symlink {
+            flags |= libc::O_NOFOLLOW;
+        }
+        // SAFETY: `base_fd` is `AT_FDCWD` or an open dir fd, and `c_name` is NUL-terminated.
+        let fd = unsafe { libc::openat(base_fd, c_name.as_ptr(), flags) };
+        if fd < 0 {
+            let err = io::Error::last_os_error();
+            return Err(match err.raw_os_error() {
+                Some(libc::ELOOP) => io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("Refusing symlink directory component: {:?}", c_name),
+                ),
+                Some(libc::ENOTDIR) => {
+                    // On Linux, `openat(..., O_DIRECTORY | O_NOFOLLOW)` on a symlink may return
+                    // `ENOTDIR` instead of `ELOOP`; disambiguate via `fstatat(AT_SYMLINK_NOFOLLOW)`.
+                    if let Ok(Some(st)) = fstatat_nofollow(base_fd, c_name)
+                        && (st.st_mode & libc::S_IFMT) == libc::S_IFLNK
+                    {
+                        io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!("Refusing symlink directory component: {:?}", c_name),
+                        )
+                    } else {
+                        io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            format!("Ancestor path is not a directory: {:?}", c_name),
+                        )
+                    }
+                }
+                _ => err,
+            });
+        }
+        // SAFETY: `fd` was just opened by `openat` and is exclusively owned here.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        if follow_symlink {
+            // SAFETY: `libc::stat` is a C POD struct valid when zero-initialized.
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: `owned.as_raw_fd()` is valid and `st` is writable.
+            if unsafe { libc::fstat(owned.as_raw_fd(), &mut st) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("OS root symlink target is not a directory: {:?}", c_name),
+                ));
+            }
+        }
+        Ok(owned)
+    }
+
+    pub(super) fn open_non_symlink_dir_fd(parent: &Path) -> io::Result<OwnedFd> {
+        let effective = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        let (mut cur_fd, mut cur_path) = if effective.is_absolute() {
+            (
+                open_dir_at(libc::AT_FDCWD, c"/", false)?,
+                PathBuf::from("/"),
+            )
+        } else {
+            (open_dir_at(libc::AT_FDCWD, c".", false)?, PathBuf::new())
+        };
+
+        for comp in effective.components() {
+            match comp {
+                Component::RootDir | Component::CurDir => {}
+                Component::ParentDir => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("Refusing parent-dir traversal in path: {:?}", parent),
+                    ));
+                }
+                Component::Prefix(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("Unsupported path prefix in {:?}", parent),
+                    ));
+                }
+                Component::Normal(part) => {
+                    cur_path.push(part);
+                    let c_part = CString::new(part.as_bytes()).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "Path component contains NUL")
+                    })?;
+                    let follow = is_os_root_symlink(&cur_path);
+                    cur_fd = open_dir_at(cur_fd.as_raw_fd(), &c_part, follow)?;
+                }
+            }
+        }
+        Ok(cur_fd)
+    }
+
+    pub(super) fn fstatat_nofollow(
+        dir_fd: RawFd,
+        name_cstr: &CStr,
+    ) -> io::Result<Option<libc::stat>> {
+        // SAFETY: `libc::stat` is a C POD struct valid when zero-initialized.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `dir_fd` is an open directory fd, `name_cstr` is valid NUL-terminated `CStr`,
+        // and `st` is writable.
+        let rc = unsafe {
+            libc::fstatat(
+                dir_fd,
+                name_cstr.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc == 0 {
+            Ok(Some(st))
+        } else {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound {
+                Ok(None)
+            } else {
+                Err(err)
+            }
+        }
+    }
+
+    pub(super) fn clear_readonly_fd_at(
+        dir_fd: RawFd,
+        leaf_cstr: &CStr,
+        display_path: &Path,
+    ) -> io::Result<()> {
+        // SAFETY: `dir_fd` is an open directory fd and `leaf_cstr` is valid NUL-terminated `CStr`.
+        let fd = unsafe {
+            libc::openat(
+                dir_fd,
+                leaf_cstr.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound {
+                return Ok(());
+            }
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("Refusing symlink path: {:?}", display_path),
+                ));
+            }
+            if (err.kind() == io::ErrorKind::PermissionDenied || is_chmod_unsupported(&err))
+                && let Some(st) = fstatat_nofollow(dir_fd, leaf_cstr)?
+            {
+                let ftype = st.st_mode & libc::S_IFMT;
+                if ftype == libc::S_IFLNK {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("Refusing symlink path: {:?}", display_path),
+                    ));
+                }
+                if ftype == libc::S_IFREG {
+                    return Ok(());
+                }
+            }
+            if err.kind() != io::ErrorKind::PermissionDenied && !is_chmod_unsupported(&err) {
+                return Err(err);
+            }
+            return Ok(());
+        }
+        // SAFETY: `fd` was just opened by `openat` and is exclusively owned here.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: `libc::stat` is a C POD struct valid when zero-initialized.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `owned.as_raw_fd()` is valid and `st` is writable.
+        if unsafe { libc::fstat(owned.as_raw_fd(), &mut st) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let ftype = st.st_mode & libc::S_IFMT;
+        if ftype == libc::S_IFLNK {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("Refusing symlink path: {:?}", display_path),
+            ));
+        }
+        if ftype != libc::S_IFREG {
+            return Ok(());
+        }
+        let mode = st.st_mode & (0o7777 as libc::mode_t);
+        let next_mode = mode | (0o200 as libc::mode_t);
+        if next_mode != mode {
+            // SAFETY: `owned.as_raw_fd()` is an open regular file descriptor.
+            if unsafe { libc::fchmod(owned.as_raw_fd(), next_mode) } != 0 {
+                let err = io::Error::last_os_error();
+                if !(err.kind() == io::ErrorKind::PermissionDenied || is_chmod_unsupported(&err)) {
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn clear_dir_readonly_fd(dir_fd: &OwnedFd) {
+        // SAFETY: `libc::stat` is a C POD struct valid when zero-initialized.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `dir_fd.as_raw_fd()` is an open directory fd and `st` is writable.
+        if unsafe { libc::fstat(dir_fd.as_raw_fd(), &mut st) } != 0 {
+            return;
+        }
+        let mode = st.st_mode & (0o7777 as libc::mode_t);
+        let next_mode = mode | (0o200 as libc::mode_t);
+        if next_mode != mode {
+            // SAFETY: `dir_fd.as_raw_fd()` is an open directory fd.
+            let _ = unsafe { libc::fchmod(dir_fd.as_raw_fd(), next_mode) };
+        }
+    }
+
+    pub(super) fn unlinkat_checked(dir_fd: RawFd, name_cstr: &CStr, flags: i32) -> io::Result<()> {
+        // SAFETY: `dir_fd` is an open directory fd and `name_cstr` is a valid `CStr`.
+        if unsafe { libc::unlinkat(dir_fd, name_cstr.as_ptr(), flags) } == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound {
+            Ok(())
+        } else {
+            Err(err)
+        }
+    }
+
+    pub(super) fn open_unique_staging_file<'a>(
+        parent_fd: &'a OwnedFd,
+    ) -> io::Result<(std::fs::File, UnlinkOnDrop<'a>)> {
+        let pid = std::process::id();
+        for _ in 0..128 {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_name = format!(".kfx_tmp.{pid}.{seq}.part");
+            let tmp_cstr = CString::new(tmp_name).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "Invalid staging file name")
+            })?;
+            // SAFETY: `parent_fd` is an open directory fd and `tmp_cstr` is NUL-terminated.
+            let fd = unsafe {
+                libc::openat(
+                    parent_fd.as_raw_fd(),
+                    tmp_cstr.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    0o600 as libc::mode_t,
+                )
+            };
+            if fd < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::AlreadyExists {
+                    continue;
+                }
+                return Err(err);
+            }
+            // SAFETY: `fd` was just returned by `openat` and is exclusively owned here.
+            let file = unsafe { std::fs::File::from_raw_fd(fd) };
+            let guard = UnlinkOnDrop {
+                dir_fd: parent_fd,
+                name: tmp_cstr,
+                armed: true,
+            };
+            return Ok((file, guard));
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "Failed to allocate unique staging file",
+        ))
+    }
+
+    pub(super) fn validate_leaf_cstr(dst: &Path) -> io::Result<CString> {
+        let leaf = dst.file_name().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Destination path {:?} has no file name", dst),
+            )
+        })?;
+        let bytes = leaf.as_bytes();
+        if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Invalid destination file name in {:?}", dst),
+            ));
+        }
+        CString::new(bytes).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Destination file name contains NUL: {:?}", dst),
+            )
+        })
+    }
+
+    pub(super) fn remove_dir_fd_recursive(
+        dir_fd: OwnedFd,
+        dir_path: &Path,
+        max_depth: usize,
+    ) -> io::Result<()> {
+        clear_dir_readonly_fd(&dir_fd);
+        let entries = match std::fs::read_dir(dir_path) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+
+        for entry_res in entries {
+            let entry = entry_res?;
+            let entry_name = entry.file_name();
+            let entry_path = entry.path();
+            let name_cstr = CString::new(entry_name.as_bytes()).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Directory entry contains NUL: {:?}", entry_path),
+                )
+            })?;
+
+            let Some(st) = fstatat_nofollow(dir_fd.as_raw_fd(), &name_cstr)? else {
+                continue;
+            };
+            let ftype = st.st_mode & libc::S_IFMT;
+            if ftype == libc::S_IFLNK {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("Refusing symlink inside directory: {:?}", entry_path),
+                ));
+            } else if ftype == libc::S_IFDIR {
+                if max_depth == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Maximum directory recursion depth exceeded",
+                    ));
+                }
+                let sub_fd = open_dir_at(dir_fd.as_raw_fd(), &name_cstr, false)?;
+                remove_dir_fd_recursive(sub_fd, &entry_path, max_depth - 1)?;
+                unlinkat_checked(dir_fd.as_raw_fd(), &name_cstr, libc::AT_REMOVEDIR)?;
+            } else if ftype == libc::S_IFREG {
+                clear_readonly_fd_at(dir_fd.as_raw_fd(), &name_cstr, &entry_path)?;
+                unlinkat_checked(dir_fd.as_raw_fd(), &name_cstr, 0)?;
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Refusing non-regular entry inside directory: {:?}",
+                        entry_path
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Atomically writes staged content produced by `write_fn` to a local non-symlink destination `dst`.
+/// On Unix, pins the parent directory with `open_non_symlink_dir_fd` and uses `openat`, `O_NOFOLLOW`,
+/// `fstatat`, and `renameat` to close ancestor and leaf TOCTOU windows.
+///
+/// Deliberately omits per-file fsync/fdatasync for USB mass-storage Kindle gadget compatibility.
+pub(crate) fn write_staged_local_safe<F>(dst: &Path, write_fn: F) -> io::Result<()>
+where
+    F: FnOnce(&mut std::fs::File) -> io::Result<()>,
+{
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+
+        let leaf_cstr = unix_fd::validate_leaf_cstr(dst)?;
+        let parent = match dst.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let parent_fd = unix_fd::open_non_symlink_dir_fd(parent)?;
+
+        if let Some(st) = unix_fd::fstatat_nofollow(parent_fd.as_raw_fd(), &leaf_cstr)? {
+            let ftype = st.st_mode & libc::S_IFMT;
+            if ftype == libc::S_IFLNK {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("Refusing symlink path: {:?}", dst),
+                ));
+            }
+            if ftype == libc::S_IFREG {
+                unix_fd::clear_readonly_fd_at(parent_fd.as_raw_fd(), &leaf_cstr, dst)?;
+            }
+        }
+
+        let (mut tmp_file, mut unlink_guard) = unix_fd::open_unique_staging_file(&parent_fd)?;
+        write_fn(&mut tmp_file)?;
+        tmp_file.flush()?;
+        drop(tmp_file);
+
+        if let Some(st) = unix_fd::fstatat_nofollow(parent_fd.as_raw_fd(), &leaf_cstr)?
+            && (st.st_mode & libc::S_IFMT) == libc::S_IFLNK
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("Refusing symlink path: {:?}", dst),
+            ));
+        }
+
+        // SAFETY: `parent_fd` is an open directory fd; `unlink_guard.name` and `leaf_cstr`
+        // are valid NUL-terminated `CStr`s within `parent_fd`.
+        if unsafe {
+            libc::renameat(
+                parent_fd.as_raw_fd(),
+                unlink_guard.name.as_ptr(),
+                parent_fd.as_raw_fd(),
+                leaf_cstr.as_ptr(),
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        unlink_guard.armed = false;
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        reject_symlink_path(dst)?;
+        let parent = match dst.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        reject_symlink_parent(parent)?;
+
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".kfx_tmp.")
+            .suffix(".part")
+            .tempfile_in(parent)?;
+        write_fn(tmp.as_file_mut())?;
+        tmp.as_file_mut().flush()?;
+
+        prepare_writable_non_symlink(dst)?;
+        reject_symlink_path(dst)?;
+        tmp.persist(dst).map_err(|e| e.error)?;
+        Ok(())
     }
 }
 
@@ -614,24 +1483,125 @@ pub(crate) fn ensure_dir_exists_safe(dir: &Path) -> io::Result<()> {
 /// Deliberately omits per-file fsync/fdatasync for USB mass-storage Kindle gadget compatibility.
 #[allow(dead_code)]
 pub(crate) fn write_bytes_local_safe(dst: &Path, data: &[u8]) -> io::Result<()> {
-    reject_symlink_path(dst)?;
-    let parent = match dst.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    reject_symlink_parent(parent)?;
+    write_staged_local_safe(dst, |f| f.write_all(data))
+}
 
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".kfx_tmp.")
-        .suffix(".part")
-        .tempfile_in(parent)?;
-    tmp.write_all(data)?;
-    tmp.flush()?;
+/// Recursively deletes a non-symlink directory tree up to `max_depth`, failing closed on any
+/// encountered symbolic link or non-regular/non-directory entry.
+pub(crate) fn remove_dir_all_non_symlink(dir: &Path, max_depth: usize) -> io::Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("Refusing symlink directory: {:?}", dir),
+                ));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Path is not a directory: {:?}", dir),
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    }
 
-    prepare_writable_non_symlink(dst)?;
-    reject_symlink_path(dst)?;
-    tmp.persist(dst).map_err(|e| e.error)?;
-    Ok(())
+    #[cfg(unix)]
+    {
+        let dir_fd = match unix_fd::open_non_symlink_dir_fd(dir) {
+            Ok(fd) => fd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        unix_fd::remove_dir_fd_recursive(dir_fd, dir, max_depth)?;
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("Refusing symlink directory: {:?}", dir),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
+        match std::fs::remove_dir(dir) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        match set_readonly_non_symlink(dir, false) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
+        let entries = match std::fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        for entry_res in entries {
+            let entry = entry_res?;
+            let entry_path = entry.path();
+            let meta = match std::fs::symlink_metadata(&entry_path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("Refusing symlink inside directory: {:?}", entry_path),
+                ));
+            }
+            if meta.file_type().is_dir() {
+                if max_depth == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Maximum directory recursion depth exceeded",
+                    ));
+                }
+                remove_dir_all_non_symlink(&entry_path, max_depth - 1)?;
+            } else if meta.file_type().is_file() {
+                prepare_writable_non_symlink(&entry_path)?;
+                match std::fs::remove_file(&entry_path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Refusing non-regular entry inside directory: {:?}",
+                        entry_path
+                    ),
+                ));
+            }
+        }
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("Refusing symlink directory: {:?}", dir),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
+        match std::fs::remove_dir(dir) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 /// Writes `data` to `dst`, using a bounded `gio copy` on MTP/GVFS paths (optionally acquiring
@@ -849,18 +1819,236 @@ mod tests {
 
     #[test]
     fn test_is_mtp_path_unified_schemes() {
-        assert!(is_mtp_path(Path::new(
-            "/run/user/1000/gvfs/mtp:host=Amazon_Kindle/Internal Storage/documents"
-        )));
-        assert!(!is_gio_uri(Path::new(
-            "/run/user/1000/gvfs/mtp:host=Amazon_Kindle/Internal Storage/documents"
-        )));
+        #[cfg(unix)]
+        {
+            // SAFETY: `libc::geteuid` has no side effects and takes no pointer arguments.
+            let uid = unsafe { libc::geteuid() };
+            let live_gvfs =
+                format!("/run/user/{uid}/gvfs/mtp:host=Amazon_Kindle/Internal Storage/documents");
+            assert!(is_mtp_path(Path::new(&live_gvfs)));
+            assert!(!is_gio_uri(Path::new(&live_gvfs)));
+        }
+
         assert!(is_mtp_path(Path::new("mtp://Amazon_Kindle/documents")));
         assert!(is_gio_uri(Path::new("mtp://Amazon_Kindle/documents")));
         assert!(is_mtp_path(Path::new("gio://mtp/kindle/documents")));
         assert!(is_gio_uri(Path::new("gio://mtp/kindle/documents")));
         assert!(!is_mtp_path(Path::new("/media/user/Kindle/documents")));
         assert!(!is_gio_uri(Path::new("/media/user/Kindle/documents")));
+        assert!(!is_mtp_path(Path::new(
+            "/tmp/evil/gvfs/mtp:host=Amazon_Kindle/documents"
+        )));
+        assert!(!is_mtp_path(Path::new("/tmp/fake/gvfs/mtp:Book")));
+    }
+
+    #[test]
+    fn test_is_gvfs_mtp_path_with_validation() {
+        use std::ffi::OsStr;
+
+        // Matching UID
+        assert!(is_gvfs_mtp_path_with(
+            Path::new("/run/user/1000/gvfs/mtp:host=Amazon_Kindle/Internal Storage/documents"),
+            1000,
+            None,
+        ));
+        // Mismatched UID
+        assert!(!is_gvfs_mtp_path_with(
+            Path::new("/run/user/1000/gvfs/mtp:host=Amazon_Kindle/Internal Storage/documents"),
+            1001,
+            None,
+        ));
+        // Valid XDG_RUNTIME_DIR
+        assert!(is_gvfs_mtp_path_with(
+            Path::new("/tmp/xdg-1001/gvfs/mtp:host=Kindle/documents"),
+            1001,
+            Some(OsStr::new("/tmp/xdg-1001")),
+        ));
+        // Empty, relative, or ..-containing XDG_RUNTIME_DIR must not match custom base
+        assert!(!is_gvfs_mtp_path_with(
+            Path::new("rel/gvfs/mtp:host=Kindle/documents"),
+            1000,
+            Some(OsStr::new("rel")),
+        ));
+        assert!(!is_gvfs_mtp_path_with(
+            Path::new("/tmp/a/../b/gvfs/mtp:host=Kindle/documents"),
+            1000,
+            Some(OsStr::new("/tmp/a/../b")),
+        ));
+        assert!(!is_gvfs_mtp_path_with(
+            Path::new("/gvfs/mtp:host=Kindle/documents"),
+            1000,
+            Some(OsStr::new("")),
+        ));
+        // ParentDir traversal rejection
+        assert!(!is_gvfs_mtp_path_with(
+            Path::new("/run/user/1000/gvfs/mtp:host=Kindle/../../../tmp/evil"),
+            1000,
+            None,
+        ));
+        // Bare `mtp:` without mount name must be rejected
+        assert!(!is_gvfs_mtp_path_with(
+            Path::new("/run/user/1000/gvfs/mtp:"),
+            1000,
+            None,
+        ));
+        // Arbitrary /gvfs/mtp: substring must be rejected
+        assert!(!is_gvfs_mtp_path_with(
+            Path::new("/tmp/fake/gvfs/mtp:host=Kindle/documents"),
+            1000,
+            Some(OsStr::new("/run/user/1000")),
+        ));
+    }
+
+    #[test]
+    fn test_ensure_dir_exists_safe_no_gio_fallback_on_collisions_or_local_paths() {
+        let temp = tempfile::tempdir().unwrap();
+
+        // 1. Regular file collision returns AlreadyExists without spawning gio mkdir
+        let file_collision = temp.path().join("not_a_dir");
+        std::fs::write(&file_collision, b"file").unwrap();
+        let err = ensure_dir_exists_safe(&file_collision).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+
+        // 2. Local path under non-directory ancestor returns AlreadyExists, never falls back to gio
+        let nested_under_file = file_collision.join("sub");
+        let err_nested = ensure_dir_exists_safe(&nested_under_file).unwrap_err();
+        assert_eq!(err_nested.kind(), io::ErrorKind::AlreadyExists);
+
+        // 3. GIO URI validation rejects unsafe URIs before spawning gio
+        assert_eq!(
+            ensure_dir_exists_safe(Path::new("mtp://Kindle"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(ensure_dir_exists_safe(Path::new("mtp://Kindle/documents/../evil")).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = temp.path().join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            let sym_dir = temp.path().join("sym_dir");
+            symlink(&outside, &sym_dir).unwrap();
+            let err_sym = ensure_dir_exists_safe(&sym_dir).unwrap_err();
+            assert_eq!(err_sym.kind(), io::ErrorKind::PermissionDenied);
+        }
+    }
+
+    #[test]
+    fn test_join_path_or_gio_uri_and_segments() {
+        // Local path joining
+        let local_base = Path::new("/mnt/kindle");
+        assert_eq!(
+            join_path_or_gio_uri_segments(local_base, &[".system", "thumbnails"]).unwrap(),
+            local_base.join(".system").join("thumbnails")
+        );
+        for bad_seg in ["", ".", "..", "a/b", "a\\b", "a\0b"] {
+            assert_eq!(
+                join_path_or_gio_uri(local_base, bad_seg)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+
+        // GIO URI joining percent-encodes #, ?, %, spaces, and non-ASCII
+        let mtp_base = Path::new("mtp://Amazon_Kindle");
+        let joined = join_path_or_gio_uri_segments(
+            mtp_base,
+            &["documents", "Book #1? 100% café.sdr", "cover.jpg"],
+        )
+        .unwrap();
+        assert_eq!(
+            joined,
+            PathBuf::from(
+                "mtp://Amazon_Kindle/documents/Book%20%231%3F%20100%25%20caf%C3%A9.sdr/cover.jpg"
+            )
+        );
+
+        let gio_base = Path::new("gio://mtp/Kindle/");
+        assert_eq!(
+            join_path_or_gio_uri(gio_base, "A & B #2.kfx").unwrap(),
+            PathBuf::from("gio://mtp/Kindle/A%20%26%20B%20%232.kfx")
+        );
+
+        // Traversal/bad base URI is rejected
+        assert!(
+            join_path_or_gio_uri(Path::new("mtp://Kindle/documents/../evil"), "Book.kfx").is_err()
+        );
+        assert!(
+            join_path_or_gio_uri(Path::new("mtp://Kindle/documents#frag"), "Book.kfx").is_err()
+        );
+    }
+
+    #[test]
+    fn test_remove_dir_all_non_symlink_behavior() {
+        let temp = tempfile::tempdir().unwrap();
+
+        // Missing directory returns Ok(())
+        remove_dir_all_non_symlink(&temp.path().join("missing"), 4).unwrap();
+
+        // Regular file returns InvalidInput
+        let file_path = temp.path().join("file.txt");
+        std::fs::write(&file_path, b"hello").unwrap();
+        assert_eq!(
+            remove_dir_all_non_symlink(&file_path, 4)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        // Nested tree with read-only files and read-only subdirs is removed cleanly
+        let sdr = temp.path().join("Book.sdr");
+        let nested = sdr.join("data").join(".pagination.cache");
+        std::fs::create_dir_all(&nested).unwrap();
+        let ro_file = nested.join("cache.bin");
+        std::fs::write(&ro_file, b"CACHE").unwrap();
+        set_readonly_non_symlink(&ro_file, true).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        remove_dir_all_non_symlink(&sdr, 8).unwrap();
+        assert!(!sdr.exists());
+
+        // Max depth exceeded fails closed
+        let deep = temp.path().join("deep");
+        std::fs::create_dir_all(deep.join("a").join("b")).unwrap();
+        let err_depth = remove_dir_all_non_symlink(&deep, 1).unwrap_err();
+        assert_eq!(err_depth.kind(), io::ErrorKind::PermissionDenied);
+        assert!(deep.join("a").join("b").exists());
+        remove_dir_all_non_symlink(&deep, 2).unwrap();
+        assert!(!deep.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = temp.path().join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            let victim = outside.join("victim.txt");
+            std::fs::write(&victim, b"KEEP").unwrap();
+
+            // Symlink root dir refused
+            let sym_root = temp.path().join("sym_root.sdr");
+            symlink(&outside, &sym_root).unwrap();
+            assert_eq!(
+                remove_dir_all_non_symlink(&sym_root, 4).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(std::fs::read(&victim).unwrap(), b"KEEP");
+
+            // Symlink inside directory fails closed and preserves outside target
+            let trap_dir = temp.path().join("trap.sdr");
+            std::fs::create_dir_all(&trap_dir).unwrap();
+            symlink(&victim, trap_dir.join("link.kll")).unwrap();
+            assert_eq!(
+                remove_dir_all_non_symlink(&trap_dir, 4).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(std::fs::read(&victim).unwrap(), b"KEEP");
+        }
     }
 
     #[cfg(unix)]
@@ -953,6 +2141,16 @@ mod tests {
                 .kind(),
             io::ErrorKind::PermissionDenied
         );
+        let dangling_target = temp.path().join("dangling_target.txt");
+        let dangling_leaf = real_dir.join("dangling_leaf.txt");
+        symlink(&dangling_target, &dangling_leaf).unwrap();
+        assert_eq!(
+            write_bytes_local_safe(&dangling_leaf, b"PWNED")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(!dangling_target.exists());
         assert_eq!(
             write_bytes_local_safe(&link_dir.join("out.txt"), b"PWNED")
                 .unwrap_err()

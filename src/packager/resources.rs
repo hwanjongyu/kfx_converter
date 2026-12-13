@@ -31,10 +31,10 @@ fn is_valid_safe_gif(data: &[u8]) -> Option<(u32, u32)> {
     if !(data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a")) {
         return None;
     }
-    let (w, h) = crate::enhancements::CoverOptimizer::get_image_dimensions(data)?;
-    if w <= crate::enhancements::KINDLE_MAX_CONTENT_IMAGE_DIM
-        && h <= crate::enhancements::KINDLE_MAX_CONTENT_IMAGE_DIM
-        && (w as u64) * (h as u64) <= crate::enhancements::cover::MAX_SAFE_IMAGE_PIXELS
+    let (w, h) = crate::media::CoverOptimizer::get_image_dimensions(data)?;
+    if w <= crate::media::KINDLE_MAX_CONTENT_IMAGE_DIM
+        && h <= crate::media::KINDLE_MAX_CONTENT_IMAGE_DIM
+        && (w as u64) * (h as u64) <= crate::media::MAX_SAFE_IMAGE_PIXELS
     {
         Some((w, h))
     } else {
@@ -44,7 +44,7 @@ fn is_valid_safe_gif(data: &[u8]) -> Option<(u32, u32)> {
 
 fn placeholder_payload() -> (Vec<u8>, u32, String, Option<(u32, u32)>) {
     (
-        crate::enhancements::FALLBACK_PLACEHOLDER_JPEG.to_vec(),
+        crate::media::FALLBACK_PLACEHOLDER_JPEG.to_vec(),
         KfxSymbol::Jpg as u32,
         "image/jpeg".to_string(),
         Some((1, 1)),
@@ -62,18 +62,18 @@ fn resolve_raster_payload(
 ) -> (Vec<u8>, u32, String, Option<(u32, u32)>) {
     let (result, success_hint, label) = if is_cover_res {
         (
-            crate::enhancements::CoverOptimizer::optimize_cover_image(
+            crate::media::CoverOptimizer::optimize_cover_image(
                 data,
-                crate::enhancements::KINDLE_MAX_CONTENT_IMAGE_DIM,
+                crate::media::KINDLE_MAX_CONTENT_IMAGE_DIM,
             ),
             "jpg",
             "Cover image resource",
         )
     } else {
         (
-            crate::enhancements::CoverOptimizer::optimize_content_image(
+            crate::media::CoverOptimizer::optimize_content_image(
                 data,
-                crate::enhancements::KINDLE_MAX_CONTENT_IMAGE_DIM,
+                crate::media::KINDLE_MAX_CONTENT_IMAGE_DIM,
             ),
             ext_hint,
             "Image resource",
@@ -82,34 +82,31 @@ fn resolve_raster_payload(
 
     match result {
         Ok(opt_data) => {
-            let (_, f_sym, m_type) =
-                crate::enhancements::detect_image_format(&opt_data, success_hint);
+            let (_, f_sym, m_type) = crate::media::detect_image_format(&opt_data, success_hint);
             (opt_data, f_sym, m_type.to_string(), None)
         }
-        Err(crate::enhancements::CoverError::EmptyData) => {
+        Err(crate::media::CoverError::EmptyData) => {
             eprintln!(
                 "Warning: {} '{}' is empty; substituting 1x1 placeholder JPEG.",
                 label, res_id
             );
             placeholder_payload()
         }
-        Err(crate::enhancements::CoverError::ImageTooLarge(w, h)) => {
+        Err(crate::media::CoverError::ImageTooLarge(w, h)) => {
             eprintln!(
                 "Warning: {} '{}' dimensions ({}x{}) exceed safe limits; substituting 1x1 placeholder JPEG.",
                 label, res_id, w, h
             );
             placeholder_payload()
         }
-        Err(crate::enhancements::CoverError::LimitExceeded(reason)) => {
+        Err(crate::media::CoverError::LimitExceeded(reason)) => {
             eprintln!(
                 "Warning: {} '{}' limit exceeded ({}); substituting 1x1 placeholder JPEG.",
                 label, res_id, reason
             );
             placeholder_payload()
         }
-        Err(
-            crate::enhancements::CoverError::Decode(_) | crate::enhancements::CoverError::Io(_),
-        ) => {
+        Err(crate::media::CoverError::Decode(_) | crate::media::CoverError::Io(_)) => {
             if !is_cover_res && let Some((w, h)) = is_valid_safe_gif(data) {
                 (
                     data.to_vec(),
@@ -256,9 +253,8 @@ impl<'a> KfxPackager<'a> {
             let (payload_data, format_sym, mime_type, forced_dims) =
                 resolve_raster_payload(&res_id, &asset.data, is_cover_res, ext_hint);
 
-            let dimensions = forced_dims.or_else(|| {
-                crate::enhancements::CoverOptimizer::get_image_dimensions(&payload_data)
-            });
+            let dimensions = forced_dims
+                .or_else(|| crate::media::CoverOptimizer::get_image_dimensions(&payload_data));
 
             // 1. External Resource metadata entity ($164)
             let mut ext_field_vec = vec![

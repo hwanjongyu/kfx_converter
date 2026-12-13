@@ -39,7 +39,13 @@ pub fn generate_content_id(seed: &str) -> String {
     hex
 }
 
-/// Resolves or deterministically generates an Amazon ASIN conforming to regex `^B[0-9A-Z]{9}$`.
+/// Legacy / sidecar-alias ASIN normalization helper conforming to regex `^B[0-9A-Z]{9}$`.
+///
+/// Primary KFX packaging (`KfxPackager::new_with_content_type`) sets `$490 book_metadata`
+/// `"ASIN"` equal to the 32-character uppercase hex `content_id` to satisfy Kindle lockscreen
+/// thumbnail lookups and Calibre sideloading. This helper is retained as a public API yielding
+/// `"B" + content_id[0..9]` (matching `crate::storage::normalize_asin_10` used when deploying
+/// `.kll` sidecar aliases).
 pub fn resolve_asin(identifier: &str, content_id: &str) -> String {
     let cleaned = identifier
         .trim()

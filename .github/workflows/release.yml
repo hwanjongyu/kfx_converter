@@ -130,8 +130,11 @@ jobs:
         if: runner.os == 'Linux'
         uses: ./.github/actions/setup-linux-gui-deps
 
-      - name: Build release binaries (CLI + GUI)
-        run: cargo build --locked --release --all-features --bins --target ${{ matrix.target }}
+      - name: Build CLI release binary (kfx-conv)
+        run: cargo build --locked --release --no-default-features --features cli --bin kfx-conv --target ${{ matrix.target }}
+
+      - name: Build GUI release binary (kfx-studio)
+        run: cargo build --locked --release --no-default-features --features gui --bin kfx-studio --target ${{ matrix.target }}
 
       - name: Smoke-test native release binary (Unix)
         if: runner.os != 'Windows'

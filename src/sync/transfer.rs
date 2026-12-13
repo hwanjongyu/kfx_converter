@@ -11,9 +11,10 @@ use super::sanitize::{
 };
 use super::types::SyncError;
 use crate::storage::{
-    ensure_dir_exists_safe, is_gio_uri, is_mtp_path, prepare_writable_non_symlink,
-    reject_symlink_ancestors_under, reject_symlink_path, run_gio_info_with_timeout,
-    set_readonly_non_symlink,
+    ensure_dir_exists_safe, is_gio_uri, is_mtp_path, join_path_or_gio_uri,
+    join_path_or_gio_uri_segments, prepare_writable_non_symlink, reject_symlink_ancestors_under,
+    run_gio_info_with_timeout, set_readonly_non_symlink, write_bytes_local_safe,
+    write_staged_local_safe,
 };
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -50,6 +51,9 @@ fn resolve_in_place_kfx_under_docs(
     docs_dir: &Path,
     kfx_source: &Path,
 ) -> Option<PathBuf> {
+    if is_gio_uri(docs_dir) {
+        return None;
+    }
     let has_kfx_ext = kfx_source
         .extension()
         .and_then(|e| e.to_str())
@@ -83,7 +87,8 @@ pub(crate) fn expected_sync_sdr_dir(
     kfx_source: &Path,
     book_title: &str,
 ) -> PathBuf {
-    let docs_dir = device_root.join("documents");
+    let docs_dir = join_path_or_gio_uri(device_root, "documents")
+        .unwrap_or_else(|_| device_root.join("documents"));
     if let Some(in_place) = resolve_in_place_kfx_under_docs(device_root, &docs_dir, kfx_source) {
         return in_place.with_extension("sdr");
     }
@@ -93,7 +98,8 @@ pub(crate) fn expected_sync_sdr_dir(
         .map(sanitize_filename)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| sanitize_filename(book_title));
-    docs_dir.join(format!("{}.sdr", safe_title))
+    let sdr_name = format!("{}.sdr", safe_title);
+    join_path_or_gio_uri(&docs_dir, &sdr_name).unwrap_or_else(|_| docs_dir.join(sdr_name))
 }
 
 /// Synchronizes a converted KFX file, multi-identifier cover thumbnails, and optional sidecars to the Kindle.
@@ -111,7 +117,8 @@ pub fn sync_to_device(
 ) -> Result<PathBuf, SyncError> {
     let _sync_lock = DEVICE_SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-    let docs_dir = device_root.join("documents");
+    let docs_dir = join_path_or_gio_uri(device_root, "documents")
+        .map_err(|e| SyncError::SecurityViolation(e.to_string()))?;
     if is_gio_uri(&docs_dir) {
         match run_gio_info_with_timeout(&docs_dir, Duration::from_secs(15)) {
             Ok(()) => {}
@@ -197,10 +204,11 @@ pub fn sync_to_device(
         (in_place, in_place_sdr)
     } else {
         let kfx_filename = format!("{}.kfx", safe_title);
-        (
-            docs_dir.join(&kfx_filename),
-            docs_dir.join(format!("{}.sdr", safe_title)),
-        )
+        let dest_kfx = join_path_or_gio_uri(&docs_dir, &kfx_filename)
+            .map_err(|e| SyncError::SecurityViolation(e.to_string()))?;
+        let sdr_dir = join_path_or_gio_uri(&docs_dir, &format!("{}.sdr", safe_title))
+            .map_err(|e| SyncError::SecurityViolation(e.to_string()))?;
+        (dest_kfx, sdr_dir)
     };
 
     // Security assertion: Destination path must reside strictly within docs_dir with no symlink components
@@ -222,19 +230,33 @@ pub fn sync_to_device(
 
     // 2. Sync Cover Thumbnail across system/thumbnails, .system/thumbnails, and amazon-cover-bug
     if let Some(jpeg) = cover_jpeg {
-        let is_real_dir = |p: &Path| {
-            std::fs::symlink_metadata(p)
-                .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+        let dir_exists_safe = |p: &Path| {
+            if is_gio_uri(p) {
+                run_gio_info_with_timeout(p, Duration::from_secs(10)).is_ok()
+            } else {
+                std::fs::symlink_metadata(p)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+            }
         };
         let mut thumb_dirs = Vec::new();
-        if is_real_dir(&device_root.join(".system")) {
-            thumb_dirs.push(device_root.join(".system").join("thumbnails"));
+        if let Ok(dot_sys) = join_path_or_gio_uri(device_root, ".system")
+            && dir_exists_safe(&dot_sys)
+            && let Ok(dot_thumbs) =
+                join_path_or_gio_uri_segments(device_root, &[".system", "thumbnails"])
+        {
+            thumb_dirs.push(dot_thumbs);
         }
-        if is_real_dir(&device_root.join("system")) || thumb_dirs.is_empty() {
-            thumb_dirs.push(device_root.join("system").join("thumbnails"));
+        if (join_path_or_gio_uri(device_root, "system").is_ok_and(|sys| dir_exists_safe(&sys))
+            || thumb_dirs.is_empty())
+            && let Ok(sys_thumbs) =
+                join_path_or_gio_uri_segments(device_root, &["system", "thumbnails"])
+        {
+            thumb_dirs.push(sys_thumbs);
         }
         // Calibre-compatible amazon-cover-bug directory to survive WiFi sync
-        thumb_dirs.push(device_root.join("amazon-cover-bug"));
+        if let Ok(acb_dir) = join_path_or_gio_uri(device_root, "amazon-cover-bug") {
+            thumb_dirs.push(acb_dir);
+        }
 
         let cde = sanitize_cde_content_type(cde_content_type.unwrap_or("EBOK"));
         let alt_cde = if cde == "EBOK" { "PDOC" } else { "EBOK" };
@@ -256,7 +278,9 @@ pub fn sync_to_device(
                     format!("thumbnail_{}_portrait.jpg", id),
                 ];
                 for name in &thumb_names {
-                    let path = thumb_dir.join(name);
+                    let Ok(path) = join_path_or_gio_uri(&thumb_dir, name) else {
+                        continue;
+                    };
                     if path.starts_with(&thumb_dir)
                         && write_bytes_unlocked(&path, jpeg).is_ok()
                         && !is_mtp_path(&path)
@@ -280,7 +304,7 @@ pub fn sync_to_device(
             .map_err(|e| SyncError::SecurityViolation(e.to_string()))?;
     }
     // 3. Deploy companion .sdr folder, Word Wise sidecars, and thumbnails
-    crate::enhancements::SdrDeployer::deploy_unlocked(
+    crate::sdr_fs::deploy_sdr_unlocked(
         &sdr_dir,
         &safe_asin,
         safe_cid.as_deref(),
@@ -333,37 +357,6 @@ pub fn sync_to_device(
     Ok(dest_kfx_path)
 }
 
-/// Rejects destinations that already exist as symbolic links (including dangling symlinks).
-fn reject_symlink_destination(dst: &Path) -> Result<(), SyncError> {
-    reject_symlink_path(dst).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::PermissionDenied {
-            SyncError::SecurityViolation(e.to_string())
-        } else {
-            SyncError::Io(e)
-        }
-    })
-}
-
-fn reject_symlink_parent(parent: &Path) -> Result<(), SyncError> {
-    crate::storage::reject_symlink_parent(parent).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::PermissionDenied {
-            SyncError::SecurityViolation(e.to_string())
-        } else {
-            SyncError::Io(e)
-        }
-    })
-}
-
-fn prepare_writable_sync(dst: &Path) -> Result<(), SyncError> {
-    match prepare_writable_non_symlink(dst) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            Err(SyncError::SecurityViolation(e.to_string()))
-        }
-        Err(e) => Err(SyncError::Io(e)),
-    }
-}
-
 /// Clears the read-only attribute on an existing non-symlink destination file so that atomic overwrites or renames succeed.
 pub fn prepare_destination_for_overwrite(dst: &Path) {
     let _ = prepare_writable_non_symlink(dst);
@@ -378,6 +371,14 @@ pub fn copy_file(src: &Path, dst: &Path) -> Result<(), SyncError> {
     copy_file_unlocked(src, dst)
 }
 
+fn map_local_write_error(err: std::io::Error) -> SyncError {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        SyncError::SecurityViolation(err.to_string())
+    } else {
+        SyncError::Io(err)
+    }
+}
+
 /// Internal unlocked copy helper for callers already holding `DEVICE_SYNC_LOCK`.
 pub(crate) fn copy_file_unlocked(src: &Path, dst: &Path) -> Result<(), SyncError> {
     if is_mtp_path(dst) {
@@ -385,31 +386,21 @@ pub(crate) fn copy_file_unlocked(src: &Path, dst: &Path) -> Result<(), SyncError
         execute_gio_copy_with_timeout(src, dst, Duration::from_secs(60))?;
     } else {
         use std::io::{Read, Write};
-        reject_symlink_destination(dst)?;
-        let parent = match dst.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
-        };
-        reject_symlink_parent(parent)?;
         let mut r = std::fs::File::open(src)?;
-        let mut tmp = tempfile::Builder::new()
-            .prefix(".kfx_tmp.")
-            .suffix(".part")
-            .tempfile_in(parent)?;
-        // Stream in bounded 64KB chunks to avoid overflowing Kindle USB gadget FIFO buffers
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            let n = r.read(&mut buf)?;
-            if n == 0 {
-                break;
+        write_staged_local_safe(dst, |tmp| {
+            // Stream in bounded 64KB chunks to avoid overflowing Kindle USB gadget FIFO buffers
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = r.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                tmp.write_all(&buf[..n])?;
             }
-            tmp.write_all(&buf[..n])?;
-        }
-        tmp.flush()?;
+            Ok(())
+        })
+        .map_err(map_local_write_error)?;
         drop(r);
-        prepare_writable_sync(dst)?;
-        reject_symlink_destination(dst)?;
-        tmp.persist(dst).map_err(|e| SyncError::Io(e.error))?;
         // Settle delay to allow Kindle eMMC controller to buffer writes cleanly
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -441,22 +432,7 @@ pub(crate) fn write_bytes_unlocked(dst: &Path, data: &[u8]) -> Result<(), SyncEr
         tmp.flush()?;
         execute_gio_copy_with_timeout(tmp.path(), dst, Duration::from_secs(60))?;
     } else {
-        use std::io::Write;
-        reject_symlink_destination(dst)?;
-        let parent = match dst.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
-        };
-        reject_symlink_parent(parent)?;
-        let mut tmp = tempfile::Builder::new()
-            .prefix(".kfx_tmp.")
-            .suffix(".part")
-            .tempfile_in(parent)?;
-        tmp.write_all(data)?;
-        tmp.flush()?;
-        prepare_writable_sync(dst)?;
-        reject_symlink_destination(dst)?;
-        tmp.persist(dst).map_err(|e| SyncError::Io(e.error))?;
+        write_bytes_local_safe(dst, data).map_err(map_local_write_error)?;
     }
     Ok(())
 }
@@ -1133,5 +1109,110 @@ mod tests {
             Err(SyncError::SecurityViolation(_))
         ));
         assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn test_expected_sync_sdr_dir_and_gio_uri_encoding() {
+        let kfx_src = Path::new("/tmp/Book #1? 100% café.kfx");
+
+        assert_eq!(
+            expected_sync_sdr_dir(Path::new("mtp://Amazon_Kindle"), kfx_src, "Fallback"),
+            PathBuf::from("mtp://Amazon_Kindle/documents/Book%20%231_%20100%25%20caf%C3%A9.sdr")
+        );
+        assert_eq!(
+            expected_sync_sdr_dir(Path::new("gio://mtp/Kindle"), kfx_src, "Fallback"),
+            PathBuf::from("gio://mtp/Kindle/documents/Book%20%231_%20100%25%20caf%C3%A9.sdr")
+        );
+
+        let local_root = Path::new("/mnt/kindle");
+        assert_eq!(
+            expected_sync_sdr_dir(local_root, kfx_src, "Fallback"),
+            local_root.join("documents").join("Book #1_ 100% café.sdr")
+        );
+
+        // Unsafe GIO device_root with traversal or unencoded # must fail closed as SecurityViolation
+        let err = KindleSync::sync_to_device(
+            Path::new("mtp://Amazon_Kindle/root#frag"),
+            kfx_src,
+            "Title",
+            "B00TEST123",
+            None,
+            Some("EBOK"),
+            Some("en"),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, SyncError::SecurityViolation(_)));
+    }
+
+    #[test]
+    fn test_gio_uri_kfx_sdr_and_thumbnail_targets_percent_encode_hash_and_percent() {
+        let kfx_src = Path::new("/tmp/Story #2 50% café.kfx");
+        let safe_title = kfx_src
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(sanitize_filename)
+            .unwrap();
+        assert_eq!(safe_title, "Story #2 50% café");
+
+        for root in ["mtp://Amazon_Kindle", "gio://mtp/Kindle"] {
+            let device_root = Path::new(root);
+            let docs_dir = join_path_or_gio_uri(device_root, "documents").unwrap();
+            let dest_kfx = join_path_or_gio_uri(&docs_dir, &format!("{safe_title}.kfx")).unwrap();
+            let sdr_dir = expected_sync_sdr_dir(device_root, kfx_src, "Fallback");
+            let dot_thumbs =
+                join_path_or_gio_uri_segments(device_root, &[".system", "thumbnails"]).unwrap();
+            let thumb_file =
+                join_path_or_gio_uri(&dot_thumbs, "thumbnail_B00HASHPCT_EBOK_portrait.jpg")
+                    .unwrap();
+
+            assert!(dest_kfx.starts_with(&docs_dir));
+            assert!(sdr_dir.starts_with(&docs_dir));
+            assert!(thumb_file.starts_with(&dot_thumbs));
+            assert_eq!(
+                dest_kfx,
+                PathBuf::from(format!(
+                    "{root}/documents/Story%20%232%2050%25%20caf%C3%A9.kfx"
+                ))
+            );
+            assert_eq!(
+                sdr_dir,
+                PathBuf::from(format!(
+                    "{root}/documents/Story%20%232%2050%25%20caf%C3%A9.sdr"
+                ))
+            );
+            assert_eq!(
+                thumb_file,
+                PathBuf::from(format!(
+                    "{root}/.system/thumbnails/thumbnail_B00HASHPCT_EBOK_portrait.jpg"
+                ))
+            );
+
+            let sidecars = crate::sdr_fs::plan_sidecar_targets(
+                &sdr_dir,
+                "B00HASHPCT",
+                None,
+                Some("EBOK"),
+                Some("en"),
+                Some(b"JPEG"),
+                Some(b"KLL"),
+                true,
+            )
+            .unwrap();
+            assert!(sidecars.iter().all(|t| t.path.starts_with(&sdr_dir)));
+            assert!(sidecars.iter().any(|t| {
+                t.path
+                    == Path::new(&format!(
+                        "{root}/documents/Story%20%232%2050%25%20caf%C3%A9.sdr/cover.jpg"
+                    ))
+            }));
+            assert!(sidecars.iter().any(|t| {
+                t.path
+                    == Path::new(&format!(
+                        "{root}/documents/Story%20%232%2050%25%20caf%C3%A9.sdr/LanguageLayer.en.B00HASHPCT.kll"
+                    ))
+            }));
+        }
     }
 }
