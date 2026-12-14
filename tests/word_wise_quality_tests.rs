@@ -97,6 +97,14 @@ fn test_word_wise_false_positive_golden_blacklist() {
         "casting",
         "suited",
         "suiting",
+        "morning",
+        "mornings",
+        "shopping",
+        "shopped",
+        "penning",
+        "penned",
+        "lotting",
+        "lotted",
     ] {
         assert_eq!(
             dict.lookup(word, 3),
@@ -171,6 +179,11 @@ fn test_word_wise_true_lemma_identity_whitelist() {
         ("loftiest", "lofty"),
         ("erred", "err"),
         ("ebbed", "ebb"),
+        ("cookies", "cookie"),
+        ("reveries", "reverie"),
+        ("overlies", "overlie"),
+        ("collies", "collie"),
+        ("finessed", "finesse"),
     ];
 
     for (inflected, true_lemma) in expected_mappings {
