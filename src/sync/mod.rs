@@ -3,10 +3,10 @@
 //! Handles safe transfer of KFX books, lockscreen cover thumbnails, and Word Wise (.kll) sidecars
 //! to Amazon Kindle devices over both UMS (USB Mass Storage) and Linux GVFS MTP (`gio copy`).
 
-pub mod catalog;
+pub(crate) mod catalog;
 pub mod device;
 pub mod sanitize;
-pub mod transfer;
+pub(crate) mod transfer;
 pub mod types;
 
 pub use catalog::*;

@@ -4,13 +4,16 @@
 //! decoupled from `enhancements`.
 
 use crate::storage::{
-    collect_sidecar_stems, collect_thumbnail_stems, ensure_dir_exists_safe, is_mtp_path,
-    join_path_or_gio_uri, prepare_writable_non_symlink, sanitize_asin, sanitize_cde_content_type,
-    sanitize_sidecar_stem, write_bytes_with_mtp,
+    DEVICE_SYNC_LOCK, GioEntryKind, collect_sidecar_stems, collect_thumbnail_stems,
+    ensure_dir_exists_safe, is_gio_uri, is_mtp_path, join_path_or_gio_uri, parse_gio_list_line,
+    prepare_writable_non_symlink, run_gio_list_long_with_timeout, run_gio_remove_with_timeout,
+    sanitize_asin, sanitize_cde_content_type, sanitize_sidecar_stem, validate_gio_uri_prefix,
+    write_bytes_with_mtp,
 };
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub(crate) struct SdrSidecarTarget<'a> {
     pub(crate) path: PathBuf,
@@ -237,6 +240,46 @@ fn purge_stale_kll_non_symlink(sdr_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn purge_stale_kll_gio(sdr_dir: &Path, lock_mtp: bool) -> io::Result<()> {
+    let sdr_str = sdr_dir.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("GIO URI {:?} is not valid UTF-8", sdr_dir),
+        )
+    })?;
+    validate_gio_uri_prefix(sdr_str.trim_end_matches('/'), true)?;
+
+    let _guard = if lock_mtp {
+        Some(DEVICE_SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
+    } else {
+        None
+    };
+
+    let listing = match run_gio_list_long_with_timeout(sdr_dir, Duration::from_secs(10)) {
+        Ok(out) => out,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+
+    for line in listing.lines() {
+        let Some((entry_name, _, kind)) = parse_gio_list_line(line) else {
+            continue;
+        };
+        if kind != GioEntryKind::Regular || !entry_name.to_ascii_lowercase().ends_with(".kll") {
+            continue;
+        }
+        let Ok(child_uri) = join_path_or_gio_uri(sdr_dir, &entry_name) else {
+            continue;
+        };
+        match run_gio_remove_with_timeout(&child_uri, Duration::from_secs(15)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn deploy_sdr_inner(
     sdr_dir: &Path,
@@ -250,8 +293,19 @@ fn deploy_sdr_inner(
 ) -> io::Result<()> {
     ensure_dir_exists_safe(sdr_dir)?;
 
-    if kll_bytes.is_none() && !is_mtp_path(sdr_dir) {
-        purge_stale_kll_non_symlink(sdr_dir)?;
+    if kll_bytes.is_none() {
+        if is_gio_uri(sdr_dir) {
+            purge_stale_kll_gio(sdr_dir, lock_mtp)?;
+        } else if is_mtp_path(sdr_dir) {
+            let _guard = if lock_mtp {
+                Some(DEVICE_SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
+            } else {
+                None
+            };
+            purge_stale_kll_non_symlink(sdr_dir)?;
+        } else {
+            purge_stale_kll_non_symlink(sdr_dir)?;
+        }
     }
 
     let case_insensitive = is_case_insensitive_target(sdr_dir);
@@ -370,5 +424,54 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn test_purge_stale_kll_validation_and_local_cleanup() {
+        // 1. purge_stale_kll_gio rejects bare/unsafe GIO URI prefixes before spawning gio
+        let bad_uri = Path::new("mtp://Kindle");
+        assert!(purge_stale_kll_gio(bad_uri, true).is_err());
+
+        let unencoded_uri = Path::new("mtp://Kindle/documents/Book #1.sdr");
+        assert!(purge_stale_kll_gio(unencoded_uri, false).is_err());
+
+        // 2. deploy_sdr with kll_bytes: None purges stale .kll/.KLL files and preserves other files
+        let tmp = tempfile::tempdir().unwrap();
+        let sdr = tmp.path().join("Book.sdr");
+        std::fs::create_dir_all(&sdr).unwrap();
+        std::fs::write(sdr.join("LanguageLayer.en.OLD.kll"), b"OLD").unwrap();
+        std::fs::write(sdr.join("LanguageLayer.EN.OLD.KLL"), b"OLD_UPPER").unwrap();
+        std::fs::write(sdr.join("keep.txt"), b"KEEP").unwrap();
+
+        deploy_sdr(
+            &sdr,
+            "B00NEW1234",
+            None,
+            Some("EBOK"),
+            Some("en"),
+            Some(b"JPG"),
+            None,
+        )
+        .unwrap();
+
+        assert!(!sdr.join("LanguageLayer.en.OLD.kll").exists());
+        assert!(!sdr.join("LanguageLayer.EN.OLD.KLL").exists());
+        assert!(sdr.join("keep.txt").exists());
+        assert_eq!(std::fs::read(sdr.join("cover.jpg")).unwrap(), b"JPG");
+
+        // 3. deploy_sdr_unlocked must complete without deadlocking when DEVICE_SYNC_LOCK is held
+        std::fs::write(sdr.join("LanguageLayer.fr.STALE.kll"), b"STALE").unwrap();
+        let _sync_guard = DEVICE_SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        deploy_sdr_unlocked(
+            &sdr,
+            "B00NEW1234",
+            None,
+            Some("EBOK"),
+            Some("en"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!sdr.join("LanguageLayer.fr.STALE.kll").exists());
     }
 }

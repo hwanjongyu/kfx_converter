@@ -450,12 +450,14 @@ pub fn parse_dark_mode_safe_rgb(raw: &str) -> Option<(u8, u8, u8)> {
 
 /// Converts cascaded `:link` or `:visited` CSS declarations into prefixed BookIR link-state
 /// style tokens (e.g. `link_unvisited_underline_none`, `link_visited_color_800080`).
+#[cfg(test)]
 pub fn sanitize_link_state_css(decls: &str, prefix: &str) -> Vec<String> {
     let merged = merge_css_decls_with_inline(&[], Some(decls));
     sanitize_link_state_merged(&merged, prefix)
 }
 
-/// Direct slice variant of [`sanitize_link_state_css`] avoiding string serialize-reparse.
+/// Converts cascaded `:link` or `:visited` CSS declarations directly from parsed slices
+/// into prefixed BookIR link-state style tokens, avoiding string serialize-reparse.
 pub fn sanitize_link_state_decls(
     decls: &[(std::borrow::Cow<'static, str>, String)],
     prefix: &str,

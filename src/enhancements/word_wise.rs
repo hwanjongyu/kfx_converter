@@ -165,12 +165,14 @@ fn is_non_sentence_ending_dot_token(token: &str) -> bool {
 
 impl WordWiseBuilder {
     fn normalize_lang(lang: &str) -> String {
-        let trimmed = lang.trim().to_ascii_lowercase();
-        let primary = trimmed.split(['-', '_']).next().unwrap_or("en");
-        if primary.is_empty() {
-            "en".to_string()
+        let primary = lang.trim().split(['-', '_']).next().unwrap_or("");
+        if !primary.is_empty()
+            && primary.len() <= 16
+            && primary.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            primary.to_ascii_lowercase()
         } else {
-            primary.to_string()
+            "en".to_string()
         }
     }
 
@@ -205,7 +207,7 @@ impl WordWiseBuilder {
         format!(
             "LanguageLayer.{}.{}.kll",
             Self::normalize_lang(target_language),
-            asin
+            crate::storage::sanitize_asin(asin)
         )
     }
 

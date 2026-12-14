@@ -19,7 +19,6 @@ use std::time::{Duration, Instant};
 pub(crate) static DEVICE_SYNC_LOCK: Mutex<()> = Mutex::new(());
 
 /// Returns `true` when `path` uses a GIO/MTP virtual URI scheme (`mtp://` or `gio://`).
-#[allow(dead_code)]
 pub(crate) fn is_gio_uri(path: &Path) -> bool {
     let s = path.to_string_lossy();
     s.starts_with("mtp://") || s.starts_with("gio://")
@@ -80,7 +79,6 @@ fn is_gvfs_mtp_path(path: &Path) -> bool {
 }
 
 /// Returns `true` when `path` targets a GVFS/MTP virtual filesystem mount or URI.
-#[allow(dead_code)]
 pub(crate) fn is_mtp_path(path: &Path) -> bool {
     is_gio_uri(path) || is_gvfs_mtp_path(path)
 }
@@ -272,7 +270,6 @@ fn format_timeout_duration(timeout: Duration) -> String {
 
 /// Runs an external command with concurrent stdout/stderr draining and an explicit watchdog timeout.
 /// Prevents >64 KiB kernel pipe deadlocks and hung child processes from wedging callers or locks.
-#[allow(dead_code)]
 pub(crate) fn run_command_with_timeout(
     label: &str,
     cmd: &mut Command,
@@ -338,7 +335,6 @@ pub(crate) fn run_command_with_timeout(
 }
 
 /// Executes `gio copy -- <src> <dst>` under a bounded watchdog timeout.
-#[allow(dead_code)]
 pub(crate) fn execute_gio_copy_with_timeout(
     src: &Path,
     dst: &Path,
@@ -355,7 +351,6 @@ pub(crate) fn execute_gio_copy_with_timeout(
 }
 
 /// Executes `gio copy -- <src> <dst>` under a bounded watchdog timeout, returning `io::Result<()>`.
-#[allow(dead_code)]
 pub(crate) fn execute_gio_copy_with_timeout_io(
     src: &Path,
     dst: &Path,
@@ -365,7 +360,6 @@ pub(crate) fn execute_gio_copy_with_timeout_io(
 }
 
 /// Executes `gio mkdir -p -- <dir>` under a bounded watchdog timeout.
-#[allow(dead_code)]
 pub(crate) fn run_gio_mkdir_with_timeout(dir: &Path, timeout: Duration) -> io::Result<()> {
     let mut cmd = Command::new("gio");
     cmd.arg("mkdir").arg("-p").arg("--").arg(dir);
@@ -385,7 +379,6 @@ pub(crate) fn run_gio_mkdir_with_timeout(dir: &Path, timeout: Duration) -> io::R
 }
 
 /// Executes `gio info -- <uri>` under a bounded watchdog timeout.
-#[allow(dead_code)]
 pub(crate) fn run_gio_info_with_timeout(uri: &Path, timeout: Duration) -> io::Result<()> {
     let mut cmd = Command::new("gio");
     cmd.arg("info").arg("--").arg(uri);
@@ -431,7 +424,6 @@ fn classify_gio_remove_error(uri: &Path, status_code: Option<i32>, stderr: &[u8]
 }
 
 /// Executes `gio remove -- <uri>` under a bounded watchdog timeout.
-#[allow(dead_code)]
 pub(crate) fn run_gio_remove_with_timeout(uri: &Path, timeout: Duration) -> io::Result<()> {
     let mut cmd = Command::new("gio");
     cmd.arg("remove").arg("--").arg(uri);
@@ -449,7 +441,6 @@ pub(crate) fn run_gio_remove_with_timeout(uri: &Path, timeout: Duration) -> io::
 }
 
 /// Executes `gio list -l -n -- <uri>` under a bounded watchdog timeout and returns stdout.
-#[allow(dead_code)]
 pub(crate) fn run_gio_list_long_with_timeout(uri: &Path, timeout: Duration) -> io::Result<String> {
     let mut cmd = Command::new("gio");
     cmd.arg("list").arg("-l").arg("-n").arg("--").arg(uri);
@@ -469,6 +460,36 @@ pub(crate) fn run_gio_list_long_with_timeout(uri: &Path, timeout: Duration) -> i
             ),
         ))
     }
+}
+
+/// Entry type parsed from `gio list -l -n` output.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum GioEntryKind {
+    Directory,
+    Regular,
+    Other,
+}
+
+/// Parses a single tab-delimited line from `gio list -l -n` into `(name, size_bytes, kind)`.
+pub(crate) fn parse_gio_list_line(line: &str) -> Option<(String, u64, GioEntryKind)> {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.rsplitn(3, '\t');
+    let kind_raw = parts.next()?.trim();
+    let size_raw = parts.next()?.trim();
+    let name = parts.next()?;
+    if name.is_empty() {
+        return None;
+    }
+    let bytes = size_raw.parse::<u64>().unwrap_or(0);
+    let kind = match kind_raw {
+        "(directory)" => GioEntryKind::Directory,
+        "(regular)" => GioEntryKind::Regular,
+        _ => GioEntryKind::Other,
+    };
+    Some((name.to_string(), bytes, kind))
 }
 
 fn is_os_root_symlink(path: &Path) -> bool {
@@ -492,7 +513,6 @@ fn is_os_root_symlink(path: &Path) -> bool {
 }
 
 /// Rejects a path if it already exists as a symbolic link (including dangling symlinks).
-#[allow(dead_code)]
 pub(crate) fn reject_symlink_path(path: &Path) -> io::Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_symlink() => Err(io::Error::new(
@@ -507,7 +527,6 @@ pub(crate) fn reject_symlink_path(path: &Path) -> io::Result<()> {
 
 /// Walks `path.components()` left-to-right and rejects any symbolic link component
 /// (except verified OS root symlinks on macOS such as `/tmp`, `/var`, `/etc`, `temp_dir()`).
-#[allow(dead_code)]
 pub(crate) fn reject_symlink_ancestors_chain(path: &Path) -> io::Result<()> {
     let mut cur = PathBuf::new();
     for comp in path.components() {
@@ -549,7 +568,6 @@ pub(crate) fn reject_symlink_ancestors_chain(path: &Path) -> io::Result<()> {
 
 /// Rejects `parent` or any ancestor component of `parent` if it is a symbolic link,
 /// permitting OS root symlinks on macOS (`/tmp`, `/var`, `/etc`, `std::env::temp_dir()`) and `"."`.
-#[allow(dead_code)]
 pub(crate) fn reject_symlink_parent(parent: &Path) -> io::Result<()> {
     if parent != Path::new(".") {
         reject_symlink_ancestors_chain(parent)?;
@@ -559,7 +577,6 @@ pub(crate) fn reject_symlink_parent(parent: &Path) -> io::Result<()> {
 
 /// Rejects any symbolic link component strictly below `root` along the path to `target`.
 /// Does NOT inspect OS path components above `root` (safe on macOS `/var` -> `/private/var`).
-#[allow(dead_code)]
 pub(crate) fn reject_symlink_ancestors_under(root: &Path, target: &Path) -> io::Result<()> {
     let rel = target.strip_prefix(root).map_err(|_| {
         io::Error::new(
@@ -588,7 +605,6 @@ pub(crate) fn reject_symlink_ancestors_under(root: &Path, target: &Path) -> io::
 
 /// Ensures `dir` exists as a real (non-symlink) directory, creating missing subdirectories one by one
 /// while rejecting symlink targets and symlinked ancestors.
-#[allow(dead_code)]
 pub(crate) fn ensure_non_symlink_dir(dir: &Path) -> io::Result<()> {
     if dir.as_os_str().is_empty() || dir == Path::new(".") {
         return Ok(());
@@ -783,7 +799,6 @@ impl Drop for WinHandleGuard {
 /// modifying only the owner write bit (`0o200`) when clearing read-only so VFAT (`fmask=0022`) succeeds.
 /// On Windows, opens a handle with `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS`
 /// and updates `FileBasicInfo` directly on the open handle.
-#[allow(dead_code)]
 #[cfg_attr(
     all(not(unix), not(windows)),
     allow(clippy::permissions_set_readonly_false)
@@ -954,7 +969,6 @@ fn is_chmod_unsupported(err: &io::Error) -> bool {
 /// Returns `Ok(())` when `path` does not exist or when a non-symlink regular file on VFAT/FUSE
 /// rejects `fchmod` with `PermissionDenied` or an unsupported chmod error (`EOPNOTSUPP`/`ENOSYS`/`EINVAL`);
 /// returns `PermissionDenied` if `path` is a symlink.
-#[allow(dead_code)]
 pub(crate) fn prepare_writable_non_symlink(path: &Path) -> io::Result<()> {
     match set_readonly_non_symlink(path, false) {
         Ok(()) => Ok(()),
@@ -978,7 +992,6 @@ pub(crate) fn prepare_writable_non_symlink(path: &Path) -> io::Result<()> {
 
 /// Ensures `dir` exists safely on both local filesystems (rejecting symlinks) and GVFS/MTP URIs
 /// (bounded `gio mkdir -p`).
-#[allow(dead_code)]
 pub(crate) fn ensure_dir_exists_safe(dir: &Path) -> io::Result<()> {
     if is_gio_uri(dir) {
         let dir_str = dir.to_str().ok_or_else(|| {
@@ -1481,7 +1494,6 @@ where
 /// Atomically writes `data` to a local non-symlink destination `dst` via a staged tempfile.
 /// Rejects symlink leaf and symlink parent; clears read-only via `O_NOFOLLOW` before persist.
 /// Deliberately omits per-file fsync/fdatasync for USB mass-storage Kindle gadget compatibility.
-#[allow(dead_code)]
 pub(crate) fn write_bytes_local_safe(dst: &Path, data: &[u8]) -> io::Result<()> {
     write_staged_local_safe(dst, |f| f.write_all(data))
 }
@@ -1606,7 +1618,6 @@ pub(crate) fn remove_dir_all_non_symlink(dir: &Path, max_depth: usize) -> io::Re
 
 /// Writes `data` to `dst`, using a bounded `gio copy` on MTP/GVFS paths (optionally acquiring
 /// `DEVICE_SYNC_LOCK`) or `write_bytes_local_safe` on local filesystems.
-#[allow(dead_code)]
 pub(crate) fn write_bytes_with_mtp(dst: &Path, data: &[u8], lock_mtp: bool) -> io::Result<()> {
     if is_mtp_path(dst) {
         let _guard = if lock_mtp {
@@ -2366,5 +2377,29 @@ mod tests {
 
         let other = classify_gio_remove_error(uri, Some(2), b"gio: Directory not empty");
         assert_eq!(other.kind(), io::ErrorKind::Other);
+    }
+
+    #[test]
+    fn test_parse_gio_list_line_edge_cases() {
+        assert_eq!(
+            parse_gio_list_line("Dune.kfx\t204800\t(regular)\n"),
+            Some(("Dune.kfx".to_string(), 204800, GioEntryKind::Regular))
+        );
+        assert_eq!(
+            parse_gio_list_line("Frank Herbert\t4096\t(directory)\r\n"),
+            Some(("Frank Herbert".to_string(), 4096, GioEntryKind::Directory))
+        );
+        assert_eq!(
+            parse_gio_list_line("odd\tname.kfx\t123\t(regular)"),
+            Some(("odd\tname.kfx".to_string(), 123, GioEntryKind::Regular))
+        );
+        assert_eq!(
+            parse_gio_list_line("bad_link\tnot_a_num\t(symlink)"),
+            Some(("bad_link".to_string(), 0, GioEntryKind::Other))
+        );
+        assert_eq!(parse_gio_list_line(""), None);
+        assert_eq!(parse_gio_list_line("\r\n"), None);
+        assert_eq!(parse_gio_list_line("\t123\t(regular)"), None);
+        assert_eq!(parse_gio_list_line("only_two\t(regular)"), None);
     }
 }

@@ -7,8 +7,8 @@ use super::DEVICE_SYNC_LOCK;
 use super::sanitize::collect_sidecar_stems;
 use super::types::{KindleBookFile, SyncError};
 use crate::storage::{
-    encode_gio_uri_segment, join_path_or_gio_uri, remove_dir_all_non_symlink,
-    validate_gio_uri_prefix, validate_gio_uri_segment_raw,
+    GioEntryKind, encode_gio_uri_segment, join_path_or_gio_uri, parse_gio_list_line,
+    remove_dir_all_non_symlink, validate_gio_uri_prefix, validate_gio_uri_segment_raw,
 };
 use crate::util::{format_file_size as format_size_bytes, format_relative_time};
 use std::collections::{HashMap, HashSet};
@@ -32,34 +32,6 @@ fn derive_title_author_from_rel(rel_parts: &[&str], file_stem: &str) -> (String,
     } else {
         (file_stem.to_string(), "Unknown".to_string())
     }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum GioEntryKind {
-    Directory,
-    Regular,
-    Other,
-}
-
-fn parse_gio_list_line(line: &str) -> Option<(String, u64, GioEntryKind)> {
-    let trimmed = line.trim_end_matches(['\r', '\n']);
-    if trimmed.is_empty() {
-        return None;
-    }
-    let mut parts = trimmed.rsplitn(3, '\t');
-    let kind_raw = parts.next()?.trim();
-    let size_raw = parts.next()?.trim();
-    let name = parts.next()?;
-    if name.is_empty() {
-        return None;
-    }
-    let bytes = size_raw.parse::<u64>().unwrap_or(0);
-    let kind = match kind_raw {
-        "(directory)" => GioEntryKind::Directory,
-        "(regular)" => GioEntryKind::Regular,
-        _ => GioEntryKind::Other,
-    };
-    Some((name.to_string(), bytes, kind))
 }
 
 fn resolve_gio_sdr_uri(

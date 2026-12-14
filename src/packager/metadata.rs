@@ -654,8 +654,9 @@ impl<'a> KfxPackager<'a> {
             (sym_sections, IonValue::List(section_sym_vals)),
         ]);
 
-        let max_sym = FIRST_LOCAL_SYMBOL_ID + symbols.names.len() as u32;
-        let max_id = (max_sym.max(self.next_eid) + 1) as i64;
+        let max_sym = (FIRST_LOCAL_SYMBOL_ID + symbols.names.len() as u32).saturating_sub(1);
+        let max_eid = self.next_eid.saturating_sub(1);
+        let max_id = max_sym.max(max_eid) as i64;
 
         let doc_fields = vec![
             (sym_direction, IonValue::Symbol(sym_ltr)),

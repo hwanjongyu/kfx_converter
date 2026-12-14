@@ -143,6 +143,9 @@ jobs:
           set -euo pipefail
           "target/${{ matrix.target }}/release/kfx-conv" --version
           "target/${{ matrix.target }}/release/kfx-conv" --help >/dev/null
+          test -f "target/${{ matrix.target }}/release/kfx-studio"
+          test -s "target/${{ matrix.target }}/release/kfx-studio"
+          test -x "target/${{ matrix.target }}/release/kfx-studio"
 
       - name: Smoke-test native release binary (Windows)
         if: runner.os == 'Windows'
@@ -152,6 +155,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "target\${{ matrix.target }}\release\kfx-conv.exe" --help | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $studioExe = "target\${{ matrix.target }}\release\kfx-studio.exe"
+          if (-not (Test-Path -Path $studioExe -PathType Leaf)) { throw "Missing $studioExe" }
+          if ((Get-Item $studioExe).Length -le 0) { throw "Empty $studioExe" }
+          $hdr = [System.IO.File]::ReadAllBytes((Resolve-Path $studioExe))
+          if ($hdr.Length -lt 2 -or $hdr[0] -ne 0x4D -or $hdr[1] -ne 0x5A) { throw "Invalid PE signature on $studioExe" }
 
       - name: Package release archive (Unix)
         if: runner.os != 'Windows'
@@ -165,6 +173,9 @@ jobs:
           [ -f README.md ] && cp README.md "$STAGE_DIR/" || true
           [ -f LICENSE ] && cp LICENSE "$STAGE_DIR/" || true
           tar -czf "${STAGE_DIR}.tar.gz" "$STAGE_DIR"
+          ARCHIVE_LISTING=$(tar -tzf "${STAGE_DIR}.tar.gz")
+          printf '%s\n' "$ARCHIVE_LISTING" | grep -qx "${STAGE_DIR}/kfx-conv"
+          printf '%s\n' "$ARCHIVE_LISTING" | grep -qx "${STAGE_DIR}/kfx-studio"
           if command -v sha256sum >/dev/null 2>&1; then
             sha256sum "${STAGE_DIR}.tar.gz" > "${STAGE_DIR}.tar.gz.sha256"
           else
@@ -182,6 +193,16 @@ jobs:
           if (Test-Path README.md) { Copy-Item README.md "$stageDir\" }
           if (Test-Path LICENSE) { Copy-Item LICENSE "$stageDir\" }
           Compress-Archive -Path "$stageDir" -DestinationPath "$stageDir.zip" -Force
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead("$PWD\$stageDir.zip")
+          try {
+            foreach ($required in @("$stageDir/kfx-conv.exe", "$stageDir/kfx-studio.exe")) {
+              $entry = $zip.GetEntry($required)
+              if ($null -eq $entry -or $entry.Length -le 0) { throw "Archive missing or empty entry: $required" }
+            }
+          } finally {
+            $zip.Dispose()
+          }
           $hash = (Get-FileHash "$stageDir.zip" -Algorithm SHA256).Hash.ToLower()
           [System.IO.File]::WriteAllText("$PWD\$stageDir.zip.sha256", "$hash  $stageDir.zip`n", [System.Text.UTF8Encoding]::new($false))
 

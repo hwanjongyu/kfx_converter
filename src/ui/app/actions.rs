@@ -276,6 +276,112 @@ impl Drop for DeleteGuard {
     }
 }
 
+enum GuardTarget {
+    Live(WeakEntity<KindleStudio>, AsyncApp),
+    #[cfg(test)]
+    Test(std::rc::Rc<std::cell::RefCell<KindleStudio>>),
+}
+
+struct DeviceRefreshGuard {
+    target: GuardTarget,
+    generation: u64,
+    armed: bool,
+}
+
+impl DeviceRefreshGuard {
+    fn new(entity: WeakEntity<KindleStudio>, cx: AsyncApp, generation: u64) -> Self {
+        Self {
+            target: GuardTarget::Live(entity, cx),
+            generation,
+            armed: true,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_for_test(
+        studio: std::rc::Rc<std::cell::RefCell<KindleStudio>>,
+        generation: u64,
+    ) -> Self {
+        Self {
+            target: GuardTarget::Test(studio),
+            generation,
+            armed: true,
+        }
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DeviceRefreshGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let generation = self.generation;
+        match &mut self.target {
+            GuardTarget::Live(entity, cx) => {
+                let _ = entity.update(cx, |this, cx| {
+                    if this.rollback_refresh_guard(generation) {
+                        cx.notify();
+                    }
+                });
+            }
+            #[cfg(test)]
+            GuardTarget::Test(studio) => {
+                studio.borrow_mut().rollback_refresh_guard(generation);
+            }
+        }
+    }
+}
+
+struct EjectGuard {
+    target: GuardTarget,
+    armed: bool,
+}
+
+impl EjectGuard {
+    fn new(entity: WeakEntity<KindleStudio>, cx: AsyncApp) -> Self {
+        Self {
+            target: GuardTarget::Live(entity, cx),
+            armed: true,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_for_test(studio: std::rc::Rc<std::cell::RefCell<KindleStudio>>) -> Self {
+        Self {
+            target: GuardTarget::Test(studio),
+            armed: true,
+        }
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for EjectGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        match &mut self.target {
+            GuardTarget::Live(entity, cx) => {
+                let _ = entity.update(cx, |this, cx| {
+                    this.rollback_eject_guard();
+                    cx.notify();
+                });
+            }
+            #[cfg(test)]
+            GuardTarget::Test(studio) => {
+                studio.borrow_mut().rollback_eject_guard();
+            }
+        }
+    }
+}
+
 pub(super) fn should_continue_scan_poll(
     update_ok: bool,
     generation_matches: bool,
@@ -396,7 +502,12 @@ fn spawn_file_manager(dir: &Path) -> Result<(), String> {
         ));
     }
 
-    let mut cmd = build_file_manager_command(&canon)?;
+    #[cfg(windows)]
+    let launch_dir = crate::state::strip_windows_extended_prefix(canon);
+    #[cfg(not(windows))]
+    let launch_dir = canon;
+
+    let mut cmd = build_file_manager_command(&launch_dir)?;
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -411,9 +522,13 @@ fn spawn_file_manager(dir: &Path) -> Result<(), String> {
         }
     }
 
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to open output folder '{}': {}", canon.display(), e))?;
+    let child = cmd.spawn().map_err(|e| {
+        format!(
+            "Failed to open output folder '{}': {}",
+            launch_dir.display(),
+            e
+        )
+    })?;
 
     let mut children = FILE_MANAGER_CHILDREN
         .lock()
@@ -523,6 +638,26 @@ impl KindleStudio {
             })
     }
 
+    fn matching_folder_item_indices(
+        &self,
+        path: &Path,
+        canonical_hint: Option<&Path>,
+    ) -> Vec<usize> {
+        let norm_hint = canonical_hint.filter(|norm| !norm.as_os_str().is_empty());
+        self.folder_state
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, item)| {
+                if item.path == path || norm_hint.is_some_and(|norm| item.canonical_path == norm) {
+                    Some(idx)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
     pub(super) fn apply_conversion_progress(
         &mut self,
         task_id: u64,
@@ -566,25 +701,29 @@ impl KindleStudio {
             .active_canonical_by_raw
             .get(target_path)
             .map(PathBuf::as_path);
-        if let Some(idx) = self.find_folder_item_index(target_path, norm_opt)
-            && matches!(
+        let mut items_dirty = false;
+        for idx in self.matching_folder_item_indices(target_path, norm_opt) {
+            if matches!(
                 self.folder_state.items[idx].status,
                 LocalEpubStatus::InQueue | LocalEpubStatus::Processing { .. }
-            )
-        {
-            let next_pct = match &self.folder_state.items[idx].status {
-                LocalEpubStatus::Processing { progress: prev, .. } => pct_u8.max(*prev),
-                _ => pct_u8,
-            };
-            let next_item_status = LocalEpubStatus::Processing {
-                stage: display_stage.clone(),
-                progress: next_pct,
-            };
-            if self.folder_state.items[idx].status != next_item_status {
-                self.folder_state.items[idx].status = next_item_status;
-                self.mark_folder_items_dirty();
-                changed = true;
+            ) {
+                let next_pct = match &self.folder_state.items[idx].status {
+                    LocalEpubStatus::Processing { progress: prev, .. } => pct_u8.max(*prev),
+                    _ => pct_u8,
+                };
+                let next_item_status = LocalEpubStatus::Processing {
+                    stage: display_stage.clone(),
+                    progress: next_pct,
+                };
+                if self.folder_state.items[idx].status != next_item_status {
+                    self.folder_state.items[idx].status = next_item_status;
+                    items_dirty = true;
+                    changed = true;
+                }
             }
+        }
+        if items_dirty {
+            self.mark_folder_items_dirty();
         }
 
         if batch_generation == Some(self.batch_generation)
@@ -776,6 +915,21 @@ impl KindleStudio {
         self.refresh_device_internal(true, cx);
     }
 
+    pub(super) fn rollback_refresh_guard(&mut self, generation: u64) -> bool {
+        if self.active_refresh_generation == Some(generation) {
+            self.active_refresh_generation = None;
+            self.device_refresh_in_flight = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn rollback_eject_guard(&mut self) {
+        self.eject_in_progress = false;
+        self.device_refresh_generation = self.device_refresh_generation.wrapping_add(1);
+    }
+
     pub(super) fn try_begin_refresh_state(&mut self, clear_status: bool) -> Option<u64> {
         if self.eject_in_progress {
             return None;
@@ -799,6 +953,7 @@ impl KindleStudio {
         };
 
         cx.spawn(async move |this, cx| {
+            let mut refresh_guard = DeviceRefreshGuard::new(this.clone(), cx.clone(), generation);
             let (device, files) = cx
                 .background_executor()
                 .spawn(async move {
@@ -808,6 +963,7 @@ impl KindleStudio {
                 })
                 .await;
 
+            refresh_guard.disarm();
             this.update(cx, |this, cx| {
                 let was_active_task = this.active_refresh_generation == Some(generation);
                 if was_active_task {
@@ -863,11 +1019,13 @@ impl KindleStudio {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
+            let mut eject_guard = EjectGuard::new(this.clone(), cx.clone());
             let res = cx
                 .background_executor()
                 .spawn(async move { eject_kindle_device(&device) })
                 .await;
 
+            eject_guard.disarm();
             this.update(cx, |this, cx| {
                 this.eject_in_progress = false;
                 this.device_refresh_generation = this.device_refresh_generation.wrapping_add(1);
@@ -1627,16 +1785,17 @@ impl KindleStudio {
                                 bp.current_filename = filename.clone();
                                 bp.current_stage = "Starting...".into();
                             }
-                            if let Some(item) = this
-                                .folder_state
-                                .items
-                                .iter_mut()
-                                .find(|i| i.path == path_buf)
-                            {
-                                item.status = LocalEpubStatus::Processing {
-                                    stage: "Starting...".into(),
-                                    progress: 5,
-                                };
+                            let norm_opt = this.active_canonical_by_raw.get(&path_buf).cloned();
+                            let indices =
+                                this.matching_folder_item_indices(&path_buf, norm_opt.as_deref());
+                            if !indices.is_empty() {
+                                for idx in indices {
+                                    this.folder_state.items[idx].status =
+                                        LocalEpubStatus::Processing {
+                                            stage: "Starting...".into(),
+                                            progress: 5,
+                                        };
+                                }
                                 this.mark_folder_items_dirty();
                             }
                             cx.notify();
@@ -1765,8 +1924,9 @@ impl KindleStudio {
             .unwrap_or_else(|| path.to_path_buf());
         if self.active_conversion_paths.contains(&norm)
             || self
-                .find_folder_item_index(path, Some(&norm))
-                .is_some_and(|idx| {
+                .matching_folder_item_indices(path, Some(&norm))
+                .into_iter()
+                .any(|idx| {
                     matches!(
                         self.folder_state.items[idx].status,
                         LocalEpubStatus::InQueue | LocalEpubStatus::Processing { .. }
@@ -1804,6 +1964,30 @@ impl KindleStudio {
         self.enqueue_drop_epub_jobs(vec![(path, norm, size_opt)], run_settings, cx);
     }
 
+    pub(super) fn apply_empty_incoming_path_feedback(&mut self, incoming: &Path) -> bool {
+        if self.drop_active_workers != 0 || !self.drop_queue_is_empty() || self.is_batch_active() {
+            return false;
+        }
+        let label = incoming
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("item");
+        let msg = match std::fs::symlink_metadata(incoming) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                format!("Skipped symlinked path '{}'.", label)
+            }
+            Ok(meta) if meta.file_type().is_dir() => {
+                format!("No EPUB files found in folder '{}'.", label)
+            }
+            _ => format!(
+                "Skipped '{}': only .epub files or folders containing .epub files are supported.",
+                label
+            ),
+        };
+        self.status_message = Some((msg, false));
+        true
+    }
+
     pub fn handle_incoming_path(&mut self, path: &Path, cx: &mut Context<Self>) {
         if self.eject_in_progress {
             self.status_message = Some((
@@ -1817,10 +2001,19 @@ impl KindleStudio {
         cx.spawn(async move |this, cx| {
             let discovered = cx
                 .background_executor()
-                .spawn(async move { collect_incoming_epub_paths(&incoming) })
+                .spawn({
+                    let incoming = incoming.clone();
+                    async move { collect_incoming_epub_paths(&incoming) }
+                })
                 .await;
 
             if discovered.is_empty() {
+                this.update(cx, |this, cx| {
+                    if this.apply_empty_incoming_path_feedback(&incoming) {
+                        cx.notify();
+                    }
+                })
+                .ok();
                 return;
             }
             this.update(cx, |this, cx| {
@@ -1834,11 +2027,6 @@ impl KindleStudio {
             .ok();
         })
         .detach();
-    }
-
-    #[allow(dead_code)]
-    pub fn process_epub_file(&mut self, path: &Path, cx: &mut Context<Self>) {
-        self.handle_incoming_path(path, cx);
     }
 
     pub(super) fn enqueue_drop_jobs_state(
@@ -1861,7 +2049,7 @@ impl KindleStudio {
                 skipped_duplicates += 1;
                 continue;
             }
-            if let Some(idx) = self.find_folder_item_index(&path, Some(&norm)) {
+            for idx in self.matching_folder_item_indices(&path, Some(&norm)) {
                 self.folder_state.items[idx].status = LocalEpubStatus::InQueue;
                 folder_dirty = true;
             }
@@ -1992,11 +2180,14 @@ impl KindleStudio {
             t.progress = 0.05;
         }
         let norm_opt = self.active_canonical_by_raw.get(path).map(PathBuf::as_path);
-        if let Some(idx) = self.find_folder_item_index(path, norm_opt) {
-            self.folder_state.items[idx].status = LocalEpubStatus::Processing {
-                stage: "Starting...".into(),
-                progress: 5,
-            };
+        let indices = self.matching_folder_item_indices(path, norm_opt);
+        if !indices.is_empty() {
+            for idx in indices {
+                self.folder_state.items[idx].status = LocalEpubStatus::Processing {
+                    stage: "Starting...".into(),
+                    progress: 5,
+                };
+            }
             self.mark_folder_items_dirty();
         }
     }
