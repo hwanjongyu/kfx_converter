@@ -1002,8 +1002,8 @@ impl<'a> KfxPreflightValidator<'a> {
             });
         };
         let text_utf16_len =
-            Self::resolve_content_ref_utf16_len(fields, ctx.content_segment_utf16_lens).or_else(
-                || {
+            Self::resolve_content_ref_utf16_len(fields, ctx.content_segment_utf16_lens)
+                .or_else(|| {
                     fields
                         .iter()
                         .find(|(k, _)| *k == SYM_ID)
@@ -1011,8 +1011,10 @@ impl<'a> KfxPreflightValidator<'a> {
                             IonValue::Int(eid) => ctx.eid_text_utf16_lens.get(eid).copied(),
                             _ => None,
                         })
-                },
-            );
+                })
+                .or_else(|| {
+                    (referrer.chunk_type == SYM_STORYLINE && !events.is_empty()).then_some(0)
+                });
         Self::validate_all_style_events(referrer, events, text_utf16_len)?;
         Ok(())
     }

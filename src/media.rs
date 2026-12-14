@@ -214,24 +214,21 @@ impl CoverOptimizer {
         let known_raster = has_known_raster_magic(data);
         let needs_jpeg_reencode = is_jpeg && is_cmyk_or_non_baseline_jpeg(data);
 
-        // Fast-path: query header dimensions without full raster pixel decode
-        if let Some((w, h)) = Self::get_image_dimensions(data) {
-            if w > MAX_SAFE_IMAGE_DIMENSION
+        // Fast bomb guard: reject oversized dimensions from header before allocating decode buffers
+        if let Some((w, h)) = Self::get_image_dimensions(data)
+            && (w > MAX_SAFE_IMAGE_DIMENSION
                 || h > MAX_SAFE_IMAGE_DIMENSION
-                || (w as u64) * (h as u64) > MAX_SAFE_IMAGE_PIXELS
-            {
-                return Err(CoverError::ImageTooLarge(w, h));
-            }
-            if w <= max_dim && h <= max_dim && known_raster && !needs_jpeg_reencode {
-                return Ok(data.to_vec());
-            }
+                || (w as u64) * (h as u64) > MAX_SAFE_IMAGE_PIXELS)
+        {
+            return Err(CoverError::ImageTooLarge(w, h));
         }
 
+        // Unconditionally validate pixel decodability within memory/dimension limits
         let img = Self::decode_with_safety_limits(data)?;
         let (w, h) = (img.width(), img.height());
 
         if w <= max_dim && h <= max_dim && known_raster && !needs_jpeg_reencode {
-            // Already safe dimensions and standard baseline format, zero-cost bypass
+            // Already safe dimensions and standard baseline format; return original bytes without re-encoding
             return Ok(data.to_vec());
         }
 

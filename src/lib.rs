@@ -21,7 +21,7 @@ pub use container::{ChunkEntry, ContainerError, ContainerHeader, KfxContainer, K
 pub use enhancements::{
     CoverError, CoverOptimizer, WordWiseBuilder, WordWiseGloss, WordWisePacingConfig,
 };
-pub use epub::{EpubError, EpubReader};
+pub use epub::{EpubError, EpubReadOutcome, EpubReader};
 pub use ion::{IonError, IonReader, IonValue, IonWriter, encode_varuint, wrap_enty_header};
 pub use ir::{
     BlockStyle, BookIR, ContentType, DropCapStyle, FontSizeBucket, SpanStyles, TextAlignment,
@@ -33,6 +33,7 @@ pub use pipeline::{
 };
 pub use symbols::{KFX_SYMBOL_TABLE, KfxSymbol, symbol_id, symbol_name};
 pub use sync::{KindleBookFile, KindleSync, SyncError};
+pub use util::{format_file_size, format_relative_time};
 pub use validator::{KfxPreflightValidator, ValidationError, ValidationReport};
 
 #[cfg(test)]

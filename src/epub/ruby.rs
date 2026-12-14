@@ -86,6 +86,8 @@ impl RubyState {
             }
             b"ruby" => {
                 self.in_ruby = false;
+                self.in_rt = false;
+                self.in_rp = false;
                 Self::push_trimmed_segment(&mut self.current_base, &mut self.ruby_bases);
                 Self::push_trimmed_segment(&mut self.current_rt, &mut self.ruby_rts);
                 true

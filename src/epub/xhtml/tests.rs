@@ -1907,3 +1907,103 @@ fn test_p2_9_link_pseudo_parser_caching_integration() {
         "{href3:?}"
     );
 }
+
+#[test]
+fn test_p2_1_unclosed_nested_eof_and_stray_ruby_flushing() {
+    let parse = |html: &str| parse_xhtml_with_manifest(html, &HashMap::new());
+
+    // 1. Unclosed <ruby> before </p>
+    let (blocks_p, _) = parse("<html><body><p><ruby>漢<rt>かん</p><p>Next</p></body></html>");
+    assert_eq!(blocks_p.len(), 2);
+    let Block::Paragraph { spans: p1, .. } = &blocks_p[0] else {
+        panic!("Expected Paragraph 1");
+    };
+    assert_eq!(p1.len(), 1);
+    assert_eq!(p1[0].text, "漢");
+    assert_eq!(p1[0].ruby.as_deref(), Some("かん"));
+    let Block::Paragraph { spans: p2, .. } = &blocks_p[1] else {
+        panic!("Expected Paragraph 2");
+    };
+    assert_eq!(p2.len(), 1);
+    assert_eq!(p2[0].text, "Next");
+    assert_eq!(p2[0].ruby, None);
+
+    // 2. Unclosed <ruby> before </h1>
+    let (blocks_h, _) = parse("<html><body><h1><ruby>章<rt>しょう</h1><p>Body</p></body></html>");
+    assert_eq!(blocks_h.len(), 2);
+    let Block::Heading {
+        level, spans: h1, ..
+    } = &blocks_h[0]
+    else {
+        panic!("Expected Heading 1");
+    };
+    assert_eq!(*level, 1);
+    assert_eq!(h1[0].text, "章");
+    assert_eq!(h1[0].ruby.as_deref(), Some("しょう"));
+    let Block::Paragraph { spans: body, .. } = &blocks_h[1] else {
+        panic!("Expected Body paragraph");
+    };
+    assert_eq!(body[0].text, "Body");
+
+    // 3. Nested / back-to-back unclosed <ruby>
+    let (blocks_nested, _) =
+        parse("<html><body><p><ruby>東<rt>とう<ruby>京<rt>きょう</ruby></p></body></html>");
+    assert_eq!(blocks_nested.len(), 1);
+    let Block::Paragraph { spans: np, .. } = &blocks_nested[0] else {
+        panic!("Expected Paragraph for nested ruby");
+    };
+    assert_eq!(np.len(), 2);
+    assert_eq!(np[0].text, "東");
+    assert_eq!(np[0].ruby.as_deref(), Some("とう"));
+    assert_eq!(np[1].text, "京");
+    assert_eq!(np[1].ruby.as_deref(), Some("きょう"));
+
+    // 4. Unclosed <ruby> inside <td> and <li>
+    let (blocks_tbl, _) = parse(
+        "<html><body><table><tr><td><ruby>表<rt>ひょう</td><td>After</td></tr></table></body></html>",
+    );
+    let Block::Table { cell_spans, .. } = &blocks_tbl[0] else {
+        panic!("Expected Table block");
+    };
+    assert_eq!(cell_spans[0][0][0].text, "表");
+    assert_eq!(cell_spans[0][0][0].ruby.as_deref(), Some("ひょう"));
+    assert_eq!(cell_spans[0][1][0].text, "After");
+    assert_eq!(cell_spans[0][1][0].ruby, None);
+
+    let (blocks_li, _) =
+        parse("<html><body><ul><li><ruby>項<rt>こう</li><li>Two</li></ul></body></html>");
+    let Block::List { items, .. } = &blocks_li[0] else {
+        panic!("Expected List block");
+    };
+    let Block::Paragraph { spans: li0, .. } = &items[0][0] else {
+        panic!("Expected List item 0 paragraph");
+    };
+    assert_eq!(li0[0].text, "項");
+    assert_eq!(li0[0].ruby.as_deref(), Some("こう"));
+    let Block::Paragraph { spans: li1, .. } = &items[1][0] else {
+        panic!("Expected List item 1 paragraph");
+    };
+    assert_eq!(li1[0].text, "Two");
+
+    // 5. Unclosed <ruby> at EOF (no </ruby> or </p>)
+    let (blocks_eof, _) = parse("<html><body><p><ruby>終<rt>おわり");
+    assert_eq!(blocks_eof.len(), 1);
+    let Block::Paragraph { spans: eof_p, .. } = &blocks_eof[0] else {
+        panic!("Expected Paragraph at EOF");
+    };
+    assert_eq!(eof_p[0].text, "終");
+    assert_eq!(eof_p[0].ruby.as_deref(), Some("おわり"));
+
+    // 6. Stray </ruby> without open <ruby> must preserve pending_anchors
+    let (blocks_stray, _) = parse(r#"<html><body><p id="anc1"></ruby>Text</p></body></html>"#);
+    assert_eq!(blocks_stray.len(), 1);
+    let Block::Paragraph { spans: sp, .. } = &blocks_stray[0] else {
+        panic!("Expected Paragraph for stray </ruby>");
+    };
+    assert!(
+        sp.iter()
+            .any(|s| s.anchor_id.as_deref() == Some("anc1") && s.text == "Text"),
+        "Stray </ruby> must not pop unrelated pending_anchors: {:?}",
+        sp
+    );
+}

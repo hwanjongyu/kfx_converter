@@ -294,6 +294,9 @@ fn main() {
                 if report.cover_optimized {
                     println!("  [ENHANCEMENT] Cover normalized to baseline JPEG");
                 }
+                for warning in &report.warnings {
+                    eprintln!("Warning: {warning}");
+                }
                 if let Some(err) = &report.word_wise_error {
                     eprintln!("Warning: Word Wise generation failed: {err}");
                 }

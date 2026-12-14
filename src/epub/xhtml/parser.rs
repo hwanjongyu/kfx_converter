@@ -384,8 +384,38 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
         }
     }
 
+    fn flush_open_ruby(&mut self, inside_cell: bool) {
+        if !self.ruby.in_ruby {
+            return;
+        }
+        self.ruby.on_end_tag(b"ruby");
+        let attrs = resolve_active_span_attrs(&self.style_stack);
+        let effective_anchor = if attrs.anchor.is_some() {
+            for frame in self.style_stack.iter_mut().rev() {
+                if let StyleFrameKind::Inline {
+                    tag, emitted_span, ..
+                } = frame
+                    && tag.as_slice() == b"a"
+                {
+                    *emitted_span = true;
+                    break;
+                }
+            }
+            attrs.anchor
+        } else {
+            self.pending_anchors.pop_front()
+        };
+        let mut ruby = std::mem::take(&mut self.ruby);
+        {
+            let (_, target_spans) = self.active_span_targets(inside_cell);
+            ruby.emit_spans(attrs.style, &effective_anchor, &attrs.href, target_spans);
+        }
+        self.ruby = ruby;
+    }
+
     fn flush_open_paragraph(&mut self) {
         if self.in_p {
+            self.flush_open_ruby(false);
             self.flush_current_span();
             self.drain_block_anchors_for_scope(AnchorScope::Paragraph);
             if !self.current_spans.is_empty() {
@@ -416,6 +446,7 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
 
     fn flush_open_heading(&mut self) {
         if self.in_heading {
+            self.flush_open_ruby(false);
             self.flush_current_span();
             self.drain_block_anchors_for_scope(AnchorScope::Heading);
             if !self.current_spans.is_empty() {
@@ -445,6 +476,7 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
             return;
         }
         self.in_li = false;
+        self.flush_open_ruby(false);
         self.flush_current_span();
         self.drain_block_anchors_for_scope(AnchorScope::ListItem);
         if !self.current_spans.is_empty() {
@@ -566,6 +598,16 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
     }
 
     fn finalize_table_frame(&mut self) {
+        if let Some((in_caption, in_cell)) =
+            self.table_stack.last().map(|f| (f.in_caption, f.in_cell))
+        {
+            if in_caption {
+                self.flush_open_ruby(false);
+            }
+            if in_cell {
+                self.flush_open_ruby(true);
+            }
+        }
         if let Some(mut frame) = self.table_stack.pop() {
             if frame.in_caption {
                 Self::finish_open_caption_frame(
@@ -883,6 +925,11 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
 
         match local_bytes {
             b"td" | b"th" => {
+                if self.table_overflow_depth == 0
+                    && self.table_stack.last().is_some_and(|t| t.in_cell)
+                {
+                    self.flush_open_ruby(true);
+                }
                 if self.table_overflow_depth == 0
                     && let Some(top) = self.table_stack.last_mut()
                 {
@@ -1366,6 +1413,7 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                     self.flush_open_paragraph();
                     self.flush_open_heading();
                     if self.in_li {
+                        self.flush_open_ruby(false);
                         self.flush_current_span();
                         if self
                             .current_spans
@@ -1383,27 +1431,31 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                         }
                     }
                 } else if self.table_overflow_depth == 0
-                    && let Some(parent) = self.table_stack.last_mut()
-                    && parent.in_cell
+                    && self.table_stack.last().is_some_and(|p| p.in_cell)
                 {
-                    Self::flush_span_into(
-                        &mut parent.current_cell_text,
-                        &mut parent.current_cell_spans,
-                        &mut self.style_stack,
-                        &mut self.pending_anchors,
-                    );
-                    if let Some(mark) = parent.cell_anchor_mark
-                        && self.pending_anchors.len() > mark
+                    self.flush_open_ruby(true);
+                    if let Some(parent) = self.table_stack.last_mut()
+                        && parent.in_cell
                     {
-                        let mut rest = self.pending_anchors.split_off(mark);
-                        while let Some(pa) = rest.pop_front() {
-                            parent.current_cell_spans.push(TextSpan {
-                                text: String::new(),
-                                style: None,
-                                anchor_id: Some(pa),
-                                href: None,
-                                ruby: None,
-                            });
+                        Self::flush_span_into(
+                            &mut parent.current_cell_text,
+                            &mut parent.current_cell_spans,
+                            &mut self.style_stack,
+                            &mut self.pending_anchors,
+                        );
+                        if let Some(mark) = parent.cell_anchor_mark
+                            && self.pending_anchors.len() > mark
+                        {
+                            let mut rest = self.pending_anchors.split_off(mark);
+                            while let Some(pa) = rest.pop_front() {
+                                parent.current_cell_spans.push(TextSpan {
+                                    text: String::new(),
+                                    style: None,
+                                    anchor_id: Some(pa),
+                                    href: None,
+                                    ruby: None,
+                                });
+                            }
                         }
                     }
                 }
@@ -1430,6 +1482,17 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                 }
             }
             b"caption" => {
+                if self.table_overflow_depth == 0
+                    && let Some((in_cell, in_caption)) =
+                        self.table_stack.last().map(|t| (t.in_cell, t.in_caption))
+                {
+                    if in_cell {
+                        self.flush_open_ruby(true);
+                    }
+                    if in_caption {
+                        self.flush_open_ruby(false);
+                    }
+                }
                 if self.table_overflow_depth == 0
                     && let Some(top) = self.table_stack.last_mut()
                 {
@@ -1460,6 +1523,17 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
             }
             b"tr" => {
                 if self.table_overflow_depth == 0
+                    && let Some((in_caption, in_cell)) =
+                        self.table_stack.last().map(|t| (t.in_caption, t.in_cell))
+                {
+                    if in_caption {
+                        self.flush_open_ruby(false);
+                    }
+                    if in_cell {
+                        self.flush_open_ruby(true);
+                    }
+                }
+                if self.table_overflow_depth == 0
                     && let Some(top) = self.table_stack.last_mut()
                 {
                     if top.in_caption {
@@ -1488,6 +1562,16 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                 }
             }
             b"th" | b"td" if self.table_overflow_depth == 0 && !self.table_stack.is_empty() => {
+                if let Some((in_caption, in_cell)) =
+                    self.table_stack.last().map(|t| (t.in_caption, t.in_cell))
+                {
+                    if in_caption {
+                        self.flush_open_ruby(false);
+                    }
+                    if in_cell {
+                        self.flush_open_ruby(true);
+                    }
+                }
                 if let Some(top) = self.table_stack.last_mut() {
                     if top.in_caption {
                         Self::finish_open_caption_frame(
@@ -1546,6 +1630,7 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                 {
                     self.open_implicit_paragraph();
                 }
+                self.flush_open_ruby(inside_cell);
                 let mut style_stack = std::mem::take(&mut self.style_stack);
                 let mut pending_anchors = std::mem::take(&mut self.pending_anchors);
                 {
@@ -2283,6 +2368,7 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                         | b"ol"
                         | b"li"
                 ) {
+                    self.flush_open_ruby(true);
                     if let Some(top) = self.table_stack.last_mut() {
                         Self::flush_span_into(
                             &mut top.current_cell_text,
@@ -2326,6 +2412,11 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
         match local_bytes {
             b"th" | b"td" => {
                 if self.table_overflow_depth == 0
+                    && self.table_stack.last().is_some_and(|t| t.in_cell)
+                {
+                    self.flush_open_ruby(true);
+                }
+                if self.table_overflow_depth == 0
                     && let Some(top) = self.table_stack.last_mut()
                     && top.in_cell
                 {
@@ -2338,6 +2429,11 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                 }
             }
             b"tr" => {
+                if self.table_overflow_depth == 0
+                    && self.table_stack.last().is_some_and(|t| t.in_cell)
+                {
+                    self.flush_open_ruby(true);
+                }
                 if self.table_overflow_depth == 0
                     && let Some(top) = self.table_stack.last_mut()
                 {
@@ -2357,6 +2453,11 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                 }
             }
             b"caption" => {
+                if self.table_overflow_depth == 0
+                    && self.table_stack.last().is_some_and(|t| t.in_caption)
+                {
+                    self.flush_open_ruby(false);
+                }
                 if self.table_overflow_depth == 0
                     && let Some(top) = self.table_stack.last_mut()
                     && top.in_caption
@@ -2423,29 +2524,7 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                 self.ruby.on_end_tag(local_bytes);
             }
             b"ruby" => {
-                self.ruby.on_end_tag(b"ruby");
-                let attrs = resolve_active_span_attrs(&self.style_stack);
-                let effective_anchor = if attrs.anchor.is_some() {
-                    for frame in self.style_stack.iter_mut().rev() {
-                        if let StyleFrameKind::Inline {
-                            tag, emitted_span, ..
-                        } = frame
-                            && tag.as_slice() == b"a"
-                        {
-                            *emitted_span = true;
-                            break;
-                        }
-                    }
-                    attrs.anchor
-                } else {
-                    self.pending_anchors.pop_front()
-                };
-                let mut ruby = std::mem::take(&mut self.ruby);
-                {
-                    let (_, target_spans) = self.active_span_targets(inside_cell);
-                    ruby.emit_spans(attrs.style, &effective_anchor, &attrs.href, target_spans);
-                }
-                self.ruby = ruby;
+                self.flush_open_ruby(inside_cell);
             }
             b"b" | b"strong" | b"i" | b"em" | b"u" | b"del" | b"s" | b"strike" | b"sup"
             | b"sub" | b"code" | b"tt" | b"kbd" | b"samp" | b"pre" | b"span" | b"abbr"
@@ -2534,6 +2613,7 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                 eprintln!("[WARN] {}", warning);
             }
         }
+        self.flush_open_ruby(self.in_table_cell());
         self.flush_open_paragraph();
         self.flush_open_heading();
         while !self.table_stack.is_empty() {

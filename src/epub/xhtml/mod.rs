@@ -247,6 +247,28 @@ pub(crate) fn parse_xhtml_with_css_context_and_cache(
     )
 }
 
+/// Parses XHTML with book CSS, optional chapter link context, an optional shared
+/// `ElementStyleCache`, and an optional warning collector for non-fatal XML syntax issues.
+pub(crate) fn parse_xhtml_with_css_context_cache_and_warnings(
+    xhtml: &str,
+    href_to_id: &HashMap<String, String>,
+    href_lc_to_id: Option<&HashMap<String, String>>,
+    book_css: &CssStylesheet,
+    link_ctx: Option<&XhtmlLinkContext<'_>>,
+    shared_cache: Option<&crate::css::ElementStyleCache>,
+    warnings: Option<&mut Vec<String>>,
+) -> (Vec<Block>, HashMap<String, String>) {
+    parse_xhtml_core(
+        xhtml,
+        href_to_id,
+        href_lc_to_id,
+        book_css,
+        link_ctx,
+        shared_cache,
+        warnings,
+    )
+}
+
 fn parse_xhtml_core(
     xhtml: &str,
     href_to_id: &HashMap<String, String>,

@@ -13,18 +13,17 @@ mod tests;
 use crate::container::KfxEntity;
 use crate::ion::{IonReader, IonValue};
 use crate::ir::{is_allowlisted_external_uri, str_utf16_len};
-#[cfg(test)]
-use crate::symbols::SYM_STYLE;
 use crate::symbols::{
     FIRST_LOCAL_SYMBOL_ID, KfxSymbol, LocalSymbols, SINGLETON_ID, SYM_ANCHOR, SYM_BOOK_METADATA,
     SYM_CONTAINER_ENTITY_MAP, SYM_CONTENT, SYM_CONTENT_FEATURES, SYM_DOCUMENT_DATA, SYM_FOOTNOTE,
     SYM_METADATA, SYM_POPUP, SYM_POPUP_TEXT, SYM_SECTION, SYM_SECTION_POSITION_ID_MAP,
-    SYM_STORYLINE, SYM_YJ_LOCATION_PID_MAP, SYM_YJ_NOTE, symbol_name,
+    SYM_STORYLINE, SYM_STYLE, SYM_YJ_LOCATION_PID_MAP, SYM_YJ_NOTE, symbol_name,
 };
 use std::collections::{HashMap, HashSet};
 use walk::WalkContext;
 
 pub(super) const SYM_NAME: u32 = KfxSymbol::Name as u32;
+pub(super) const SYM_STYLE_NAME: u32 = KfxSymbol::StyleName as u32;
 pub(super) const SYM_STYLE_EVENTS: u32 = KfxSymbol::StyleEvents as u32;
 pub(super) const SYM_OFFSET: u32 = KfxSymbol::Offset as u32;
 pub(super) const SYM_LENGTH: u32 = KfxSymbol::Length as u32;
@@ -514,8 +513,11 @@ impl<'a> KfxPreflightValidator<'a> {
             decoded_entities.push((ent, root_values));
         }
 
-        // 4. Pre-scan $259 storylines and $260 sections for per-EID UTF-16 lengths and image resource refs
-        let mut eid_text_utf16_lens: HashMap<i64, usize> = HashMap::new();
+        // 4. Pre-scan $259 storylines and $260 sections for per-EID UTF-16 lengths and image resource refs.
+        // Non-$145 internal EIDs ($260 section root, $271 image, textless containers) default to UTF-16 length 0
+        // so nonzero offsets against them are rejected.
+        let mut eid_text_utf16_lens: HashMap<i64, usize> =
+            internal_eids.iter().map(|&eid| (eid, 0usize)).collect();
         let mut story_to_resources: HashMap<u32, HashSet<u32>> = HashMap::new();
         for (ent, root_values) in &decoded_entities {
             if ent.chunk_type == SYM_STORYLINE {
@@ -606,6 +608,9 @@ impl<'a> KfxPreflightValidator<'a> {
             walk_ctx.saw_contains = false;
             for val in root_values {
                 self.walk_value(val, ent, &mut walk_ctx, 0)?;
+            }
+            if ent.chunk_type == SYM_STYLE {
+                Self::validate_style_entity(ent, &root_values[0])?;
             }
             if ent.chunk_type == SYM_CONTAINER_ENTITY_MAP && !walk_ctx.saw_contains {
                 return Err(ValidationError::IllegalField {
@@ -709,6 +714,19 @@ impl<'a> KfxPreflightValidator<'a> {
             .filter(|e| e.chunk_type == SYM_SECTION)
             .map(|e| e.entity_id)
             .collect();
+        let section_id_set: HashSet<u32> = section_ids.iter().copied().collect();
+        for e in self
+            .entities
+            .iter()
+            .filter(|e| e.chunk_type == SYM_SECTION_POSITION_ID_MAP)
+        {
+            if !section_id_set.contains(&e.entity_id) {
+                return Err(ValidationError::MissingRequiredEntity {
+                    chunk_type: SYM_SECTION,
+                    name: format!("section ({})", self.resolve_symbol_name(e.entity_id)),
+                });
+            }
+        }
         let has_storyline = self.entities.iter().any(|e| e.chunk_type == SYM_STORYLINE);
 
         if !section_ids.is_empty() {
@@ -787,6 +805,36 @@ impl<'a> KfxPreflightValidator<'a> {
             cur = inner;
         }
         cur
+    }
+
+    fn validate_style_entity(ent: &KfxEntity, root_val: &IonValue) -> Result<(), ValidationError> {
+        let root = Self::unwrap_annotated(root_val);
+        let IonValue::Struct(fields) = root else {
+            return Err(ValidationError::IllegalField {
+                chunk_type: SYM_STYLE,
+                eid: ent.entity_id,
+                field_id: SYM_STYLE_NAME,
+                field_name: "style_name".to_string(),
+                reason: format!("Style ($157) must be a Struct, found {:?}", root),
+            });
+        };
+        match fields
+            .iter()
+            .find(|(k, _)| *k == SYM_STYLE_NAME)
+            .map(|(_, v)| v)
+        {
+            Some(IonValue::Symbol(s)) if *s == ent.entity_id => Ok(()),
+            other => Err(ValidationError::IllegalField {
+                chunk_type: SYM_STYLE,
+                eid: ent.entity_id,
+                field_id: SYM_STYLE_NAME,
+                field_name: "style_name".to_string(),
+                reason: format!(
+                    "Style ($157) 'style_name' ($173) must equal Symbol({}), found {:?}",
+                    ent.entity_id, other
+                ),
+            }),
+        }
     }
 
     /// Validates `$264 position_map`, `$265 position_id_map`, and `$609 section_position_id_map`
@@ -937,6 +985,7 @@ impl<'a> KfxPreflightValidator<'a> {
                     });
                 };
                 let mut prev_pid: Option<usize> = None;
+                let mut prev_pid_end: Option<usize> = None;
                 let mut sec_lengths: HashMap<u32, usize> = HashMap::new();
                 for entry in entries {
                     let IonValue::Struct(efields) = entry else {
@@ -978,7 +1027,7 @@ impl<'a> KfxPreflightValidator<'a> {
                         }
                     };
                     if let Some(prev) = prev_pid
-                        && pid_u < prev
+                        && pid_u <= prev
                     {
                         return Err(ValidationError::IllegalField {
                             chunk_type: SYM_POSITION_ID_MAP,
@@ -986,48 +1035,26 @@ impl<'a> KfxPreflightValidator<'a> {
                             field_id: SYM_PID,
                             field_name: "pid".to_string(),
                             reason: format!(
-                                "position_id_map ($265) pid ($184) {} is not monotonic (previous {})",
+                                "position_id_map ($265) pid ($184) {} must be strictly greater than previous {}",
                                 pid_u, prev
                             ),
                         });
                     }
-                    prev_pid = Some(pid_u);
-
-                    let len_u = if let Some((_, len_val)) =
-                        efields.iter().find(|(k, _)| *k == SYM_LENGTH)
+                    if let Some(prev_end) = prev_pid_end
+                        && pid_u < prev_end
                     {
-                        match len_val {
-                            IonValue::Int(len) => {
-                                let lu = usize::try_from(*len).map_err(|_| {
-                                        ValidationError::IllegalField {
-                                            chunk_type: SYM_POSITION_ID_MAP,
-                                            eid: ent.entity_id,
-                                            field_id: SYM_LENGTH,
-                                            field_name: "length".to_string(),
-                                            reason: format!(
-                                                "position_id_map ($265) 'length' ($144) must be non-negative usize, found {}",
-                                                len
-                                            ),
-                                        }
-                                    })?;
-                                Some(lu)
-                            }
-                            other => {
-                                return Err(ValidationError::IllegalField {
-                                    chunk_type: SYM_POSITION_ID_MAP,
-                                    eid: ent.entity_id,
-                                    field_id: SYM_LENGTH,
-                                    field_name: "length".to_string(),
-                                    reason: format!(
-                                        "position_id_map ($265) 'length' ($144) must be Int, found {:?}",
-                                        other
-                                    ),
-                                });
-                            }
-                        }
-                    } else {
-                        None
-                    };
+                        return Err(ValidationError::IllegalField {
+                            chunk_type: SYM_POSITION_ID_MAP,
+                            eid: ent.entity_id,
+                            field_id: SYM_PID,
+                            field_name: "pid".to_string(),
+                            reason: format!(
+                                "position_id_map ($265) pid ($184) {} overlaps previous range ending at {}",
+                                pid_u, prev_end
+                            ),
+                        });
+                    }
+                    prev_pid = Some(pid_u);
 
                     if let Some((_, eid_val)) = efields.iter().find(|(k, _)| *k == SYM_EID) {
                         let IonValue::Int(eid) = eid_val else {
@@ -1056,10 +1083,71 @@ impl<'a> KfxPreflightValidator<'a> {
                         }
                     }
 
-                    if let (Some((_, IonValue::Symbol(sec_sym))), Some(lu)) =
-                        (efields.iter().find(|(k, _)| *k == SYM_SECTION_NAME), len_u)
-                        && sec_lengths.insert(*sec_sym, lu).is_some()
+                    let sec_sym = match efields
+                        .iter()
+                        .find(|(k, _)| *k == SYM_SECTION_NAME)
+                        .map(|(_, v)| v)
                     {
+                        Some(IonValue::Symbol(s)) if *s != 0 => *s,
+                        other => {
+                            return Err(ValidationError::IllegalField {
+                                chunk_type: SYM_POSITION_ID_MAP,
+                                eid: ent.entity_id,
+                                field_id: SYM_SECTION_NAME,
+                                field_name: "section_name".to_string(),
+                                reason: format!(
+                                    "position_id_map ($265) requires non-zero Symbol 'section_name' ($174), found {:?}",
+                                    other
+                                ),
+                            });
+                        }
+                    };
+
+                    let lu = match efields
+                        .iter()
+                        .find(|(k, _)| *k == SYM_LENGTH)
+                        .map(|(_, v)| v)
+                    {
+                        Some(IonValue::Int(len)) if *len >= 1 => {
+                            usize::try_from(*len).map_err(|_| ValidationError::IllegalField {
+                                chunk_type: SYM_POSITION_ID_MAP,
+                                eid: ent.entity_id,
+                                field_id: SYM_LENGTH,
+                                field_name: "length".to_string(),
+                                reason: format!(
+                                    "position_id_map ($265) 'length' ($144) {} overflows usize",
+                                    len
+                                ),
+                            })?
+                        }
+                        other => {
+                            return Err(ValidationError::IllegalField {
+                                chunk_type: SYM_POSITION_ID_MAP,
+                                eid: ent.entity_id,
+                                field_id: SYM_LENGTH,
+                                field_name: "length".to_string(),
+                                reason: format!(
+                                    "position_id_map ($265) requires positive Int 'length' ($144 >= 1), found {:?}",
+                                    other
+                                ),
+                            });
+                        }
+                    };
+
+                    prev_pid_end = Some(pid_u.checked_add(lu).ok_or_else(|| {
+                        ValidationError::IllegalField {
+                            chunk_type: SYM_POSITION_ID_MAP,
+                            eid: ent.entity_id,
+                            field_id: SYM_LENGTH,
+                            field_name: "length".to_string(),
+                            reason: format!(
+                                "position_id_map ($265) pid {} + length {} overflows usize",
+                                pid_u, lu
+                            ),
+                        }
+                    })?);
+
+                    if sec_lengths.insert(sec_sym, lu).is_some() {
                         return Err(ValidationError::IllegalField {
                             chunk_type: SYM_POSITION_ID_MAP,
                             eid: ent.entity_id,
@@ -1088,22 +1176,23 @@ impl<'a> KfxPreflightValidator<'a> {
                         ),
                     });
                 };
-                if let Some((_, sec_name_val)) = fields.iter().find(|(k, _)| *k == SYM_SECTION_NAME)
+                match fields
+                    .iter()
+                    .find(|(k, _)| *k == SYM_SECTION_NAME)
+                    .map(|(_, v)| v)
                 {
-                    match sec_name_val {
-                        IonValue::Symbol(s) if *s == ent.entity_id => {}
-                        other => {
-                            return Err(ValidationError::IllegalField {
-                                chunk_type: SYM_SECTION_POSITION_ID_MAP,
-                                eid: ent.entity_id,
-                                field_id: SYM_SECTION_NAME,
-                                field_name: "section_name".to_string(),
-                                reason: format!(
-                                    "section_position_id_map ($609) 'section_name' ($174) must equal Symbol({}), found {:?}",
-                                    ent.entity_id, other
-                                ),
-                            });
-                        }
+                    Some(IonValue::Symbol(s)) if *s == ent.entity_id => {}
+                    other => {
+                        return Err(ValidationError::IllegalField {
+                            chunk_type: SYM_SECTION_POSITION_ID_MAP,
+                            eid: ent.entity_id,
+                            field_id: SYM_SECTION_NAME,
+                            field_name: "section_name".to_string(),
+                            reason: format!(
+                                "section_position_id_map ($609) 'section_name' ($174) must equal Symbol({}), found {:?}",
+                                ent.entity_id, other
+                            ),
+                        });
                     }
                 }
                 if let Some((_, eid_val)) = fields.iter().find(|(k, _)| *k == SYM_EID) {
@@ -1646,8 +1735,8 @@ impl<'a> KfxPreflightValidator<'a> {
             }
         };
 
-        match fields.iter().find(|(k, _)| *k == SYM_MIME).map(|(_, v)| v) {
-            Some(IonValue::String(m)) if !m.trim().is_empty() => {}
+        let mime_str = match fields.iter().find(|(k, _)| *k == SYM_MIME).map(|(_, v)| v) {
+            Some(IonValue::String(m)) if !m.trim().is_empty() => m.as_str(),
             other => {
                 return Err(ValidationError::IllegalField {
                     chunk_type: SYM_EXTERNAL_RESOURCE,
@@ -1655,12 +1744,12 @@ impl<'a> KfxPreflightValidator<'a> {
                     field_id: SYM_MIME,
                     field_name: "mime".to_string(),
                     reason: format!(
-                        "External resource ($164) requires non-empty String 'mime' ($166), found {:?}",
+                        "External resource ($164) requires non-empty String 'mime' ($162), found {:?}",
                         other
                     ),
                 });
             }
-        }
+        };
 
         let w_val = fields
             .iter()
@@ -1712,98 +1801,174 @@ impl<'a> KfxPreflightValidator<'a> {
             .and_then(|syms| syms.get_id(raw_path))
             .filter(|target_sym| entity_map.contains_key(&(SYM_BC_RAW_MEDIA, *target_sym)));
 
-        if let Some(target_sym) = resolved_raw_sym
-            && let Some(raw_417) = entity_map.get(&(SYM_BC_RAW_MEDIA, target_sym))
-            && matches!(fmt_sym, SYM_JPG | SYM_PNG | SYM_GIF)
-        {
-            let magic_ok = match fmt_sym {
-                SYM_JPG => raw_417.data.starts_with(b"\xFF\xD8\xFF"),
-                SYM_PNG => raw_417.data.starts_with(b"\x89PNG\r\n\x1A\n"),
-                SYM_GIF => {
-                    raw_417.data.starts_with(b"GIF87a") || raw_417.data.starts_with(b"GIF89a")
-                }
-                _ => true,
-            };
-            if !magic_ok {
+        let raw_417_opt = resolved_raw_sym
+            .and_then(|target_sym| entity_map.get(&(SYM_BC_RAW_MEDIA, target_sym)).copied());
+
+        if let Some(raw_417) = raw_417_opt {
+            if raw_417.data.is_empty() {
                 return Err(ValidationError::IllegalField {
                     chunk_type: SYM_EXTERNAL_RESOURCE,
                     eid: ent.entity_id,
                     field_id: SYM_FORMAT,
                     field_name: "format".to_string(),
                     reason: format!(
-                        "External resource ($164) declares format '{}' (${}) but bcRawMedia ($417) magic bytes do not match",
-                        self.resolve_symbol_name(fmt_sym),
-                        fmt_sym
+                        "External resource ($164) references empty bcRawMedia ($417) entity '{}'",
+                        self.resolve_symbol_name(raw_417.entity_id)
                     ),
                 });
             }
 
-            match crate::media::CoverOptimizer::get_image_dimensions(&raw_417.data) {
-                Some((actual_w, actual_h)) => {
-                    let (actual_w_i64, actual_h_i64) = (actual_w as i64, actual_h as i64);
-                    match declared_dims {
-                        Some((dw, dh)) if dw == actual_w_i64 && dh == actual_h_i64 => {}
-                        Some((dw, _)) if dw != actual_w_i64 => {
-                            return Err(ValidationError::IllegalField {
-                                chunk_type: SYM_EXTERNAL_RESOURCE,
-                                eid: ent.entity_id,
-                                field_id: SYM_RESOURCE_WIDTH,
-                                field_name: "resource_width".to_string(),
-                                reason: format!(
-                                    "External resource ($164) resource_width ($422) is {}, but bcRawMedia ($417) header reports {}",
-                                    dw, actual_w_i64
-                                ),
-                            });
-                        }
-                        Some((_, dh)) => {
-                            return Err(ValidationError::IllegalField {
-                                chunk_type: SYM_EXTERNAL_RESOURCE,
-                                eid: ent.entity_id,
-                                field_id: SYM_RESOURCE_HEIGHT,
-                                field_name: "resource_height".to_string(),
-                                reason: format!(
-                                    "External resource ($164) resource_height ($423) is {}, but bcRawMedia ($417) header reports {}",
-                                    dh, actual_h_i64
-                                ),
-                            });
-                        }
-                        None => {
-                            return Err(ValidationError::IllegalField {
-                                chunk_type: SYM_EXTERNAL_RESOURCE,
-                                eid: ent.entity_id,
-                                field_id: SYM_RESOURCE_WIDTH,
-                                field_name: "resource_width".to_string(),
-                                reason: format!(
-                                    "External resource ($164) missing resource_width/resource_height ($422/$423) for {}x{} bcRawMedia ($417)",
-                                    actual_w_i64, actual_h_i64
-                                ),
-                            });
-                        }
+            if matches!(fmt_sym, SYM_JPG | SYM_PNG | SYM_GIF) {
+                let magic_ok = match fmt_sym {
+                    SYM_JPG => raw_417.data.starts_with(b"\xFF\xD8\xFF"),
+                    SYM_PNG => raw_417.data.starts_with(b"\x89PNG\r\n\x1A\n"),
+                    SYM_GIF => {
+                        raw_417.data.starts_with(b"GIF87a") || raw_417.data.starts_with(b"GIF89a")
                     }
-                }
-                None => {
-                    if declared_dims.is_none() {
-                        return Err(ValidationError::IllegalField {
-                            chunk_type: SYM_EXTERNAL_RESOURCE,
-                            eid: ent.entity_id,
-                            field_id: SYM_RESOURCE_WIDTH,
-                            field_name: "resource_width".to_string(),
-                            reason: format!(
-                                "External resource ($164) missing resource_width/resource_height ($422/$423) and bcRawMedia ($417) header for '{}' has no readable dimensions",
-                                self.resolve_symbol_name(fmt_sym)
-                            ),
-                        });
-                    }
+                    _ => true,
+                };
+                if !magic_ok {
                     return Err(ValidationError::IllegalField {
                         chunk_type: SYM_EXTERNAL_RESOURCE,
                         eid: ent.entity_id,
                         field_id: SYM_FORMAT,
                         field_name: "format".to_string(),
                         reason: format!(
-                            "External resource ($164) declares format '{}' (${}) but bcRawMedia ($417) is truncated or corrupt (unreadable dimensions)",
+                            "External resource ($164) declares format '{}' (${}) but bcRawMedia ($417) magic bytes do not match",
                             self.resolve_symbol_name(fmt_sym),
                             fmt_sym
                         ),
+                    });
+                }
+
+                match crate::media::CoverOptimizer::get_image_dimensions(&raw_417.data) {
+                    Some((actual_w, actual_h)) => {
+                        let (actual_w_i64, actual_h_i64) = (actual_w as i64, actual_h as i64);
+                        match declared_dims {
+                            Some((dw, dh)) if dw == actual_w_i64 && dh == actual_h_i64 => {}
+                            Some((dw, _)) if dw != actual_w_i64 => {
+                                return Err(ValidationError::IllegalField {
+                                    chunk_type: SYM_EXTERNAL_RESOURCE,
+                                    eid: ent.entity_id,
+                                    field_id: SYM_RESOURCE_WIDTH,
+                                    field_name: "resource_width".to_string(),
+                                    reason: format!(
+                                        "External resource ($164) resource_width ($422) is {}, but bcRawMedia ($417) header reports {}",
+                                        dw, actual_w_i64
+                                    ),
+                                });
+                            }
+                            Some((_, dh)) => {
+                                return Err(ValidationError::IllegalField {
+                                    chunk_type: SYM_EXTERNAL_RESOURCE,
+                                    eid: ent.entity_id,
+                                    field_id: SYM_RESOURCE_HEIGHT,
+                                    field_name: "resource_height".to_string(),
+                                    reason: format!(
+                                        "External resource ($164) resource_height ($423) is {}, but bcRawMedia ($417) header reports {}",
+                                        dh, actual_h_i64
+                                    ),
+                                });
+                            }
+                            None => {
+                                return Err(ValidationError::IllegalField {
+                                    chunk_type: SYM_EXTERNAL_RESOURCE,
+                                    eid: ent.entity_id,
+                                    field_id: SYM_RESOURCE_WIDTH,
+                                    field_name: "resource_width".to_string(),
+                                    reason: format!(
+                                        "External resource ($164) missing resource_width/resource_height ($422/$423) for {}x{} bcRawMedia ($417)",
+                                        actual_w_i64, actual_h_i64
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    None => {
+                        if declared_dims.is_none() {
+                            return Err(ValidationError::IllegalField {
+                                chunk_type: SYM_EXTERNAL_RESOURCE,
+                                eid: ent.entity_id,
+                                field_id: SYM_RESOURCE_WIDTH,
+                                field_name: "resource_width".to_string(),
+                                reason: format!(
+                                    "External resource ($164) missing resource_width/resource_height ($422/$423) and bcRawMedia ($417) header for '{}' has no readable dimensions",
+                                    self.resolve_symbol_name(fmt_sym)
+                                ),
+                            });
+                        }
+                        return Err(ValidationError::IllegalField {
+                            chunk_type: SYM_EXTERNAL_RESOURCE,
+                            eid: ent.entity_id,
+                            field_id: SYM_FORMAT,
+                            field_name: "format".to_string(),
+                            reason: format!(
+                                "External resource ($164) declares format '{}' (${}) but bcRawMedia ($417) is truncated or corrupt (unreadable dimensions)",
+                                self.resolve_symbol_name(fmt_sym),
+                                fmt_sym
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        let mime_lc = mime_str.trim().to_ascii_lowercase();
+        if matches!(fmt_sym, SYM_JPG | SYM_PNG | SYM_GIF) {
+            let mime_ok = match fmt_sym {
+                SYM_JPG => matches!(mime_lc.as_str(), "image/jpeg" | "image/jpg"),
+                SYM_PNG => mime_lc == "image/png",
+                SYM_GIF => mime_lc == "image/gif",
+                _ => false,
+            };
+            if !mime_ok {
+                return Err(ValidationError::IllegalField {
+                    chunk_type: SYM_EXTERNAL_RESOURCE,
+                    eid: ent.entity_id,
+                    field_id: SYM_MIME,
+                    field_name: "mime".to_string(),
+                    reason: format!(
+                        "External resource ($164) mime '{}' does not match declared format '{}' (${})",
+                        mime_str,
+                        self.resolve_symbol_name(fmt_sym),
+                        fmt_sym
+                    ),
+                });
+            }
+        } else {
+            let is_font_mime = mime_lc.starts_with("font/")
+                || matches!(
+                    mime_lc.as_str(),
+                    "application/font-sfnt"
+                        | "application/font-woff"
+                        | "application/vnd.ms-opentype"
+                        | "application/x-font-ttf"
+                        | "application/x-font-otf"
+                );
+            let is_svg_mime = mime_lc == "image/svg+xml";
+            if !is_font_mime && !is_svg_mime {
+                return Err(ValidationError::IllegalField {
+                    chunk_type: SYM_EXTERNAL_RESOURCE,
+                    eid: ent.entity_id,
+                    field_id: SYM_MIME,
+                    field_name: "mime".to_string(),
+                    reason: format!(
+                        "External resource ($164) has unrecognized or unsupported mime '{}' for non-raster format '{}' (${})",
+                        mime_str,
+                        self.resolve_symbol_name(fmt_sym),
+                        fmt_sym
+                    ),
+                });
+            }
+            if is_svg_mime && let Some(raw_417) = raw_417_opt {
+                let text_lc = String::from_utf8_lossy(&raw_417.data).to_ascii_lowercase();
+                if !text_lc.contains("<svg") {
+                    return Err(ValidationError::IllegalField {
+                        chunk_type: SYM_EXTERNAL_RESOURCE,
+                        eid: ent.entity_id,
+                        field_id: SYM_MIME,
+                        field_name: "mime".to_string(),
+                        reason: "External resource ($164) declares 'image/svg+xml' mime, but bcRawMedia ($417) payload does not contain '<svg'".to_string(),
                     });
                 }
             }

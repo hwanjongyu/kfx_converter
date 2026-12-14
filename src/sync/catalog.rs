@@ -10,17 +10,10 @@ use crate::storage::{
     encode_gio_uri_segment, join_path_or_gio_uri, remove_dir_all_non_symlink,
     validate_gio_uri_prefix, validate_gio_uri_segment_raw,
 };
+use crate::util::{format_file_size as format_size_bytes, format_relative_time};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-
-fn format_size_bytes(bytes: u64) -> String {
-    if bytes >= 1024 * 1024 {
-        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
-    } else {
-        format!("{} KB", bytes / 1024)
-    }
-}
 
 fn derive_title_author_from_rel(rel_parts: &[&str], file_stem: &str) -> (String, String) {
     if rel_parts.len() > 1 {
@@ -250,75 +243,24 @@ pub fn scan_device_files(doc_path: &Path) -> Vec<KindleBookFile> {
                             .to_string();
                         let format = ext.to_uppercase();
                         let bytes = meta.len();
-                        let size_formatted = if bytes >= 1024 * 1024 {
-                            format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
-                        } else {
-                            format!("{} KB", bytes / 1024)
-                        };
+                        let size_formatted = format_size_bytes(bytes);
 
-                        let (modified_timestamp, modified) = match meta.modified() {
-                            Ok(time) => {
-                                let ts = time
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map(|d| d.as_secs())
-                                    .unwrap_or(0);
-                                let duration = time.elapsed().unwrap_or_default();
-                                let s = if duration.as_secs() < 60 {
-                                    "Just now".into()
-                                } else if duration.as_secs() < 3600 {
-                                    format!("{}m ago", duration.as_secs() / 60)
-                                } else if duration.as_secs() < 86400 {
-                                    format!("{}h ago", duration.as_secs() / 3600)
-                                } else {
-                                    format!("{}d ago", duration.as_secs() / 86400)
-                                };
-                                (ts, s)
-                            }
-                            Err(_) => (0, "Unknown".into()),
-                        };
-
-                        let (title, author) = if let Ok(rel) = path.strip_prefix(doc_path) {
-                            let components: Vec<_> = rel.iter().collect();
-                            if components.len() > 1 {
-                                let first_dir = components[0].to_string_lossy();
-                                if first_dir.eq_ignore_ascii_case("downloads")
-                                    || first_dir.eq_ignore_ascii_case("system")
-                                {
-                                    let stem =
-                                        path.file_stem().unwrap_or_default().to_string_lossy();
-                                    if let Some((t, a)) = stem.split_once(" - ") {
-                                        (t.trim().to_string(), a.trim().to_string())
-                                    } else {
-                                        (stem.to_string(), "Unknown".to_string())
-                                    }
-                                } else {
-                                    let author_str = first_dir.to_string();
-                                    let title_str = path
-                                        .file_stem()
-                                        .unwrap_or_default()
-                                        .to_string_lossy()
-                                        .to_string();
-                                    (title_str, author_str)
-                                }
-                            } else {
-                                let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-                                if let Some((t, a)) = stem.split_once(" - ") {
-                                    (t.trim().to_string(), a.trim().to_string())
-                                } else {
-                                    (stem.to_string(), "Unknown".to_string())
-                                }
-                            }
-                        } else {
-                            (
-                                path.file_stem()
-                                    .unwrap_or_default()
-                                    .to_string_lossy()
-                                    .to_string(),
-                                "Unknown".to_string(),
-                            )
-                        };
+                        let (modified_timestamp, modified) = meta
+                            .modified()
+                            .map(format_relative_time)
+                            .unwrap_or_else(|_| (0, "Unknown".into()));
 
                         let file_stem = path.file_stem().unwrap_or_default().to_string_lossy();
+                        let (title, author) = if let Ok(rel) = path.strip_prefix(doc_path) {
+                            let rel_cows: Vec<_> =
+                                rel.iter().map(|c| c.to_string_lossy()).collect();
+                            let rel_parts: Vec<&str> =
+                                rel_cows.iter().map(|c| c.as_ref()).collect();
+                            derive_title_author_from_rel(&rel_parts, &file_stem)
+                        } else {
+                            (file_stem.to_string(), "Unknown".to_string())
+                        };
+
                         let parent = path.parent().unwrap_or(dir);
                         let sdr_path = parent.join(format!("{}.sdr", file_stem));
                         let has_sdr = std::fs::symlink_metadata(&sdr_path)

@@ -73,6 +73,12 @@ impl KindleSync {
         device::detect_kindle_root()
     }
 
+    /// Returns `true` when `path` is backed by a currently mounted Kindle device root.
+    #[inline]
+    pub fn is_mounted_kindle_root(path: &Path) -> bool {
+        device::is_mounted_kindle_root(path)
+    }
+
     /// Safely flushes dirty filesystem caches and unmounts the connected Kindle device.
     #[inline]
     pub fn eject_device(root: &Path) -> Result<(), SyncError> {

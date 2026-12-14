@@ -413,6 +413,34 @@ pub fn decode_html_entities(s: &str) -> String {
     out
 }
 
+/// Formats a byte count into a compact human-readable KB/MB string.
+pub fn format_file_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{} KB", bytes / 1024)
+    }
+}
+
+/// Formats a `SystemTime` into `(unix_timestamp_secs, compact_relative_label)`.
+pub fn format_relative_time(time: std::time::SystemTime) -> (u64, String) {
+    let ts = time
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let secs = time.elapsed().unwrap_or_default().as_secs();
+    let label = if secs < 60 {
+        "Just now".into()
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 86400 {
+        format!("{}h ago", secs / 3600)
+    } else {
+        format!("{}d ago", secs / 86400)
+    };
+    (ts, label)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,5 +472,22 @@ mod tests {
         assert!(is_opening_quote('「'));
         assert!(is_opening_quote('"'));
         assert!(!is_opening_quote('A'));
+    }
+
+    #[test]
+    fn test_format_file_size_and_relative_time() {
+        assert_eq!(format_file_size(0), "0 KB");
+        assert_eq!(format_file_size(2048), "2 KB");
+        assert_eq!(format_file_size(1024 * 1024), "1.0 MB");
+        assert_eq!(format_file_size(2 * 1024 * 1024 + 512 * 1024), "2.5 MB");
+
+        let now = std::time::SystemTime::now();
+        let (ts, label) = format_relative_time(now);
+        assert!(ts > 0);
+        assert_eq!(label, "Just now");
+
+        let two_hours_ago = now - std::time::Duration::from_secs(2 * 3600 + 10);
+        let (_, label_2h) = format_relative_time(two_hours_ago);
+        assert_eq!(label_2h, "2h ago");
     }
 }
