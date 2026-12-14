@@ -270,7 +270,14 @@ pub fn read_entry_string_lossy_fallback<R: Read + ?Sized>(
     budget: &mut DecompressionBudget,
     chapter_path: &str,
 ) -> Result<String, EpubError> {
-    read_entry_string_lossy_fallback_counted(entry, max_entry_bytes, budget, chapter_path, None)
+    read_entry_string_lossy_fallback_counted(
+        entry,
+        max_entry_bytes,
+        budget,
+        chapter_path,
+        None,
+        None,
+    )
 }
 
 pub(crate) fn read_entry_string_lossy_fallback_counted<R: Read + ?Sized>(
@@ -279,15 +286,21 @@ pub(crate) fn read_entry_string_lossy_fallback_counted<R: Read + ?Sized>(
     budget: &mut DecompressionBudget,
     chapter_path: &str,
     stream_counter: Option<&AtomicU64>,
+    warnings: Option<&mut Vec<String>>,
 ) -> Result<String, EpubError> {
     let bytes = read_entry_bytes_counted(entry, max_entry_bytes, budget, stream_counter)?;
     match String::from_utf8(bytes) {
         Ok(s) => Ok(s),
         Err(e) => {
-            eprintln!(
-                "Warning: Chapter '{}' is not valid UTF-8; decoded using Windows-1252 fallback.",
+            let warning = format!(
+                "Chapter '{}' is not valid UTF-8; decoded using Windows-1252 fallback.",
                 chapter_path
             );
+            if let Some(collector) = warnings {
+                collector.push(warning);
+            } else {
+                eprintln!("Warning: {}", warning);
+            }
             Ok(decode_windows_1252(&e.into_bytes()))
         }
     }

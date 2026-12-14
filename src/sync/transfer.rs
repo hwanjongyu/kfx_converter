@@ -225,7 +225,7 @@ pub fn sync_to_device(
 
     // 1. Copy KFX file if source and destination differ
     if !is_same_file_path(kfx_source, &dest_kfx_path) {
-        copy_file_unlocked(kfx_source, &dest_kfx_path)?;
+        copy_file_unlocked_with_settle(kfx_source, &dest_kfx_path, false)?;
     }
 
     // 2. Sync Cover Thumbnail across system/thumbnails, .system/thumbnails, and amazon-cover-bug
@@ -351,8 +351,11 @@ pub fn sync_to_device(
         unsafe { libc::sync() };
     }
 
-    // Final settle delay to ensure all FAT directory transactions are safely buffered
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    // Final settle delay to ensure all FAT directory transactions are safely buffered on
+    // real mounted UMS Kindle roots (MTP is already synchronous; unmounted test dirs need 0ms).
+    if !is_mtp_path(device_root) && crate::sync::device::is_mounted_kindle_root(device_root) {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
 
     Ok(dest_kfx_path)
 }
@@ -381,6 +384,10 @@ fn map_local_write_error(err: std::io::Error) -> SyncError {
 
 /// Internal unlocked copy helper for callers already holding `DEVICE_SYNC_LOCK`.
 pub(crate) fn copy_file_unlocked(src: &Path, dst: &Path) -> Result<(), SyncError> {
+    copy_file_unlocked_with_settle(src, dst, !is_mtp_path(dst))
+}
+
+fn copy_file_unlocked_with_settle(src: &Path, dst: &Path, settle: bool) -> Result<(), SyncError> {
     if is_mtp_path(dst) {
         // Use gio copy with a 60-second watchdog timeout to circumvent MTP deadlocks
         execute_gio_copy_with_timeout(src, dst, Duration::from_secs(60))?;
@@ -401,8 +408,10 @@ pub(crate) fn copy_file_unlocked(src: &Path, dst: &Path) -> Result<(), SyncError
         })
         .map_err(map_local_write_error)?;
         drop(r);
-        // Settle delay to allow Kindle eMMC controller to buffer writes cleanly
-        std::thread::sleep(Duration::from_millis(200));
+        if settle {
+            // Settle delay to allow Kindle eMMC controller to buffer writes cleanly
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
     Ok(())
 }

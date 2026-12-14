@@ -229,6 +229,24 @@ fn rotate_log_if_needed(path: &Path, max_bytes: u64) -> Result<(), ()> {
     Ok(())
 }
 
+fn sanitize_log_message(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    for ch in message.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x1b' => out.push_str("\\x1b"),
+            c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{{{:x}}}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Appends a timestamped log line to `path` with symlink-safe, non-fatal rotation.
 fn append_conversion_log_at(path: &Path, message: &str) {
     if let Some(parent) = path.parent()
@@ -255,7 +273,8 @@ fn append_conversion_log_at(path: &Path, message: &str) {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let _ = writeln!(file, "[{}] {}", ts, message);
+        let safe_message = sanitize_log_message(message);
+        let _ = writeln!(file, "[{}] {}", ts, safe_message);
     }
 }
 
@@ -275,6 +294,26 @@ use crate::epub::{EpubError, EpubReader};
 use crate::media::CoverOptimizer;
 use crate::packager::{KfxPackager, PackagerError};
 use crate::sync::{KindleSync, SyncError};
+
+fn matches_env_kindle_root(candidate: &Path) -> bool {
+    let Some(env_val) = std::env::var_os("KINDLE_ROOT")
+        .or_else(|| std::env::var_os("KINDLE_MOUNT_PATH"))
+        .filter(|v| !v.is_empty())
+    else {
+        return false;
+    };
+    let env_path = PathBuf::from(env_val);
+    if env_path == candidate {
+        return true;
+    }
+    match (
+        std::fs::canonicalize(&env_path),
+        std::fs::canonicalize(candidate),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
 
 /// Returns `true` when `lang` is empty or has an English primary language subtag (`en` / `eng`),
 /// matching BCP-47 hyphen or underscore tags (e.g. `"en"`, `"en-US"`, `"en_GB"`, `"eng"`).
@@ -394,6 +433,7 @@ pub struct ConversionReport {
     pub synced_to_device: bool,
     pub synced_device_path: Option<PathBuf>,
     pub sync_error: Option<String>,
+    pub warnings: Vec<String>,
 }
 
 /// Unified conversion pipeline coordinator.
@@ -442,7 +482,9 @@ impl ConversionPipeline {
         if let Some(ref cb) = progress {
             cb(0.1, "Reading and validating EPUB archive...");
         }
-        let mut ir = EpubReader::read_from_file(&input_path)?;
+        let epub_outcome = EpubReader::read_from_file_with_warnings(&input_path)?;
+        let mut ir = epub_outcome.book;
+        let mut warnings = epub_outcome.warnings;
         ir.normalize();
         let book_title = ir.metadata.title.clone();
         let creators = ir.metadata.creators.clone();
@@ -460,6 +502,7 @@ impl ConversionPipeline {
         let asin = packager.asin().to_string();
 
         let total_bytes = packager.package_to_file(&output_path)?;
+        warnings.extend(packager.take_warnings());
 
         // 3. Normalize Cover Thumbnail
         if let Some(ref cb) = progress {
@@ -481,13 +524,10 @@ impl ConversionPipeline {
                         cover_optimized = true;
                     }
                     Err(e) => {
-                        log_pipeline_event(
-                            log_path,
-                            &format!(
-                                "WARN Cover thumbnail optimization failed for '{}': {}",
-                                target_id, e
-                            ),
-                        );
+                        warnings.push(format!(
+                            "Cover thumbnail optimization failed for '{}': {}",
+                            target_id, e
+                        ));
                     }
                 }
             }
@@ -509,6 +549,9 @@ impl ConversionPipeline {
                 ir.metadata.language
             ),
         );
+        for warning in &warnings {
+            log_pipeline_event(log_path, &format!("WARN {}", warning));
+        }
 
         if options.word_wise {
             if !is_english_language_tag(&ir.metadata.language) {
@@ -603,6 +646,8 @@ impl ConversionPipeline {
                         .any(|e| e.file_name() == std::ffi::OsStr::new("documents"));
                 if has_exact_lowercase_documents
                     && (is_real_dir(parent.join("system")) || is_real_dir(parent.join(".system")))
+                    && (KindleSync::is_mounted_kindle_root(parent)
+                        || matches_env_kindle_root(parent))
                 {
                     return Some(parent.to_path_buf());
                 }
@@ -733,6 +778,7 @@ impl ConversionPipeline {
             synced_to_device,
             synced_device_path,
             sync_error,
+            warnings,
         })
     }
 }
@@ -978,62 +1024,98 @@ mod tests {
 
     #[test]
     fn test_pipeline_relative_output_path_discovers_ancestor_kindle_root() {
-        if std::env::var_os("KFX_PIPELINE_REL_CHILD").is_some() {
-            // Case 1: auto_deploy: false, device_root: None must NOT silently sync
-            let no_sync_options = ConversionOptions {
-                content_type: "EBOK".into(),
-                word_wise: false,
-                auto_deploy: false,
-                device_root: None,
-            };
-            let report_nosync = ConversionPipeline::run_with_log_path(
-                Path::new("input.epub"),
-                Some(Path::new("rel_book_nosync.kfx")),
-                &no_sync_options,
-                Some(Path::new("../test_pipeline_nosync.log")),
-                None::<fn(f32, &str)>,
-            )
-            .expect("Relative pipeline run with auto_deploy=false must succeed");
-            assert!(
-                !report_nosync.synced_to_device,
-                "auto_deploy=false must NOT trigger ancestor Kindle sync"
-            );
-            assert!(report_nosync.synced_device_path.is_none());
-            assert!(Path::new("rel_book_nosync.kfx").is_file());
-            assert!(Path::new("rel_book_nosync.sdr").is_dir());
-            assert!(
-                !Path::new("../amazon-cover-bug").exists(),
-                "amazon-cover-bug must not be created when auto_deploy=false"
-            );
+        if let Some(mode) = std::env::var_os("KFX_PIPELINE_REL_CHILD") {
+            let mode = mode.to_string_lossy();
+            if mode == "1" {
+                // Case 1: auto_deploy: false, device_root: None must NOT silently sync
+                let no_sync_options = ConversionOptions {
+                    content_type: "EBOK".into(),
+                    word_wise: false,
+                    auto_deploy: false,
+                    device_root: None,
+                };
+                let report_nosync = ConversionPipeline::run_with_log_path(
+                    Path::new("input.epub"),
+                    Some(Path::new("rel_book_nosync.kfx")),
+                    &no_sync_options,
+                    Some(Path::new("../test_pipeline_nosync.log")),
+                    None::<fn(f32, &str)>,
+                )
+                .expect("Relative pipeline run with auto_deploy=false must succeed");
+                assert!(
+                    !report_nosync.synced_to_device,
+                    "auto_deploy=false must NOT trigger ancestor Kindle sync"
+                );
+                assert!(report_nosync.synced_device_path.is_none());
+                assert!(Path::new("rel_book_nosync.kfx").is_file());
+                assert!(Path::new("rel_book_nosync.sdr").is_dir());
+                assert!(
+                    !Path::new("../amazon-cover-bug").exists(),
+                    "amazon-cover-bug must not be created when auto_deploy=false"
+                );
 
-            // Case 2: auto_deploy: true, device_root: None discovers ancestor Kindle root and syncs
-            let sync_options = ConversionOptions {
-                content_type: "EBOK".into(),
-                word_wise: false,
-                auto_deploy: true,
-                device_root: None,
-            };
-            let report_sync = ConversionPipeline::run_with_log_path(
-                Path::new("input.epub"),
-                Some(Path::new("rel_book_sync.kfx")),
-                &sync_options,
-                Some(Path::new("../test_pipeline_sync.log")),
-                None::<fn(f32, &str)>,
-            )
-            .expect("Relative pipeline run with auto_deploy=true must succeed");
-            assert!(
-                report_sync.synced_to_device,
-                "Relative output inside Kindle documents/ with auto_deploy=true must sync"
-            );
-            assert!(report_sync.synced_device_path.is_some());
-            assert!(Path::new("rel_book_sync.kfx").is_file());
-            assert!(Path::new("rel_book_sync.sdr").is_dir());
-            let sync_log = std::fs::read_to_string("../test_pipeline_sync.log").unwrap();
-            assert!(
-                sync_log.contains("SYNC ok synced_kfx_path="),
-                "Expected synced_kfx_path= in sync log, got: {}",
-                sync_log
-            );
+                // Case 2: auto_deploy: true, device_root: None WITHOUT KINDLE_ROOT on unmounted
+                // host directory must NOT promote mock_kindle/documents/ + system/ to target_root
+                let unmounted_options = ConversionOptions {
+                    content_type: "EBOK".into(),
+                    word_wise: false,
+                    auto_deploy: true,
+                    device_root: None,
+                };
+                let report_unmounted = ConversionPipeline::run_with_log_path(
+                    Path::new("input.epub"),
+                    Some(Path::new("rel_book_unmounted.kfx")),
+                    &unmounted_options,
+                    Some(Path::new("../test_pipeline_unmounted.log")),
+                    None::<fn(f32, &str)>,
+                )
+                .expect("Relative pipeline run on unmounted dir must succeed");
+                assert!(
+                    report_unmounted
+                        .synced_device_path
+                        .as_ref()
+                        .is_none_or(|p| !p.starts_with("..")),
+                    "Unmounted host mock_kindle must NOT be auto-discovered as Kindle root: {:?}",
+                    report_unmounted.synced_device_path
+                );
+                if KindleSync::detect_kindle_root().is_none() {
+                    assert!(!report_unmounted.synced_to_device);
+                    assert!(
+                        !Path::new("../amazon-cover-bug").exists(),
+                        "amazon-cover-bug must not be created on unmounted host mock_kindle"
+                    );
+                }
+            } else {
+                // Case 3: auto_deploy: true, device_root: None WITH KINDLE_ROOT discovers
+                // ancestor Kindle root, skips local .sdr pre-deploy, and syncs rel_book_sync.kfx
+                let sync_options = ConversionOptions {
+                    content_type: "EBOK".into(),
+                    word_wise: false,
+                    auto_deploy: true,
+                    device_root: None,
+                };
+                let report_sync = ConversionPipeline::run_with_log_path(
+                    Path::new("input.epub"),
+                    Some(Path::new("rel_book_sync.kfx")),
+                    &sync_options,
+                    Some(Path::new("../test_pipeline_sync.log")),
+                    None::<fn(f32, &str)>,
+                )
+                .expect("Relative pipeline run with auto_deploy=true and KINDLE_ROOT must succeed");
+                assert!(
+                    report_sync.synced_to_device,
+                    "Relative output inside KINDLE_ROOT documents/ with auto_deploy=true must sync"
+                );
+                assert!(report_sync.synced_device_path.is_some());
+                assert!(Path::new("rel_book_sync.kfx").is_file());
+                assert!(Path::new("rel_book_sync.sdr").is_dir());
+                let sync_log = std::fs::read_to_string("../test_pipeline_sync.log").unwrap();
+                assert!(
+                    sync_log.contains("SYNC ok synced_kfx_path="),
+                    "Expected synced_kfx_path= in sync log, got: {}",
+                    sync_log
+                );
+            }
             return;
         }
 
@@ -1045,23 +1127,44 @@ mod tests {
         create_test_epub(&docs_dir.join("input.epub"));
 
         let exe = std::env::current_exe().unwrap();
-        let output = std::process::Command::new(exe)
+        let out1 = std::process::Command::new(&exe)
             .args([
                 "--exact",
                 "pipeline::tests::test_pipeline_relative_output_path_discovers_ancestor_kindle_root",
             ])
             .current_dir(&docs_dir)
             .env("KFX_PIPELINE_REL_CHILD", "1")
+            .env_remove("KINDLE_ROOT")
+            .env_remove("KINDLE_MOUNT_PATH")
             .output()
             .unwrap();
         assert!(
-            output.status.success(),
-            "Pipeline relative child failed: stdout={} stderr={}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            out1.status.success(),
+            "Pipeline relative child (unmounted) failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out1.stdout),
+            String::from_utf8_lossy(&out1.stderr)
         );
         assert!(docs_dir.join("rel_book_nosync.kfx").is_file());
         assert!(docs_dir.join("rel_book_nosync.sdr").is_dir());
+        assert!(docs_dir.join("rel_book_unmounted.kfx").is_file());
+
+        let out2 = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "pipeline::tests::test_pipeline_relative_output_path_discovers_ancestor_kindle_root",
+            ])
+            .current_dir(&docs_dir)
+            .env("KFX_PIPELINE_REL_CHILD", "2")
+            .env("KINDLE_ROOT", &kindle_root)
+            .env_remove("KINDLE_MOUNT_PATH")
+            .output()
+            .unwrap();
+        assert!(
+            out2.status.success(),
+            "Pipeline relative child (KINDLE_ROOT) failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out2.stdout),
+            String::from_utf8_lossy(&out2.stderr)
+        );
         assert!(docs_dir.join("rel_book_sync.kfx").is_file());
         assert!(docs_dir.join("rel_book_sync.sdr").is_dir());
     }
@@ -1430,5 +1533,245 @@ mod tests {
             "Expected thumbnail failure WARN in log, got:\n{}",
             log_text
         );
+    }
+
+    #[test]
+    fn test_pipeline_p2_4_log_sanitization_escapes_control_chars_and_prevents_line_injection() {
+        use std::io::Cursor;
+        use zip::write::{SimpleFileOptions, ZipWriter};
+
+        let temp = tempfile::tempdir().unwrap();
+        let log_path = temp.path().join("injected.log");
+
+        // 1. Direct sanitize_log_message + append_conversion_log_at check (C0/C1/ESC/Unicode line seps)
+        append_conversion_log_at(
+            &log_path,
+            "event\nFORGED\r\n\t\x1b[31m\u{0085}\u{2028}\u{2029}end",
+        );
+        let direct_text = std::fs::read_to_string(&log_path).unwrap();
+        let direct_lines: Vec<&str> = direct_text.lines().collect();
+        assert_eq!(
+            direct_lines.len(),
+            1,
+            "Sanitized log event must occupy strictly 1 line: {:?}",
+            direct_lines
+        );
+        assert!(
+            direct_lines[0].contains("\\nFORGED\\r\\n\\t\\x1b[31m\\u{85}\\u{2028}\\u{2029}end")
+        );
+
+        // 2. Pipeline execution with crafted dc:language containing newlines and ANSI escape
+        let epub_path = temp.path().join("crafted_lang.epub");
+        let kfx_path = temp.path().join("crafted_lang.kfx");
+        let pipe_log = temp.path().join("pipe_sanitized.log");
+
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut buf);
+            let opts = SimpleFileOptions::default();
+
+            zip.start_file("mimetype", opts).unwrap();
+            std::io::Write::write_all(&mut zip, b"application/epub+zip").unwrap();
+
+            zip.start_file("META-INF/container.xml", opts).unwrap();
+            std::io::Write::write_all(
+                &mut zip,
+                br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#,
+            )
+            .unwrap();
+
+            zip.start_file("content.opf", opts).unwrap();
+            std::io::Write::write_all(
+                &mut zip,
+                b"<?xml version=\"1.0\"?>\n\
+<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"2.0\">\n\
+  <metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\n\
+    <dc:title>Sanitize Test</dc:title>\n\
+    <dc:language>fr&#10;SYNC ok&#13;&#10;&#27;[31m</dc:language>\n\
+  </metadata>\n\
+  <manifest>\n\
+    <item id=\"c1\" href=\"c1.xhtml\" media-type=\"application/xhtml+xml\"/>\n\
+  </manifest>\n\
+  <spine><itemref idref=\"c1\"/></spine>\n\
+</package>",
+            )
+            .unwrap();
+
+            zip.start_file("c1.xhtml", opts).unwrap();
+            std::io::Write::write_all(
+                &mut zip,
+                br#"<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Bonjour.</p></body></html>"#,
+            )
+            .unwrap();
+
+            zip.finish().unwrap();
+        }
+        std::fs::write(&epub_path, buf.into_inner()).unwrap();
+
+        let options = ConversionOptions {
+            content_type: "EBOK".into(),
+            word_wise: true,
+            auto_deploy: false,
+            device_root: None,
+        };
+        ConversionPipeline::run_with_log_path(
+            &epub_path,
+            Some(&kfx_path),
+            &options,
+            Some(&pipe_log),
+            None::<fn(f32, &str)>,
+        )
+        .expect("Pipeline must succeed with crafted dc:language");
+
+        let log_text = std::fs::read_to_string(&pipe_log).unwrap();
+        let lines: Vec<&str> = log_text.lines().collect();
+        assert!(
+            lines
+                .iter()
+                .all(|l| l.starts_with('[') && !l.contains('\x1b')),
+            "Every line in conversion.log must be a valid timestamped entry without raw escapes: {:?}",
+            lines
+        );
+        assert!(
+            lines.iter().any(|l| {
+                l.contains("Word Wise skipped") && l.contains("\\nSYNC ok\\r\\n\\x1b[31m")
+            }),
+            "Expected escaped dc:language inside Word Wise skipped log line, got:\n{}",
+            log_text
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.contains("] SYNC ok") || l.starts_with("SYNC ok")),
+            "Injected SYNC ok must not appear as a forged log line:\n{}",
+            log_text
+        );
+    }
+
+    #[test]
+    fn test_pipeline_p2_9_collects_epub_xhtml_packager_and_thumbnail_warnings() {
+        use std::io::Cursor;
+        use zip::write::{SimpleFileOptions, ZipWriter};
+
+        let temp = tempfile::tempdir().unwrap();
+        let epub_path = temp.path().join("warn_plumbing.epub");
+        let kfx_path = temp.path().join("warn_plumbing.kfx");
+        let log_path = temp.path().join("warn_plumbing.log");
+
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut buf);
+            let opts = SimpleFileOptions::default();
+
+            zip.start_file("mimetype", opts).unwrap();
+            std::io::Write::write_all(&mut zip, b"application/epub+zip").unwrap();
+
+            zip.start_file("META-INF/container.xml", opts).unwrap();
+            std::io::Write::write_all(
+                &mut zip,
+                br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#,
+            )
+            .unwrap();
+
+            zip.start_file("content.opf", opts).unwrap();
+            std::io::Write::write_all(
+                &mut zip,
+                br#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Warning Plumbing</dc:title>
+    <dc:language>en</dc:language>
+    <meta name="cover" content="cover_img"/>
+  </metadata>
+  <manifest>
+    <item id="cover_img" href="cover.jpg" media-type="image/jpeg"/>
+    <item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="c1"/></spine>
+</package>"#,
+            )
+            .unwrap();
+
+            zip.start_file("cover.jpg", opts).unwrap();
+            std::io::Write::write_all(&mut zip, b"CORRUPT_JPEG_BYTES").unwrap();
+
+            // Invalid UTF-8 byte (0x93 Windows-1252 smart quote) + unterminated attribute triggering parse error
+            zip.start_file("c1.xhtml", opts).unwrap();
+            let xhtml_bytes =
+                b"<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>Quote \x93hello</p><p><span class=\"unterminated>broken</p></body></html>"
+                    .to_vec();
+            std::io::Write::write_all(&mut zip, &xhtml_bytes).unwrap();
+
+            zip.finish().unwrap();
+        }
+        std::fs::write(&epub_path, buf.into_inner()).unwrap();
+
+        let options = ConversionOptions {
+            content_type: "EBOK".into(),
+            word_wise: false,
+            auto_deploy: false,
+            device_root: None,
+        };
+        let report = ConversionPipeline::run_with_log_path(
+            &epub_path,
+            Some(&kfx_path),
+            &options,
+            Some(&log_path),
+            None::<fn(f32, &str)>,
+        )
+        .expect("Pipeline must succeed while collecting recoverable warnings");
+
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("Windows-1252 fallback")),
+            "Expected Windows-1252 fallback warning, got: {:?}",
+            report.warnings
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("XHTML parse error")),
+            "Expected XHTML parse error warning, got: {:?}",
+            report.warnings
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("substituting 1x1 placeholder JPEG")),
+            "Expected packager placeholder warning, got: {:?}",
+            report.warnings
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("Cover thumbnail optimization failed")),
+            "Expected cover thumbnail warning, got: {:?}",
+            report.warnings
+        );
+
+        let log_text = std::fs::read_to_string(&log_path).unwrap();
+        for w in &report.warnings {
+            assert!(
+                log_text.contains(&format!("WARN {}", w)),
+                "Expected warning in conversion.log: {}\nLog:\n{}",
+                w,
+                log_text
+            );
+        }
     }
 }

@@ -24,24 +24,6 @@ pub(crate) fn is_reserved_packager_symbol(id: &str) -> bool {
             .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Returns valid `(width, height)` within `KINDLE_MAX_CONTENT_IMAGE_DIM` for small content GIFs
-/// that hit decode errors (e.g., header-only test stubs) while ensuring oversized GIFs `> 2560px`
-/// never bypass the Kindle `pmond` safety cap.
-fn is_valid_safe_gif(data: &[u8]) -> Option<(u32, u32)> {
-    if !(data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a")) {
-        return None;
-    }
-    let (w, h) = crate::media::CoverOptimizer::get_image_dimensions(data)?;
-    if w <= crate::media::KINDLE_MAX_CONTENT_IMAGE_DIM
-        && h <= crate::media::KINDLE_MAX_CONTENT_IMAGE_DIM
-        && (w as u64) * (h as u64) <= crate::media::MAX_SAFE_IMAGE_PIXELS
-    {
-        Some((w, h))
-    } else {
-        None
-    }
-}
-
 fn placeholder_payload() -> (Vec<u8>, u32, String, Option<(u32, u32)>) {
     (
         crate::media::FALLBACK_PLACEHOLDER_JPEG.to_vec(),
@@ -52,13 +34,13 @@ fn placeholder_payload() -> (Vec<u8>, u32, String, Option<(u32, u32)>) {
 }
 
 /// Optimizes cover/content raster image payloads and enforces well-formed fallback semantics.
-/// Valid safe GIFs are preserved verbatim with header dimensions; corrupt or unsafe non-GIF
-/// rasters fall back to the 1x1 baseline JPEG placeholder.
+/// Corrupt, undecodable, or unsafe rasters fall back to the 1x1 baseline JPEG placeholder.
 fn resolve_raster_payload(
     res_id: &str,
     data: &[u8],
     is_cover_res: bool,
     ext_hint: &str,
+    warnings: &mut Vec<String>,
 ) -> (Vec<u8>, u32, String, Option<(u32, u32)>) {
     let (result, success_hint, label) = if is_cover_res {
         (
@@ -86,41 +68,32 @@ fn resolve_raster_payload(
             (opt_data, f_sym, m_type.to_string(), None)
         }
         Err(crate::media::CoverError::EmptyData) => {
-            eprintln!(
-                "Warning: {} '{}' is empty; substituting 1x1 placeholder JPEG.",
+            warnings.push(format!(
+                "{} '{}' is empty; substituting 1x1 placeholder JPEG.",
                 label, res_id
-            );
+            ));
             placeholder_payload()
         }
         Err(crate::media::CoverError::ImageTooLarge(w, h)) => {
-            eprintln!(
-                "Warning: {} '{}' dimensions ({}x{}) exceed safe limits; substituting 1x1 placeholder JPEG.",
+            warnings.push(format!(
+                "{} '{}' dimensions ({}x{}) exceed safe limits; substituting 1x1 placeholder JPEG.",
                 label, res_id, w, h
-            );
+            ));
             placeholder_payload()
         }
         Err(crate::media::CoverError::LimitExceeded(reason)) => {
-            eprintln!(
-                "Warning: {} '{}' limit exceeded ({}); substituting 1x1 placeholder JPEG.",
+            warnings.push(format!(
+                "{} '{}' limit exceeded ({}); substituting 1x1 placeholder JPEG.",
                 label, res_id, reason
-            );
+            ));
             placeholder_payload()
         }
         Err(crate::media::CoverError::Decode(_) | crate::media::CoverError::Io(_)) => {
-            if !is_cover_res && let Some((w, h)) = is_valid_safe_gif(data) {
-                (
-                    data.to_vec(),
-                    KfxSymbol::Gif as u32,
-                    "image/gif".to_string(),
-                    Some((w, h)),
-                )
-            } else {
-                eprintln!(
-                    "Warning: {} '{}' has corrupt or unrecognized bytes; substituting 1x1 placeholder JPEG.",
-                    label, res_id
-                );
-                placeholder_payload()
-            }
+            warnings.push(format!(
+                "{} '{}' has corrupt or unrecognized bytes; substituting 1x1 placeholder JPEG.",
+                label, res_id
+            ));
+            placeholder_payload()
         }
     }
 }
@@ -250,8 +223,13 @@ impl<'a> KfxPackager<'a> {
             // For the book cover, transcode to a Kindle-compliant baseline RGB JPEG (JFIF).
             // For empty, oversized, limit-exceeding, or corrupt/unrecognized non-GIF payloads,
             // substitute a valid 1x1 baseline placeholder JPEG rather than emitting corrupt $417 chunks.
-            let (payload_data, format_sym, mime_type, forced_dims) =
-                resolve_raster_payload(&res_id, &asset.data, is_cover_res, ext_hint);
+            let (payload_data, format_sym, mime_type, forced_dims) = resolve_raster_payload(
+                &res_id,
+                &asset.data,
+                is_cover_res,
+                ext_hint,
+                &mut self.warnings,
+            );
 
             let dimensions = forced_dims
                 .or_else(|| crate::media::CoverOptimizer::get_image_dimensions(&payload_data));

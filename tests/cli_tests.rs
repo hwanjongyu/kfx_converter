@@ -662,3 +662,92 @@ fn test_cli_word_wise_equals_uppercase_false_and_short_equals_false() {
         );
     }
 }
+
+#[test]
+fn test_cli_emits_recoverable_warnings_to_stderr() {
+    use std::io::Cursor;
+    use zip::write::{SimpleFileOptions, ZipWriter};
+
+    let temp = common::temp_dir();
+    let epub_path = temp.path().join("warn_cli.epub");
+    let target_kfx = temp.path().join("warn_cli.kfx");
+
+    let mut buf = Cursor::new(Vec::new());
+    {
+        let mut zip = ZipWriter::new(&mut buf);
+        let opts = SimpleFileOptions::default();
+
+        zip.start_file("mimetype", opts).unwrap();
+        std::io::Write::write_all(&mut zip, b"application/epub+zip").unwrap();
+
+        zip.start_file("META-INF/container.xml", opts).unwrap();
+        std::io::Write::write_all(
+            &mut zip,
+            br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#,
+        )
+        .unwrap();
+
+        zip.start_file("content.opf", opts).unwrap();
+        std::io::Write::write_all(
+            &mut zip,
+            br#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>CLI Warning Book</dc:title>
+    <dc:language>en</dc:language>
+    <meta name="cover" content="cover_img"/>
+  </metadata>
+  <manifest>
+    <item id="cover_img" href="cover.jpg" media-type="image/jpeg"/>
+    <item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="c1"/></spine>
+</package>"#,
+        )
+        .unwrap();
+
+        zip.start_file("cover.jpg", opts).unwrap();
+        std::io::Write::write_all(&mut zip, b"CORRUPT_JPEG_BYTES").unwrap();
+
+        zip.start_file("c1.xhtml", opts).unwrap();
+        let xhtml_bytes = b"<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>Quote \x93hello</p><p><span class=\"unterminated>broken</p></body></html>";
+        std::io::Write::write_all(&mut zip, xhtml_bytes).unwrap();
+
+        zip.finish().unwrap();
+    }
+    std::fs::write(&epub_path, buf.into_inner()).unwrap();
+
+    let output = cli_cmd(temp.path())
+        .arg(&epub_path)
+        .arg("-o")
+        .arg(&target_kfx)
+        .arg("--word-wise=false")
+        .output()
+        .expect("Failed to execute binary");
+
+    assert!(
+        output.status.success(),
+        "Conversion with recoverable warnings must succeed; stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(target_kfx.exists(), "Output KFX must be written");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Warning:") && stderr.contains("Windows-1252 fallback"),
+        "Expected Windows-1252 fallback Warning on stderr, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("Warning:") && stderr.contains("substituting 1x1 placeholder JPEG"),
+        "Expected placeholder JPEG Warning on stderr, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("Warning:") && stderr.contains("Cover thumbnail optimization failed"),
+        "Expected cover thumbnail Warning on stderr, got: {stderr}"
+    );
+}

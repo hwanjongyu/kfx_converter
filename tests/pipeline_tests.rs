@@ -641,10 +641,22 @@ fn test_pipeline_p1_nov24_end_to_end_assets_collisions_utf16_list_images_and_nav
     let kfx_path = temp.path().join("p1_nov24_e2e.kfx");
 
     // Minimal valid GIF89a (64x48)
-    let mut gif89 = b"GIF89a".to_vec();
-    gif89.extend_from_slice(&64u16.to_le_bytes());
-    gif89.extend_from_slice(&48u16.to_le_bytes());
-    gif89.extend_from_slice(&[0x00, 0x00, 0x00, 0x3B]);
+    let mut gif_img = image::RgbaImage::new(64, 48);
+    for px in gif_img.pixels_mut() {
+        *px = image::Rgba([30, 150, 90, 255]);
+    }
+    let mut gif89 = Vec::new();
+    {
+        let encoder = image::codecs::gif::GifEncoder::new(&mut gif89);
+        image::ImageEncoder::write_image(
+            encoder,
+            gif_img.as_raw(),
+            64,
+            48,
+            image::ExtendedColorType::Rgba8,
+        )
+        .unwrap();
+    }
 
     let mut buf = Cursor::new(Vec::new());
     {

@@ -662,10 +662,22 @@ fn test_packager_missing_image_fallback_and_duplicate_section_dedup() {
 
 #[test]
 fn test_packager_p1_5_empty_corrupt_gif_svg_and_font_resources() {
-    let mut gif89 = b"GIF89a".to_vec();
-    gif89.extend_from_slice(&48u16.to_le_bytes());
-    gif89.extend_from_slice(&32u16.to_le_bytes());
-    gif89.extend_from_slice(&[0x00, 0x00, 0x00, 0x3B]);
+    let mut gif_img = image::RgbaImage::new(48, 32);
+    for px in gif_img.pixels_mut() {
+        *px = image::Rgba([30, 150, 90, 255]);
+    }
+    let mut gif89 = Vec::new();
+    {
+        let encoder = image::codecs::gif::GifEncoder::new(&mut gif89);
+        image::ImageEncoder::write_image(
+            encoder,
+            gif_img.as_raw(),
+            48,
+            32,
+            image::ExtendedColorType::Rgba8,
+        )
+        .unwrap();
+    }
 
     let mut book = BookIR::default();
     book.metadata.title = "Mixed Assets Book".to_string();
@@ -1378,6 +1390,96 @@ fn test_packager_valid_gif89a_cover_is_preserved_with_dimensions() {
             fmt_sym: KfxSymbol::Jpg as u32,
             mime: "image/jpeg",
             dims: (bw.into(), bh.into()),
+        },
+    );
+}
+
+#[test]
+fn test_p2_2_header_valid_truncated_jpeg_and_png_fall_back_to_placeholder() {
+    // 1. Header-valid SOF0 16x16 JPEG with truncated scan must fall back to 1x1 placeholder JPEG
+    let mut truncated_jpeg = Vec::new();
+    truncated_jpeg.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 8]);
+    truncated_jpeg.extend_from_slice(&16u16.to_be_bytes());
+    truncated_jpeg.extend_from_slice(&16u16.to_be_bytes());
+    truncated_jpeg.extend_from_slice(&[3, 1, 0x11, 0, 2, 0x11, 1, 3, 0x11, 1]);
+    truncated_jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 1, 1, 0, 0, 0x3F, 0x00]);
+    assert_single_raster_packaged_outcome(
+        "header_valid_trunc.jpg",
+        "image/jpeg",
+        truncated_jpeg,
+        false,
+        placeholder_raster_outcome(),
+    );
+
+    // 2. Header-valid 16x16 PNG (signature + IHDR + truncated IDAT) must fall back to 1x1 placeholder JPEG
+    let mut png_img = image::RgbaImage::new(16, 16);
+    for (x, y, px) in png_img.enumerate_pixels_mut() {
+        *px = image::Rgba([
+            ((x * 17 + y * 5) & 0xFF) as u8,
+            ((x * 7 + y * 23) & 0xFF) as u8,
+            ((x * 13 + y * 11) & 0xFF) as u8,
+            255,
+        ]);
+    }
+    let mut full_png = Vec::new();
+    {
+        let enc = image::codecs::png::PngEncoder::new(&mut full_png);
+        image::ImageEncoder::write_image(
+            enc,
+            png_img.as_raw(),
+            16,
+            16,
+            image::ExtendedColorType::Rgba8,
+        )
+        .unwrap();
+    }
+    assert!(full_png.len() > 60);
+    let truncated_png = full_png[..45].to_vec();
+    assert_eq!(
+        crate::enhancements::CoverOptimizer::get_image_dimensions(&truncated_png),
+        Some((16, 16))
+    );
+    assert_single_raster_packaged_outcome(
+        "header_valid_trunc.png",
+        "image/png",
+        truncated_png,
+        false,
+        placeholder_raster_outcome(),
+    );
+
+    // 3. Header-valid 0-frame 16x16 GIF89a stub must fall back to 1x1 placeholder JPEG (no decode bypass)
+    let mut stub_gif = b"GIF89a".to_vec();
+    stub_gif.extend_from_slice(&16u16.to_le_bytes());
+    stub_gif.extend_from_slice(&16u16.to_le_bytes());
+    stub_gif.extend_from_slice(&[0x00, 0x00, 0x00, 0x3B]);
+    assert_single_raster_packaged_outcome(
+        "header_valid_stub.gif",
+        "image/gif",
+        stub_gif,
+        false,
+        placeholder_raster_outcome(),
+    );
+
+    // 4. Valid baseline JPEG within max_dim preserves original bytes verbatim
+    let mut rgb = image::RgbImage::new(24, 18);
+    for px in rgb.pixels_mut() {
+        *px = image::Rgb([12, 90, 210]);
+    }
+    let mut valid_jpeg = Vec::new();
+    {
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut valid_jpeg, 90);
+        enc.encode_image(&rgb).unwrap();
+    }
+    assert_single_raster_packaged_outcome(
+        "valid_baseline.jpg",
+        "image/jpeg",
+        valid_jpeg.clone(),
+        false,
+        ExpectedRasterOutcome {
+            raw: &valid_jpeg,
+            fmt_sym: KfxSymbol::Jpg as u32,
+            mime: "image/jpeg",
+            dims: (24, 18),
         },
     );
 }

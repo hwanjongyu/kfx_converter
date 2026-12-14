@@ -162,8 +162,8 @@ impl<'a> KfxPackager<'a> {
         let dropcap_l3_c2_bold_sym = symbols.intern("style_dropcap_l3_c2_bold");
         let hanging_indent_sym = symbols.intern("style_hanging_indent");
         let link_sym = symbols.intern("style_link");
-        // Additional block styles MUST be interned strictly AFTER `style_link` (SID 890)
-        // so hardcoded SIDs 852..=890 remain frozen.
+        // Additional block styles are interned after `style_link`; downstream
+        // consumers resolve style IDs symbolically via `$ion_symbol_table`.
         let p_first_justify_sym = symbols.intern("style_p_first_justify");
         let bq_justify_sym = symbols.intern("style_blockquote_justify");
         let bq_normal_sym = symbols.intern("style_blockquote_normal");

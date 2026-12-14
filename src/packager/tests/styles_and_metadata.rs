@@ -136,6 +136,8 @@ fn test_packager_emits_css_font_size_alignment_and_inherited_italic() {
     let mut packager = KfxPackager::new(&book, "EBOK");
     let mut buffer = Cursor::new(Vec::new());
     packager.package(&mut buffer).expect("packaging failed");
+    let raw = buffer.into_inner();
+    let sym_table = decode_local_symbols_from_kfx_bytes(&raw);
 
     let sym_style = symbol_id("style").unwrap_or(157);
     let style_ids: std::collections::HashSet<u32> = packager
@@ -145,9 +147,24 @@ fn test_packager_emits_css_font_size_alignment_and_inherited_italic() {
         .map(|e| e.entity_id)
         .collect();
 
-    // Style symbol offset from 852: align_center(5), italic(10), dropcap(17), h1_center(23), font_size_xs(26), font_size_lg(28)
-    let (align_center, italic, dropcap, h1_center, fs_xs, fs_lg) =
-        (852 + 5, 852 + 10, 852 + 17, 852 + 23, 852 + 26, 852 + 28);
+    let align_center = sym_table
+        .get_id("style_align_center")
+        .expect("style_align_center in symbol table");
+    let italic = sym_table
+        .get_id("style_italic")
+        .expect("style_italic in symbol table");
+    let dropcap = sym_table
+        .get_id("style_dropcap")
+        .expect("style_dropcap in symbol table");
+    let h1_center = sym_table
+        .get_id("style_h1_center")
+        .expect("style_h1_center in symbol table");
+    let fs_xs = sym_table
+        .get_id("style_font_size_xs")
+        .expect("style_font_size_xs in symbol table");
+    let fs_lg = sym_table
+        .get_id("style_font_size_lg")
+        .expect("style_font_size_lg in symbol table");
 
     assert!(style_ids.contains(&align_center));
     assert!(style_ids.contains(&italic));
@@ -332,8 +349,10 @@ fn test_packager_emits_ruby_style_and_content() {
         .package(&mut buffer)
         .expect("Packaging with ruby failed");
     assert!(size > 0);
+    let raw = buffer.into_inner();
+    let sym_table = decode_local_symbols_from_kfx_bytes(&raw);
 
-    // 1. Verify style_ruby (symbol ID 852 + 20 = 872) is emitted
+    // 1. Verify style_ruby is emitted
     let sym_style = symbol_id("style").unwrap_or(157);
     let style_entities: Vec<_> = packager
         .entities
@@ -344,10 +363,13 @@ fn test_packager_emits_ruby_style_and_content() {
         !style_entities.is_empty(),
         "Referenced styles must be emitted"
     );
+    let style_ruby_id = sym_table
+        .get_id("style_ruby")
+        .expect("style_ruby in symbol table");
     let ruby_style_entity = style_entities
         .iter()
-        .find(|e| e.entity_id == 852 + 20)
-        .expect("style_ruby (872) missing");
+        .find(|e| e.entity_id == style_ruby_id)
+        .expect("style_ruby entity missing");
     assert!(!ruby_style_entity.data.is_empty());
 
     // 2. Verify content entity ($145) contains the base text "振仮名: 漢字"
@@ -454,6 +476,8 @@ fn test_packager_advanced_dropcap_and_indentation_fidelity() {
         .package(&mut buffer)
         .expect("Packaging typography failed");
     assert!(size > 0);
+    let raw = buffer.into_inner();
+    let sym_table = decode_local_symbols_from_kfx_bytes(&raw);
 
     // Check style entities emitted
     let sym_style = symbol_id("style").unwrap_or(157);
@@ -463,20 +487,26 @@ fn test_packager_advanced_dropcap_and_indentation_fidelity() {
         .filter(|e| e.chunk_type == sym_style)
         .collect();
 
-    // 31: dropcap_l2 (852 + 31 = 883)
-    // 33: dropcap_l2_c2 (852 + 33 = 885)
-    // 37: hanging_indent (852 + 37 = 889)
+    let dc_l2_id = sym_table
+        .get_id("style_dropcap_l2")
+        .expect("style_dropcap_l2 in symbol table");
+    let dc_l2_c2_id = sym_table
+        .get_id("style_dropcap_l2_c2")
+        .expect("style_dropcap_l2_c2 in symbol table");
+    let hanging_id = sym_table
+        .get_id("style_hanging_indent")
+        .expect("style_hanging_indent in symbol table");
     let dc_l2 = style_entities
         .iter()
-        .find(|e| e.entity_id == 852 + 31)
+        .find(|e| e.entity_id == dc_l2_id)
         .expect("style_dropcap_l2");
     let dc_l2_c2 = style_entities
         .iter()
-        .find(|e| e.entity_id == 852 + 33)
+        .find(|e| e.entity_id == dc_l2_c2_id)
         .expect("style_dropcap_l2_c2");
     let hanging = style_entities
         .iter()
-        .find(|e| e.entity_id == 852 + 37)
+        .find(|e| e.entity_id == hanging_id)
         .expect("style_hanging_indent");
 
     assert!(!dc_l2.data.is_empty());
@@ -520,6 +550,8 @@ fn test_packager_font_size_cascade_child_precedence() {
     packager
         .package(&mut buffer)
         .expect("Packaging should succeed");
+    let raw = buffer.into_inner();
+    let sym_table = decode_local_symbols_from_kfx_bytes(&raw);
 
     let sym_storyline = symbol_id("storyline").unwrap_or(259);
     let story_entity = packager
@@ -536,16 +568,20 @@ fn test_packager_font_size_cascade_child_precedence() {
     vals.iter()
         .for_each(|v| collect_symbols(v, &mut symbols_in_story));
 
-    let sm_sym = 852 + 27;
-    let xl_sym = 852 + 29;
+    let sm_sym = sym_table
+        .get_id("style_font_size_sm")
+        .expect("style_font_size_sm in symbol table");
+    let xl_sym = sym_table
+        .get_id("style_font_size_xl")
+        .expect("style_font_size_xl in symbol table");
 
     assert!(
         symbols_in_story.contains(&sm_sym),
-        "Storyline must contain child font_size_sm symbol (879)"
+        "Storyline must contain child style_font_size_sm symbol"
     );
     assert!(
         !symbols_in_story.contains(&xl_sym),
-        "Storyline must NOT contain parent font_size_xl symbol (881)"
+        "Storyline must NOT contain parent style_font_size_xl symbol"
     );
 }
 
@@ -1082,7 +1118,7 @@ fn test_book_metadata_490_language_roundtrip_english_vs_non_english() {
 }
 
 #[test]
-fn test_p_first_justify_and_blockquote_precedence_with_style_link_890() {
+fn test_p_first_justify_and_blockquote_precedence_with_style_link() {
     let mut book = BookIR::default();
     book.metadata.title = "Style Precedence".to_string();
     book.sections.push(Section {
@@ -1151,7 +1187,7 @@ fn test_p_first_justify_and_blockquote_precedence_with_style_link_890() {
     let raw = buf.into_inner();
     let syms = decode_local_symbols_from_kfx_bytes(&raw);
 
-    assert_eq!(syms.get_id("style_link"), Some(890));
+    assert!(syms.get_id("style_link").is_some());
     crate::validator::KfxPreflightValidator::new(&packager.entities, Some(&syms))
         .validate_container()
         .unwrap();

@@ -95,8 +95,8 @@ jobs:
       - name: Verify CLI-only feature build and tests
         run: cargo test --locked --no-default-features --features cli --verbose
 
-      - name: Verify GUI-only feature check
-        run: cargo check --locked --no-default-features --features gui
+      - name: Verify GUI-only feature build and tests
+        run: cargo test --locked --no-default-features --features gui --bin kfx-studio --verbose
 
   # =========================================================================
   # 3. Test Coverage: cargo-llvm-cov + Summary Report & Artifact Upload

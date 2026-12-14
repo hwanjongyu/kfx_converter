@@ -147,8 +147,8 @@ flowchart TD
 Unlike physical books with static pages, Yellowjacket books reflow across varying font sizes, margins, and screen dimensions. Yellowjacket provides two distinct positioning mechanisms:
 
 ### 5.1 Kindle Locations (`$550` & `$621`)
-- **Metric**: Standard Amazon locations are calibrated to **350 raw characters per location**.
-- **Calculation**: During packaging, `kfx-converter` scans all text spans across all sections, recording character offsets. Every 350 characters, a new location milestone is emitted into `$550` (`location_map`) and mapped to the corresponding position identifier (PID) in `$621` (`yj.location_pid_map`).
+- **Metric**: Standard Amazon locations are calibrated to **350 PIDs per location** (`src/packager/locators.rs#L114-L151`).
+- **Calculation**: During packaging, `kfx-converter` advances running PIDs across every section (`+1` PID for the section root, `+1` PID for each image block, and `utf16_len.max(1)` PIDs for each text block). Every 350 PIDs, a new location milestone is emitted into `$550` (`location_map`) and mapped to the corresponding position identifier (PID) in `$621` (`yj.location_pid_map`).
 - **Function**: Enables progress percentage calculation ("72% read"), time-to-read estimates, and cross-device Whispersync alignment.
 
 ### 5.2 Position IDs (`$264`, `$265`, `$609`)
@@ -176,11 +176,11 @@ Images in Yellowjacket follow a split-entity model decoupled from storyline flow
 
 ```mermaid
 flowchart LR
-    STORY["Storyline Element ($259)<br/>type: $271 (image)<br/>resource_name: $175 ('res_id')<br/>alt_text: $584 ('Alt Text')"]
-    EXT_RES["External Resource ($164)<br/>resource_name: $175 ('res_id')<br/>location: $165 ('resource/res_id')<br/>format: $161 ($285 jpg / $284 png)<br/>mime: $162 ('image/jpeg')<br/><b>resource_width: $422 (px)</b><br/><b>resource_height: $423 (px)</b>"]
-    RAW_MEDIA["Raw Media Payload ($417)<br/>bcRawMedia Chunk: 'resource/res_id'<br/><i>Optimized Binary JPEG/PNG</i>"]
+    STORY["Storyline Element ($259)<br/>type: $271 (image)<br/>resource_name: $175 ($res_id Ion Symbol)<br/>alt_text: $584 ('Alt Text')"]
+    EXT_RES["External Resource ($164)<br/>resource_name: $175 ($res_id Ion Symbol)<br/>location: $165 ('resource/res_id')<br/>format: $161 ($285 jpg / $284 png / $286 gif)<br/>mime: $162 ('image/jpeg')<br/><b>resource_width: $422 (px)</b><br/><b>resource_height: $423 (px)</b>"]
+    RAW_MEDIA["Raw Media Payload ($417)<br/>bcRawMedia Chunk: 'resource/res_id'<br/><i>Optimized Binary JPEG/PNG/GIF</i>"]
 
-    STORY -->|Resolves by $175| EXT_RES
+    STORY -->|Resolves by $175 Symbol| EXT_RES
     EXT_RES -->|Maps location to $417| RAW_MEDIA
 ```
 
@@ -192,8 +192,8 @@ flowchart LR
    > Without `$422` and `$423` in the `$164` entity, the layout engine defaults the image bounding box height to `0px`, causing images to completely vanish on Kindle Paperwhite/Oasis/Scribe hardware.
 
 2. **Storyline Link Symbol Contract (`$175 resource_name` vs `$162 mime`)**:
-   - In Yellowjacket storyline elements (`$259`), the image block **MUST** use symbol `$175` (`resource_name`) pointing directly to the string identifier (e.g., `"img_001"`).
-   - **Never** use `$162` (`mime`) or prefix paths like `"resource/img_001"` in the storyline block. Symbol `$162` is `"mime"`, which confuses the renderer and breaks the entity lookup graph.
+   - In Yellowjacket storyline elements (`$259`), the image block **MUST** use symbol `$175` (`resource_name`) encoded as an **Ion Symbol** (`$res_id`, matching `$164 external_resource`'s `$175` field; `validator/walk.rs` rejects non-Symbol values).
+   - **Never** use `$162` (`mime`), raw strings, or prefix paths like `"resource/img_001"` in the storyline block's `$175` field. Symbol `$162` is `"mime"`, which confuses the renderer and breaks the entity lookup graph.
 
 3. **Content Image Memory Guardrail (2560x2560 Max Dimension)**:
    - High-resolution illustrations (e.g., 4K/8K scans) can cause memory allocation spikes exceeding the 240MB `pmond` ceiling during e-ink page composition.
@@ -247,7 +247,7 @@ Standard publishing typography dictates that the opening paragraph of a chapter 
 | **`style_subscript`** | `<sub>`, `vertical-align: sub` | `$16` (font_size), `$31` (baseline_shift) | `0.75em`, `-0.20em` |
 | **`style_code`** | `<code>`, `<pre>`, `<tt>` | `$11` (font_family), `$16` (font_size) | `"monospace"`, `0.9em` |
 | **`style_small_caps`** | `<abbr>`, `<acronym>`, `font-variant: small-caps` | `$14` (font_variant) | `$369` (small_caps) |
-| **`style_dropcap`** | `span.dropcap`, `p.has-dropcap` | `$16`, `$13`, `$42`, `$50`, `$125`, `$126` | `3.0em`, `$361` (bold), `0.9em`, `0.15em`, `3`, `1` |
+| **`style_dropcap`** | `span.dropcap`, `p.has-dropcap` | `$16`, `$42`, `$50`, `$125`, `$126` (bold variants use `style_dropcap_l2_bold` / `style_dropcap_l2_c2_bold` / `style_dropcap_l3_bold` / `style_dropcap_l3_c2_bold`) | `3.0em`, `0.9em`, `0.15em`, `3`, `1` |
 | **`style_uppercase`** | `text-transform: uppercase`, `.all-caps` | `$41` (text_transform) | `$372` (uppercase) |
 | **`style_ruby`** | `<ruby>`, `<rt>` | `$765` (ruby_text_align), `$766` (ruby_base_align), `$770` (ruby_base_edge_align) | `$773` (space_around), `$773` (space_around), `$771` (separate) |
 | **`style_link`** | `<a href="...">` | `$23` (underline) (omits `$19` text_color for Light/Dark/Sepia safety) | `true` (SID `890`, emitted iff links exist) |
@@ -291,7 +291,7 @@ $597 /* auxiliary_data */: {
     ],
     $617 /* yj.note */: [
         {
-            $155 /* id */: $note-fn1,
+            $155 /* id */: $note_1,
             $492 /* key */: "fn1",
             $159 /* type */: $281 /* footnote */,
             $440 /* popup */: true,

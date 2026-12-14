@@ -297,18 +297,45 @@ mod tests {
 
     #[test]
     fn test_gif_dimensions_and_known_raster_magic_and_safe_limit_fast_path() {
-        // GIF89a with 320x240 logical screen descriptor (LE u16)
-        let mut gif89 = b"GIF89a".to_vec();
-        gif89.extend_from_slice(&320u16.to_le_bytes());
-        gif89.extend_from_slice(&240u16.to_le_bytes());
-        gif89.extend_from_slice(&[0x00, 0x00, 0x00, 0x3B]);
+        // Real decodable GIF89a 320x240 -> verbatim fast-path after pixel decode validation
+        let mut real_img = RgbaImage::new(320, 240);
+        for px in real_img.pixels_mut() {
+            *px = image::Rgba([20, 140, 80, 255]);
+        }
+        let mut real_gif89 = Vec::new();
+        {
+            let encoder = image::codecs::gif::GifEncoder::new(&mut real_gif89);
+            image::ImageEncoder::write_image(
+                encoder,
+                real_img.as_raw(),
+                320,
+                240,
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+        }
         assert_eq!(
-            CoverOptimizer::get_image_dimensions(&gif89),
+            CoverOptimizer::get_image_dimensions(&real_gif89),
             Some((320, 240))
         );
-        assert!(has_known_raster_magic(&gif89));
-        let opt_gif = CoverOptimizer::optimize_content_image(&gif89, 2560).unwrap();
-        assert_eq!(opt_gif, gif89);
+        assert!(has_known_raster_magic(&real_gif89));
+        let opt_gif = CoverOptimizer::optimize_content_image(&real_gif89, 2560).unwrap();
+        assert_eq!(opt_gif, real_gif89);
+
+        // Header-only 0-frame GIF89a stub reports dimensions, but optimize_content_image rejects undecodable payload
+        let mut gif89_stub = b"GIF89a".to_vec();
+        gif89_stub.extend_from_slice(&320u16.to_le_bytes());
+        gif89_stub.extend_from_slice(&240u16.to_le_bytes());
+        gif89_stub.extend_from_slice(&[0x00, 0x00, 0x00, 0x3B]);
+        assert_eq!(
+            CoverOptimizer::get_image_dimensions(&gif89_stub),
+            Some((320, 240))
+        );
+        assert!(has_known_raster_magic(&gif89_stub));
+        assert!(matches!(
+            CoverOptimizer::optimize_content_image(&gif89_stub, 2560),
+            Err(CoverError::Decode(_))
+        ));
 
         // GIF87a with 16x32
         let mut gif87 = b"GIF87a".to_vec();
@@ -478,5 +505,71 @@ mod tests {
                 "Non-raster-magic input must be rejected rather than passed through verbatim"
             );
         }
+    }
+
+    #[test]
+    fn test_p2_2_header_valid_truncated_images_rejected_and_baseline_jpeg_preserved() {
+        // 1. Header-valid SOF0 16x16 JPEG with truncated scan must fail pixel decode
+        let mut truncated_jpeg = Vec::new();
+        truncated_jpeg.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 8]);
+        truncated_jpeg.extend_from_slice(&16u16.to_be_bytes());
+        truncated_jpeg.extend_from_slice(&16u16.to_be_bytes());
+        truncated_jpeg.extend_from_slice(&[3, 1, 0x11, 0, 2, 0x11, 1, 3, 0x11, 1]);
+        truncated_jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 1, 1, 0, 0, 0x3F, 0x00]);
+        assert_eq!(
+            CoverOptimizer::get_image_dimensions(&truncated_jpeg),
+            Some((16, 16))
+        );
+        assert!(matches!(
+            CoverOptimizer::optimize_content_image(&truncated_jpeg, 2560),
+            Err(CoverError::Decode(_))
+        ));
+
+        // 2. Header-valid 16x16 PNG (signature + IHDR + truncated IDAT) must fail pixel decode
+        let mut png_img = RgbaImage::new(16, 16);
+        for (x, y, px) in png_img.enumerate_pixels_mut() {
+            *px = image::Rgba([
+                ((x * 17 + y * 5) & 0xFF) as u8,
+                ((x * 7 + y * 23) & 0xFF) as u8,
+                ((x * 13 + y * 11) & 0xFF) as u8,
+                255,
+            ]);
+        }
+        let mut full_png = Vec::new();
+        {
+            let enc = image::codecs::png::PngEncoder::new(&mut full_png);
+            image::ImageEncoder::write_image(
+                enc,
+                png_img.as_raw(),
+                16,
+                16,
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+        }
+        assert!(full_png.len() > 60);
+        let truncated_png = full_png[..45].to_vec();
+        assert_eq!(
+            CoverOptimizer::get_image_dimensions(&truncated_png),
+            Some((16, 16))
+        );
+        assert!(matches!(
+            CoverOptimizer::optimize_content_image(&truncated_png, 2560),
+            Err(CoverError::Decode(_))
+        ));
+
+        // 3. Valid baseline JPEG within max_dim preserves original bytes verbatim
+        let mut img = RgbaImage::new(24, 24);
+        for px in img.pixels_mut() {
+            *px = image::Rgba([80, 120, 200, 255]);
+        }
+        let mut valid_jpeg = Vec::new();
+        {
+            let rgb = image::DynamicImage::ImageRgba8(img).to_rgb8();
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut valid_jpeg, 90);
+            enc.encode_image(&rgb).unwrap();
+        }
+        let out = CoverOptimizer::optimize_content_image(&valid_jpeg, 2560).unwrap();
+        assert_eq!(out, valid_jpeg);
     }
 }

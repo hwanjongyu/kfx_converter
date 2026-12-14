@@ -160,17 +160,17 @@ Embedded inside `$259` (`storyline`) under `$146` (`content_list`):
 {
     $155: 102,                  // id (uint)
     $159: $271,                 // type = image
-    $175: "img_chapter1",       // resource_name (String or Symbol)
+    $175: $img_chapter1,        // resource_name (Ion Symbol, NEVER String)
     $584: "Figure 1.1 Diagram"  // alt_text (String, optional)
 }
 ```
-> **Warning**: Never use `$162` (`mime`) or prefix `"resource/"` inside the storyline struct. The identifier in `$175` must match the `$175` field in the corresponding `$164` entity.
+> **Warning**: Never use `$162` (`mime`) or prefix `"resource/"` inside the storyline struct. The Ion Symbol in `$175` must match the `$175` Ion Symbol in the corresponding `$164` entity.
 
 ### 6.2 External Resource Entity (`$164`) Struct
 Descriptive metadata registered in `bcIndexTab` under chunk type `$164`:
 ```ion
 {
-    $175: "img_chapter1",       // resource_name
+    $175: $img_chapter1,        // resource_name (Ion Symbol)
     $165: "resource/img_ch1",   // location (maps to $417 bcRawMedia payload)
     $161: $285,                 // format ($285 = jpg, $284 = png)
     $162: "image/jpeg",         // mime
@@ -181,7 +181,7 @@ Descriptive metadata registered in `bcIndexTab` under chunk type `$164`:
 > **Critical Requirement**: `$422` (`resource_width`) and `$423` (`resource_height`) are required by the Kindle OS layout engine to compute page breaks and layout boxes. If omitted, the engine defaults height to 0px, causing the image to disappear.
 
 ### 6.3 Raw Media Payload Entity (`$417`)
-The raw binary image byte stream (JPEG/PNG) stored in `bcIndexTab` under chunk type `$417` (`bcRawMedia`) with entity ID matching `symbols.intern("resource/img_chapter1")`.
+The raw binary image byte stream (JPEG/PNG/GIF) stored in `bcIndexTab` under chunk type `$417` (`bcRawMedia`) with entity ID matching `symbols.intern("resource/<res_sym_name>")`. In `allocate_resource_symbols` (`src/packager/resources.rs`), clean non-colliding OPF IDs retain their symbol name, while IDs colliding with reserved packager namespaces (`style_*`, `c_*`, `story_*`, `resource/*`, `content_<digits>`, `a_<digits>`, `note_<digits>`, or navigation IDs) are deterministically remapped to `res_1`, `res_2`, etc.
 
 ---
 
@@ -367,7 +367,7 @@ $142 /* style_events */: [
 ]
 ```
 
-- `$143 offset`: Character offset (UTF-8 / Unicode scalar) within the block's text string where the base characters start.
-- `$144 length`: Character length of the base text span covered by the phonetic guide.
+- `$143 offset`: Character offset in **UTF-16 code units** (`ch.len_utf16()`, matching `src/ir.rs`, `src/packager/storylines.rs`, and `src/validator/mod.rs`) within the block's text string where the base characters start.
+- `$144 length`: Character length in **UTF-16 code units** of the base text span covered by the phonetic guide.
 - `$157 style`: Symbol reference to `$style_ruby`.
 - `$756 ruby_content`: Phonetic guide string placed directly above (horizontal text) or to the right (vertical text) of the base text on Kindle E-ink displays.

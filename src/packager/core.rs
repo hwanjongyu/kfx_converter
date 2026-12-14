@@ -32,6 +32,7 @@ pub struct KfxPackager<'a> {
     pub(crate) resource_key_index: crate::ir::ResourceKeyIndex,
     pub(crate) section_target_index: super::navigation::SectionTargetIndex,
     pub(crate) has_native_tables: bool,
+    pub(crate) warnings: Vec<String>,
 }
 
 impl<'a> KfxPackager<'a> {
@@ -82,7 +83,18 @@ impl<'a> KfxPackager<'a> {
             resource_key_index,
             section_target_index: super::navigation::SectionTargetIndex::default(),
             has_native_tables: false,
+            warnings: Vec::new(),
         }
+    }
+
+    /// Returns any non-fatal warnings collected during the most recent `package` run.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// Takes all accumulated non-fatal warnings from the most recent `package` run.
+    pub fn take_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.warnings)
     }
 
     pub(crate) fn normalize_ir_path(raw: &str) -> String {
@@ -153,6 +165,7 @@ impl<'a> KfxPackager<'a> {
         self.resource_symbols.clear();
         self.section_target_index = super::navigation::SectionTargetIndex::default();
         self.has_native_tables = false;
+        self.warnings.clear();
         let mut symbols = LocalSymbols::new();
 
         // 1. Build typography and text styles ($157) - MUST be first symbol-interning step (SIDs 852..=890)
