@@ -193,14 +193,15 @@ pub const COMMON_ENGLISH_LEMMAS: &[&str] = &[
     "dry", "easy", "eat", "end", "fade", "fall", "feel", "fill", "final", "find", "fly", "follow",
     "fry", "funny", "get", "give", "go", "grade", "happy", "hat", "hear", "heavy", "help", "hit",
     "hold", "hop", "hope", "hurry", "improve", "jump", "keep", "kick", "kill", "know", "lack",
-    "laugh", "learn", "leave", "lie", "like", "live", "lock", "look", "lose", "love", "lucky",
-    "make", "marry", "mass", "meet", "move", "need", "open", "pack", "pass", "pay", "phone",
-    "pick", "plate", "play", "point", "pole", "pretty", "prime", "pull", "push", "put", "read",
-    "ready", "rent", "reply", "ride", "rock", "roll", "rope", "run", "sack", "say", "scare", "see",
-    "seem", "sell", "send", "set", "shade", "shine", "show", "sing", "sit", "slave", "sleep",
-    "slope", "smile", "son", "spare", "stage", "stand", "start", "state", "stay", "step", "stop",
-    "study", "suit", "supply", "swim", "take", "talk", "teach", "tell", "think", "trade", "try",
-    "turn", "ugly", "use", "wait", "walk", "want", "wash", "wear", "win", "work", "worry", "write",
+    "laugh", "learn", "leave", "lie", "like", "live", "lock", "look", "lose", "lot", "love",
+    "lucky", "make", "marry", "mass", "meet", "morning", "move", "need", "open", "pack", "pass",
+    "pay", "pen", "phone", "pick", "plate", "play", "point", "pole", "pretty", "prime", "pull",
+    "push", "put", "read", "ready", "rent", "reply", "ride", "rock", "roll", "rope", "run", "sack",
+    "say", "scare", "see", "seem", "sell", "send", "set", "shade", "shine", "shop", "show", "sing",
+    "sit", "slave", "sleep", "slope", "smile", "son", "spare", "stage", "stand", "start", "state",
+    "stay", "step", "stop", "study", "suit", "supply", "swim", "take", "talk", "teach", "tell",
+    "think", "trade", "try", "turn", "ugly", "use", "wait", "walk", "want", "wash", "wear", "win",
+    "work", "worry", "write",
 ];
 
 /// Short ambiguous acronyms present in `wordwise_dict.bin` (or common tech acronyms)
@@ -1053,10 +1054,16 @@ impl LemmaDictionary {
             StemOutcome::Miss
         };
 
-        // 1. -ies -> -y
+        // 1. -ies -> -ie (e.g. "cookies" -> "cookie") before -y (e.g. "cities" -> "city")
         if let Some(stem) = clean.strip_suffix("ies")
             && stem.len() >= 2
         {
+            let with_ie = format!("{stem}ie");
+            match probe_stem(&with_ie) {
+                StemOutcome::Found(res) => return Some(res),
+                StemOutcome::CommonStop => return None,
+                StemOutcome::Miss => {}
+            }
             let with_y = format!("{stem}y");
             match probe_stem(&with_y) {
                 StemOutcome::Found(res) => return Some(res),
