@@ -39,7 +39,8 @@ pub(crate) fn is_gvfs_mtp_path_with(
     let mut bases = Vec::with_capacity(2);
     if let Some(rt) = xdg_runtime_dir.filter(|v| !v.is_empty()) {
         let rt_path = Path::new(rt);
-        if rt_path.is_absolute()
+        let rt_is_absolute = rt_path.is_absolute() || (cfg!(windows) && rt_path.has_root());
+        if rt_is_absolute
             && !rt_path
                 .components()
                 .any(|c| matches!(c, Component::ParentDir))
