@@ -26,6 +26,7 @@ pub(crate) fn is_gio_uri(path: &Path) -> bool {
 
 /// Pure component-anchored check verifying whether `path` resides under a live Linux GVFS
 /// MTP mount (`/run/user/<uid>/gvfs/mtp:<mount>` or `$XDG_RUNTIME_DIR/gvfs/mtp:<mount>`).
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn is_gvfs_mtp_path_with(
     path: &Path,
     uid: u32,
@@ -1383,7 +1384,7 @@ mod unix_fd {
                         | libc::O_EXCL
                         | libc::O_NOFOLLOW
                         | libc::O_CLOEXEC,
-                    0o600 as libc::mode_t,
+                    0o600 as libc::c_uint,
                 )
             };
             if fd < 0 {
