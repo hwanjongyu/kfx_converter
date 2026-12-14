@@ -197,7 +197,7 @@ jobs:
           $zip = [System.IO.Compression.ZipFile]::OpenRead("$PWD\$stageDir.zip")
           try {
             foreach ($required in @("$stageDir/kfx-conv.exe", "$stageDir/kfx-studio.exe")) {
-              $entry = $zip.GetEntry($required)
+              $entry = $zip.Entries | Where-Object { ($_.FullName -replace '\\', '/') -eq $required } | Select-Object -First 1
               if ($null -eq $entry -or $entry.Length -le 0) { throw "Archive missing or empty entry: $required" }
             }
           } finally {

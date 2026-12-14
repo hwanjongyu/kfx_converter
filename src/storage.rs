@@ -1021,7 +1021,7 @@ pub(crate) fn ensure_dir_exists_safe(dir: &Path) -> io::Result<()> {
 #[cfg(unix)]
 mod unix_fd {
     use super::{is_chmod_unsupported, is_os_root_symlink};
-    use std::ffi::{CStr, CString};
+    use std::ffi::{CStr, CString, OsStr};
     use std::io;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -1029,6 +1029,91 @@ mod unix_fd {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct DirGuard(*mut libc::DIR);
+
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was returned by `fdopendir` and is owned exclusively here.
+                unsafe {
+                    libc::closedir(self.0);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn clear_errno() -> bool {
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "emscripten"))]
+        {
+            // SAFETY: `__errno_location` returns a valid thread-local `errno` pointer.
+            unsafe {
+                *libc::__errno_location() = 0;
+            }
+            true
+        }
+        #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+        {
+            // SAFETY: `__error` returns a valid thread-local `errno` pointer.
+            unsafe {
+                *libc::__error() = 0;
+            }
+            true
+        }
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "emscripten",
+            target_vendor = "apple",
+            target_os = "freebsd"
+        )))]
+        {
+            false
+        }
+    }
+
+    fn read_dir_names_fd(dir_fd: &OwnedFd) -> io::Result<Vec<CString>> {
+        // SAFETY: `dir_fd` is a valid open directory fd; `F_DUPFD_CLOEXEC` creates a new fd.
+        let dup_fd = unsafe { libc::fcntl(dir_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        if dup_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `dup_fd` is an open directory fd exclusively owned by `fdopendir` on success.
+        let dir_ptr = unsafe { libc::fdopendir(dup_fd) };
+        if dir_ptr.is_null() {
+            let err = io::Error::last_os_error();
+            // SAFETY: `fdopendir` failed so `dup_fd` remains open and must be closed here.
+            unsafe {
+                libc::close(dup_fd);
+            }
+            return Err(err);
+        }
+        let guard = DirGuard(dir_ptr);
+        let mut names = Vec::new();
+        loop {
+            let cleared = clear_errno();
+            // SAFETY: `guard.0` is an exclusively owned open `DIR*`.
+            let entry = unsafe { libc::readdir(guard.0) };
+            if entry.is_null() {
+                if cleared {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error().unwrap_or(0) != 0 {
+                        return Err(err);
+                    }
+                }
+                break;
+            }
+            // SAFETY: `entry` is non-null and `d_name` is a NUL-terminated C string in `dirent`.
+            let name_cstr = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+            let bytes = name_cstr.to_bytes();
+            if bytes == b"." || bytes == b".." {
+                continue;
+            }
+            names.push(name_cstr.to_owned());
+        }
+        Ok(names)
+    }
 
     pub(super) struct UnlinkOnDrop<'a> {
         pub(super) dir_fd: &'a OwnedFd,
@@ -1351,22 +1436,14 @@ mod unix_fd {
         max_depth: usize,
     ) -> io::Result<()> {
         clear_dir_readonly_fd(&dir_fd);
-        let entries = match std::fs::read_dir(dir_path) {
-            Ok(rd) => rd,
+        let entry_names = match read_dir_names_fd(&dir_fd) {
+            Ok(names) => names,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         };
 
-        for entry_res in entries {
-            let entry = entry_res?;
-            let entry_name = entry.file_name();
-            let entry_path = entry.path();
-            let name_cstr = CString::new(entry_name.as_bytes()).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("Directory entry contains NUL: {:?}", entry_path),
-                )
-            })?;
+        for name_cstr in entry_names {
+            let entry_path = dir_path.join(OsStr::from_bytes(name_cstr.as_bytes()));
 
             let Some(st) = fstatat_nofollow(dir_fd.as_raw_fd(), &name_cstr)? else {
                 continue;
@@ -1522,28 +1599,25 @@ pub(crate) fn remove_dir_all_non_symlink(dir: &Path, max_depth: usize) -> io::Re
 
     #[cfg(unix)]
     {
-        let dir_fd = match unix_fd::open_non_symlink_dir_fd(dir) {
+        use std::os::unix::io::AsRawFd;
+
+        let leaf_cstr = unix_fd::validate_leaf_cstr(dir)?;
+        let parent = match dir.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let parent_fd = match unix_fd::open_non_symlink_dir_fd(parent) {
+            Ok(fd) => fd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let dir_fd = match unix_fd::open_dir_at(parent_fd.as_raw_fd(), &leaf_cstr, false) {
             Ok(fd) => fd,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         };
         unix_fd::remove_dir_fd_recursive(dir_fd, dir, max_depth)?;
-        match std::fs::symlink_metadata(dir) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("Refusing symlink directory: {:?}", dir),
-                ));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
-        }
-        match std::fs::remove_dir(dir) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e),
-        }
+        unix_fd::unlinkat_checked(parent_fd.as_raw_fd(), &leaf_cstr, libc::AT_REMOVEDIR)
     }
 
     #[cfg(not(unix))]
