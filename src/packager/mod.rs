@@ -3,17 +3,17 @@
 //! Assembles `BookIR` into KFX entity records (Metadata, DocumentData, Storylines, Content, Resources)
 //! and serializes them into a valid `.kfx` container file.
 
-pub mod accumulator;
+pub(crate) mod accumulator;
 pub mod core;
 pub mod error;
-pub mod locators;
-pub mod metadata;
-pub mod navigation;
-pub mod resources;
-pub mod storylines;
+pub(crate) mod locators;
+pub(crate) mod metadata;
+pub(crate) mod navigation;
+pub(crate) mod resources;
+pub(crate) mod storylines;
 pub mod styles;
 pub mod symbols;
-pub mod types;
+pub(crate) mod types;
 
 #[cfg(test)]
 mod tests;

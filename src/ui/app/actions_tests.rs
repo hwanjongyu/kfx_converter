@@ -1992,3 +1992,252 @@ fn test_apply_device_refresh_result_enrichment_precedence_and_sanitization() {
     assert_eq!(studio.files[4].title, "Device Title");
     assert_eq!(studio.files[4].author, "Original Author");
 }
+
+#[test]
+fn test_apply_empty_incoming_path_feedback_and_active_guard() {
+    let tmp = tempfile::tempdir().unwrap();
+    let img_path = tmp.path().join("cover.jpg");
+    std::fs::write(&img_path, b"JPG").unwrap();
+    let empty_dir = tmp.path().join("empty_folder");
+    std::fs::create_dir_all(&empty_dir).unwrap();
+
+    let mut studio = KindleStudio::new_for_test();
+    assert!(studio.apply_empty_incoming_path_feedback(&img_path));
+    assert_eq!(
+        studio.status_message,
+        Some((
+            "Skipped 'cover.jpg': only .epub files or folders containing .epub files are supported."
+                .to_string(),
+            false
+        ))
+    );
+
+    assert!(studio.apply_empty_incoming_path_feedback(&empty_dir));
+    assert_eq!(
+        studio.status_message,
+        Some((
+            "No EPUB files found in folder 'empty_folder'.".to_string(),
+            false
+        ))
+    );
+
+    #[cfg(unix)]
+    {
+        let link_path = tmp.path().join("link.epub");
+        std::os::unix::fs::symlink(&img_path, &link_path).unwrap();
+        assert!(studio.apply_empty_incoming_path_feedback(&link_path));
+        assert_eq!(
+            studio.status_message,
+            Some(("Skipped symlinked path 'link.epub'.".to_string(), false))
+        );
+    }
+
+    // Active drop worker must prevent empty-drop feedback from clobbering status_message
+    studio.status_message = Some(("Keep active status".to_string(), false));
+    studio.drop_active_workers = 1;
+    assert!(!studio.apply_empty_incoming_path_feedback(&img_path));
+    assert_eq!(
+        studio.status_message,
+        Some(("Keep active status".to_string(), false))
+    );
+}
+
+#[test]
+fn test_duplicate_canonical_folder_items_transition_together() {
+    let canon = PathBuf::from("/books/real/Novel.epub");
+    let raw_a = PathBuf::from("/books/a/Novel.epub");
+    let raw_b = PathBuf::from("/books/b/Novel.epub");
+
+    let make_dup = |id: u64, path: PathBuf| -> LocalEpubItem {
+        let mut item = dummy_item(id, path, true);
+        item.canonical_path = canon.clone();
+        item
+    };
+
+    let mut studio = KindleStudio::new_for_test();
+    studio.folder_state.items = vec![make_dup(1, raw_a.clone()), make_dup(2, raw_b.clone())];
+
+    let spawned = studio
+        .enqueue_drop_jobs_state(
+            vec![(raw_a.clone(), canon.clone(), Some("1 KB".into()))],
+            ConversionSettings::default(),
+        )
+        .unwrap();
+    assert_eq!(spawned, 1);
+    assert_eq!(
+        studio.folder_state.items[0].status,
+        LocalEpubStatus::InQueue
+    );
+    assert_eq!(
+        studio.folder_state.items[1].status,
+        LocalEpubStatus::InQueue
+    );
+
+    // Sibling path must also be rejected while first canonical path is active
+    assert!(
+        studio
+            .try_prepare_single_convert(&raw_b, Some(&canon), false)
+            .is_err()
+    );
+
+    let task_id = studio.tasks[0].id;
+    studio.mark_drop_job_started_state(task_id, &raw_a);
+    assert!(matches!(
+        studio.folder_state.items[0].status,
+        LocalEpubStatus::Processing { progress: 5, .. }
+    ));
+    assert!(matches!(
+        studio.folder_state.items[1].status,
+        LocalEpubStatus::Processing { progress: 5, .. }
+    ));
+
+    assert!(studio.apply_conversion_progress(task_id, &raw_a, None, 0.5, "Packaging KFX"));
+    assert!(matches!(
+        studio.folder_state.items[0].status,
+        LocalEpubStatus::Processing { progress: 50, .. }
+    ));
+    assert!(matches!(
+        studio.folder_state.items[1].status,
+        LocalEpubStatus::Processing { progress: 50, .. }
+    ));
+
+    studio.apply_conversion_outcome(
+        task_id,
+        &raw_a,
+        None,
+        ConversionOutcome::Finished(ConversionResult {
+            output_path: PathBuf::from("/books/real/Novel.kfx"),
+            word_wise_glosses: None,
+            word_wise_error: None,
+            sdr_error: None,
+            warnings: Vec::new(),
+            synced_to_device: false,
+            synced_device_path: None,
+            sync_error: None,
+            total_bytes: 1234,
+        }),
+    );
+    assert_eq!(
+        studio.folder_state.items[0].status,
+        LocalEpubStatus::ConvertedLocal
+    );
+    assert_eq!(
+        studio.folder_state.items[1].status,
+        LocalEpubStatus::ConvertedLocal
+    );
+
+    // Also verify Failed and Cancelled clear all duplicate canonical siblings
+    studio.folder_state.items[0].status = LocalEpubStatus::InQueue;
+    studio.folder_state.items[1].status = LocalEpubStatus::InQueue;
+    let task_fail = studio.allocate_task_id();
+    studio.push_task_bounded(ConversionTask {
+        id: task_fail,
+        filename: "Novel.epub".into(),
+        file_size_str: "1 KB".into(),
+        status: TaskStatus::Converting,
+        progress: 0.2,
+        word_wise: false,
+        origin: TaskOrigin::Drop,
+    });
+    studio.apply_conversion_outcome(
+        task_fail,
+        &raw_a,
+        None,
+        ConversionOutcome::Failed("boom".into()),
+    );
+    assert!(matches!(
+        studio.folder_state.items[0].status,
+        LocalEpubStatus::Error(_)
+    ));
+    assert!(matches!(
+        studio.folder_state.items[1].status,
+        LocalEpubStatus::Error(_)
+    ));
+
+    studio.folder_state.items[0].status = LocalEpubStatus::InQueue;
+    studio.folder_state.items[1].status = LocalEpubStatus::Processing {
+        stage: "Starting...".into(),
+        progress: 5,
+    };
+    let task_cancel = studio.allocate_task_id();
+    studio.push_task_bounded(ConversionTask {
+        id: task_cancel,
+        filename: "Novel.epub".into(),
+        file_size_str: "1 KB".into(),
+        status: TaskStatus::Converting,
+        progress: 0.2,
+        word_wise: false,
+        origin: TaskOrigin::Drop,
+    });
+    studio.apply_conversion_outcome(task_cancel, &raw_a, None, ConversionOutcome::Cancelled);
+    assert_eq!(
+        studio.folder_state.items[0].status,
+        LocalEpubStatus::Unconverted
+    );
+    assert_eq!(
+        studio.folder_state.items[1].status,
+        LocalEpubStatus::Unconverted
+    );
+}
+
+#[test]
+fn test_device_refresh_guard_and_eject_guard_raii_drop_semantics() {
+    use super::{DeviceRefreshGuard, EjectGuard};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let studio = Rc::new(RefCell::new(KindleStudio::new_for_test()));
+
+    // 1. Armed DeviceRefreshGuard drop rolls back matching generation
+    let gen1 = studio
+        .borrow_mut()
+        .try_begin_refresh_state(true)
+        .expect("initial refresh must start");
+    {
+        let _guard = DeviceRefreshGuard::new_for_test(Rc::clone(&studio), gen1);
+        assert!(studio.borrow().device_refresh_in_flight);
+        assert_eq!(studio.borrow().active_refresh_generation, Some(gen1));
+    }
+    assert!(!studio.borrow().device_refresh_in_flight);
+    assert_eq!(studio.borrow().active_refresh_generation, None);
+
+    // 2. Armed stale DeviceRefreshGuard drop does NOT clobber newer active generation
+    let gen2 = studio
+        .borrow_mut()
+        .try_begin_refresh_state(true)
+        .expect("second refresh must start");
+    {
+        let _stale_guard = DeviceRefreshGuard::new_for_test(Rc::clone(&studio), gen1);
+    }
+    assert!(studio.borrow().device_refresh_in_flight);
+    assert_eq!(studio.borrow().active_refresh_generation, Some(gen2));
+
+    // 3. Disarmed DeviceRefreshGuard drop leaves state untouched
+    {
+        let mut guard = DeviceRefreshGuard::new_for_test(Rc::clone(&studio), gen2);
+        guard.disarm();
+    }
+    assert!(studio.borrow().device_refresh_in_flight);
+    assert_eq!(studio.borrow().active_refresh_generation, Some(gen2));
+
+    // 4. Armed EjectGuard drop clears eject_in_progress and bumps device_refresh_generation
+    {
+        let mut s = studio.borrow_mut();
+        s.eject_in_progress = true;
+        s.device_refresh_generation = 10;
+    }
+    {
+        let _guard = EjectGuard::new_for_test(Rc::clone(&studio));
+    }
+    assert!(!studio.borrow().eject_in_progress);
+    assert_eq!(studio.borrow().device_refresh_generation, 11);
+
+    // 5. Disarmed EjectGuard drop does not clear eject_in_progress or bump generation
+    studio.borrow_mut().eject_in_progress = true;
+    {
+        let mut guard = EjectGuard::new_for_test(Rc::clone(&studio));
+        guard.disarm();
+    }
+    assert!(studio.borrow().eject_in_progress);
+    assert_eq!(studio.borrow().device_refresh_generation, 11);
+}

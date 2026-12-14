@@ -25,9 +25,6 @@ impl KindleStudio {
                 .into_any_element();
         }
 
-        let p_class = if in_split { "p_4" } else { "p_6" };
-        let _ = p_class;
-
         div()
             .id("single_converter_scroll")
             .flex()

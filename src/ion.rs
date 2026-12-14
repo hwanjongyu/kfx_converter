@@ -1012,40 +1012,33 @@ impl<'a> IonReader<'a> {
                         )));
                     }
                     let mantissa_bytes = &self.buf[cur..payload_end];
-                    if mantissa_bytes.len() > 9
-                        || (mantissa_bytes.len() == 9 && (mantissa_bytes[0] & 0x7F) != 0)
+                    if mantissa_bytes.len() > 17
+                        || (mantissa_bytes.len() == 17 && (mantissa_bytes[0] & 0x7F) != 0)
                     {
                         return Err(IonError::MalformedIon(
-                            "Mantissa length exceeds 64-bit signed integer range".into(),
+                            "Mantissa length exceeds 128-bit signed integer range".into(),
                         ));
                     }
-                    let mut mantissa: i64 = 0;
+                    let mut is_neg = false;
+                    let mut mag: u128 = 0;
                     if !mantissa_bytes.is_empty() {
-                        let is_neg = (mantissa_bytes[0] & 0x80) != 0;
-                        let first = mantissa_bytes[0] & 0x7F;
-                        let mut mag: u64 = u64::from(first);
+                        is_neg = (mantissa_bytes[0] & 0x80) != 0;
+                        mag = u128::from(mantissa_bytes[0] & 0x7F);
                         for &b in &mantissa_bytes[1..] {
-                            mag = (mag << 8) | u64::from(b);
+                            mag = (mag << 8) | u128::from(b);
                         }
                         if is_neg {
-                            if mag == (i64::MAX as u64) + 1 {
-                                mantissa = i64::MIN;
-                            } else {
-                                let pos = i64::try_from(mag).map_err(|_| {
-                                    IonError::MalformedIon("Mantissa underflow".into())
-                                })?;
-                                mantissa = pos.checked_neg().ok_or_else(|| {
-                                    IonError::MalformedIon("Mantissa underflow".into())
-                                })?;
+                            if mag > (i128::MAX as u128) + 1 {
+                                return Err(IonError::MalformedIon("Mantissa underflow".into()));
                             }
-                        } else {
-                            mantissa = i64::try_from(mag)
-                                .map_err(|_| IonError::MalformedIon("Mantissa overflow".into()))?;
+                        } else if mag > i128::MAX as u128 {
+                            return Err(IonError::MalformedIon("Mantissa overflow".into()));
                         }
                     }
+                    let sign = if is_neg && mag > 0 { "-" } else { "" };
                     self.offset = payload_end;
                     if exp == 0 {
-                        IonValue::Decimal(format!("{}.0", mantissa))
+                        IonValue::Decimal(format!("{}{}.0", sign, mag))
                     } else if exp < 0 {
                         let neg_exp = exp.checked_neg().ok_or_else(|| {
                             IonError::MalformedIon("Decimal exponent negation overflow".into())
@@ -1058,8 +1051,7 @@ impl<'a> IonReader<'a> {
                                 "Decimal shift exceeds bound".into(),
                             ));
                         }
-                        let m_str = format!("{}", mantissa.unsigned_abs());
-                        let sign = if mantissa < 0 { "-" } else { "" };
+                        let m_str = mag.to_string();
                         if m_str.len() <= shift {
                             let zeros = "0".repeat(shift - m_str.len());
                             IonValue::Decimal(format!("{}0.{}{}", sign, zeros, m_str))
@@ -1078,7 +1070,7 @@ impl<'a> IonReader<'a> {
                                 "Decimal positive exponent exceeds bound".into(),
                             ));
                         }
-                        IonValue::Decimal(format!("{}e{}", mantissa, exp))
+                        IonValue::Decimal(format!("{}{}e{}", sign, mag, exp))
                     }
                 }
             }
@@ -1778,39 +1770,87 @@ mod tests {
             IonValue::Decimal("-922337203685477580.8".to_string())
         );
 
-        // Crafted 9-byte positive +2^63 (exp=0 -> 0x80, mantissa=[0x00, 0x80, 0..0]) must be rejected
+        // Exact i128::MIN with exponent 0 and -1 round-trip cleanly
+        let mut w_128_min = IonWriter::new();
+        w_128_min.write_decimal("-170141183460469231731687303715884105728");
+        assert_eq!(
+            IonReader::new(w_128_min.to_bytes()).decode_value().unwrap(),
+            IonValue::Decimal("-170141183460469231731687303715884105728.0".to_string())
+        );
+
+        let mut w_128_min_frac = IonWriter::new();
+        w_128_min_frac.write_decimal("-17014118346046923173168730371588410572.8");
+        assert_eq!(
+            IonReader::new(w_128_min_frac.to_bytes())
+                .decode_value()
+                .unwrap(),
+            IonValue::Decimal("-17014118346046923173168730371588410572.8".to_string())
+        );
+
+        // Legacy 9/10-byte >64-bit vectors now decode cleanly within i128 range
         let pos_2_63 = [
             0x5A, 0x80, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         ];
-        assert!(matches!(
-            IonReader::new(&pos_2_63).decode_value(),
-            Err(IonError::MalformedIon(_))
-        ));
+        assert_eq!(
+            IonReader::new(&pos_2_63).decode_value().unwrap(),
+            IonValue::Decimal("9223372036854775808.0".to_string())
+        );
 
-        // Crafted 9-byte -(2^63 + 1) (exp=0 -> 0x80, mantissa=[0x80, 0x80, 0..1]) must be rejected
         let neg_2_63_plus_1 = [
             0x5A, 0x80, 0x80, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
         ];
-        assert!(matches!(
-            IonReader::new(&neg_2_63_plus_1).decode_value(),
-            Err(IonError::MalformedIon(_))
-        ));
+        assert_eq!(
+            IonReader::new(&neg_2_63_plus_1).decode_value().unwrap(),
+            IonValue::Decimal("-9223372036854775809.0".to_string())
+        );
 
-        // Crafted 9-byte mantissa with non-zero magnitude bits in leading byte ([0x81, 0..0]) must be rejected
         let nonzero_lead_9b = [
             0x5A, 0x80, 0x81, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         ];
-        assert!(matches!(
-            IonReader::new(&nonzero_lead_9b).decode_value(),
-            Err(IonError::MalformedIon(_))
-        ));
+        assert_eq!(
+            IonReader::new(&nonzero_lead_9b).decode_value().unwrap(),
+            IonValue::Decimal("-18446744073709551616.0".to_string())
+        );
 
-        // Crafted 10-byte mantissa (len 11 payload: 1 byte exp + 10 bytes mantissa) must be rejected
         let mantissa_10b = [
             0x5B, 0x80, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
         ];
+        assert_eq!(
+            IonReader::new(&mantissa_10b).decode_value().unwrap(),
+            IonValue::Decimal("-1.0".to_string())
+        );
+
+        // Crafted 17-byte positive +2^127 (exp=0 -> 0x80, mantissa=[0x00, 0x80, 0..0]) must be rejected
+        let mut pos_2_127 = vec![0x5E, 0x92, 0x80, 0x00, 0x80];
+        pos_2_127.extend(std::iter::repeat_n(0x00, 15));
         assert!(matches!(
-            IonReader::new(&mantissa_10b).decode_value(),
+            IonReader::new(&pos_2_127).decode_value(),
+            Err(IonError::MalformedIon(_))
+        ));
+
+        // Crafted 17-byte -(2^127 + 1) (exp=0 -> 0x80, mantissa=[0x80, 0x80, 0..1]) must be rejected
+        let mut neg_2_127_plus_1 = vec![0x5E, 0x92, 0x80, 0x80, 0x80];
+        neg_2_127_plus_1.extend(std::iter::repeat_n(0x00, 14));
+        neg_2_127_plus_1.push(0x01);
+        assert!(matches!(
+            IonReader::new(&neg_2_127_plus_1).decode_value(),
+            Err(IonError::MalformedIon(_))
+        ));
+
+        // Crafted 17-byte mantissa with non-zero magnitude bits in leading byte ([0x81, 0..0]) must be rejected
+        let mut nonzero_lead_17b = vec![0x5E, 0x92, 0x80, 0x81];
+        nonzero_lead_17b.extend(std::iter::repeat_n(0x00, 16));
+        assert!(matches!(
+            IonReader::new(&nonzero_lead_17b).decode_value(),
+            Err(IonError::MalformedIon(_))
+        ));
+
+        // Crafted 18-byte mantissa (len 19 payload: 1 byte exp + 18 bytes mantissa) must be rejected
+        let mut mantissa_18b = vec![0x5E, 0x93, 0x80, 0x80];
+        mantissa_18b.extend(std::iter::repeat_n(0x00, 16));
+        mantissa_18b.push(0x01);
+        assert!(matches!(
+            IonReader::new(&mantissa_18b).decode_value(),
             Err(IonError::MalformedIon(_))
         ));
     }
@@ -1956,6 +1996,10 @@ mod tests {
             decoded_u128 = (decoded_u128 << 8) | u128::from(b);
         }
         assert_eq!(decoded_u128, 12345678901234567890123456789012345u128);
+        assert_eq!(
+            IonReader::new(bytes_hp).decode_value().unwrap(),
+            IonValue::Decimal(high_prec.to_string())
+        );
 
         // 3. Large negative exponent ("5e-200") encodes exact VarInt(-200) and coef=5 without underflowing to 0
         let mut w_small = IonWriter::new();

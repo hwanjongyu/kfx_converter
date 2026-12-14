@@ -1134,6 +1134,7 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                     }
                 }
                 let img_id = Self::extract_id_attr(e);
+                self.flush_open_ruby(true);
                 if let Some(top) = self.table_stack.last_mut() {
                     Self::flush_span_into(
                         &mut top.current_cell_text,
@@ -1223,6 +1224,7 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
         let img_own_id = Self::extract_id_attr(e);
         let attrs = resolve_active_span_attrs(&self.style_stack);
         if let Some(mut img_block) = self.parse_image_block(e, Some(String::new()), attrs.href) {
+            self.flush_open_ruby(false);
             if self.in_heading {
                 self.flush_current_span();
                 if !self.current_spans.is_empty() {
@@ -1897,6 +1899,7 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                 | b"ol"
                 | b"li"
         ) {
+            self.flush_open_ruby(true);
             if let Some(top) = self.table_stack.last_mut() {
                 Self::flush_span_into(
                     &mut top.current_cell_text,
@@ -2188,6 +2191,7 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
             b"ul" | b"ol" => {
                 self.flush_open_paragraph();
                 self.flush_open_heading();
+                self.flush_open_ruby(false);
                 if self.in_li {
                     self.flush_current_span();
                     if self
@@ -2231,6 +2235,7 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                 self.push_pending_anchor(element_anchor_id);
 
                 if self.list_overflow_depth > 0 {
+                    self.flush_open_ruby(false);
                     self.flush_current_span();
                     if self
                         .current_spans

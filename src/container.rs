@@ -140,10 +140,21 @@ impl KfxContainer {
             let mut ci_bytes = vec![0u8; info_length as usize];
             file.read_exact(&mut ci_bytes)?;
 
-            let mut reader = crate::ion::IonReader::new(&ci_bytes);
+            let mut reader = crate::ion::IonReader::with_max_nodes(&ci_bytes, 1024);
             let ci_val = reader.decode_value().map_err(|e| {
                 ContainerError::CorruptedHeader(format!("Malformed ContainerInfo Ion: {}", e))
             })?;
+            reader.skip_nop_pads_to_end().map_err(|e| {
+                ContainerError::CorruptedHeader(format!(
+                    "Malformed ContainerInfo Ion trailing bytes: {}",
+                    e
+                ))
+            })?;
+            if !reader.is_empty() {
+                return Err(ContainerError::CorruptedHeader(
+                    "Trailing non-NOP bytes in ContainerInfo".into(),
+                ));
+            }
             let fields = match ci_val {
                 IonValue::Struct(fields) => fields,
                 IonValue::Annotated(_, inner) => match *inner {
@@ -264,11 +275,18 @@ impl KfxContainer {
         let index_tab_len = match explicit_index_tab_len {
             Some(len) => len,
             None => {
-                if (info_offset as u64) >= index_tab_offset {
-                    ((info_offset as u64) - index_tab_offset) as usize
-                } else {
-                    0
+                let info_off_u64 = u64::from(info_offset);
+                if info_off_u64 < index_tab_offset {
+                    return Err(ContainerError::CorruptedHeader(format!(
+                        "ContainerInfo offset ({}) precedes index_tab_offset ({}) without explicit bcIndexTabLength",
+                        info_offset, index_tab_offset
+                    )));
                 }
+                usize::try_from(info_off_u64 - index_tab_offset).map_err(|_| {
+                    ContainerError::CorruptedHeader(
+                        "Implicit bcIndexTabLength exceeds usize::MAX".into(),
+                    )
+                })?
             }
         };
 
@@ -1106,6 +1124,117 @@ mod tests {
         assert_eq!(
             opened_ok.read_chunk(&opened_ok.chunks[0].clone()).unwrap(),
             b"HELLO"
+        );
+    }
+
+    #[test]
+    fn test_container_info_trailing_bytes_and_inverted_offsets() {
+        let mut w_ci = IonWriter::new();
+        w_ci.write_bvm();
+        w_ci.write_value(&IonValue::Struct(vec![
+            (410, IonValue::Int(0)),
+            (411, IonValue::Int(0)),
+        ]));
+        let base_ci = w_ci.into_bytes();
+
+        let make_container = |info_offset: u32, ci_bytes: &[u8], include_chunk: bool| -> Vec<u8> {
+            let chunk_entry_len = if include_chunk { 24u32 } else { 0u32 };
+            let header_len = if info_offset >= 18 {
+                info_offset + ci_bytes.len() as u32
+            } else {
+                18 + chunk_entry_len
+            };
+            let mut raw = Vec::new();
+            raw.extend_from_slice(b"CONT");
+            raw.write_u16::<LittleEndian>(2).unwrap();
+            raw.write_u32::<LittleEndian>(header_len).unwrap();
+            raw.write_u32::<LittleEndian>(info_offset).unwrap();
+            raw.write_u32::<LittleEndian>(ci_bytes.len() as u32)
+                .unwrap();
+            if include_chunk && info_offset >= 18 + 24 {
+                raw.write_u32::<LittleEndian>(852).unwrap();
+                raw.write_u32::<LittleEndian>(260).unwrap();
+                raw.write_u64::<LittleEndian>(0).unwrap();
+                raw.write_u64::<LittleEndian>(5).unwrap();
+            }
+            if !ci_bytes.is_empty() {
+                if raw.len() < info_offset as usize {
+                    raw.resize(info_offset as usize, 0);
+                }
+                raw.extend_from_slice(ci_bytes);
+            }
+            if include_chunk {
+                raw.extend_from_slice(b"HELLO");
+            }
+            raw
+        };
+
+        // 1. Trailing non-NOP byte in ContainerInfo must be rejected
+        let mut ci_trailing = base_ci.clone();
+        ci_trailing.push(0x20);
+        let mut tmp_trailing = tempfile::NamedTempFile::new().unwrap();
+        tmp_trailing
+            .write_all(&make_container(18 + 24, &ci_trailing, true))
+            .unwrap();
+        let err = KfxContainer::open(tmp_trailing.path()).unwrap_err();
+        assert!(
+            matches!(err, ContainerError::CorruptedHeader(ref msg) if msg.contains("Trailing non-NOP bytes in ContainerInfo")),
+            "Expected CorruptedHeader for trailing non-NOP bytes, got {:?}",
+            err
+        );
+
+        // 2. Trailing valid Ion NOP pads (0x00 and 0x02 0x00 0x00) must succeed
+        for pad in [vec![0x00u8], vec![0x02u8, 0x00, 0x00]] {
+            let mut ci_nop = base_ci.clone();
+            ci_nop.extend_from_slice(&pad);
+            let mut tmp_nop = tempfile::NamedTempFile::new().unwrap();
+            tmp_nop
+                .write_all(&make_container(18 + 24, &ci_nop, true))
+                .unwrap();
+            let mut opened = KfxContainer::open(tmp_nop.path()).unwrap();
+            assert_eq!(opened.chunks.len(), 1);
+            assert_eq!(
+                opened.read_chunk(&opened.chunks[0].clone()).unwrap(),
+                b"HELLO"
+            );
+        }
+
+        // 3a. ContainerInfo with $413 bcIndexTabOffset > info_offset and no $414 must be rejected
+        let mut w_inv = IonWriter::new();
+        w_inv.write_bvm();
+        w_inv.write_value(&IonValue::Struct(vec![
+            (410, IonValue::Int(0)),
+            (411, IonValue::Int(0)),
+            (413, IonValue::Int(100)),
+        ]));
+        let ci_inv = w_inv.into_bytes();
+        let mut raw_inv = Vec::new();
+        raw_inv.extend_from_slice(b"CONT");
+        raw_inv.write_u16::<LittleEndian>(2).unwrap();
+        raw_inv.write_u32::<LittleEndian>(100).unwrap();
+        raw_inv.write_u32::<LittleEndian>(18).unwrap();
+        raw_inv
+            .write_u32::<LittleEndian>(ci_inv.len() as u32)
+            .unwrap();
+        raw_inv.extend_from_slice(&ci_inv);
+        raw_inv.resize(120, 0);
+        let mut tmp_inv = tempfile::NamedTempFile::new().unwrap();
+        tmp_inv.write_all(&raw_inv).unwrap();
+        let err_inv = KfxContainer::open(tmp_inv.path()).unwrap_err();
+        assert!(
+            matches!(err_inv, ContainerError::CorruptedHeader(_)),
+            "Expected CorruptedHeader for inverted bcIndexTabOffset, got {:?}",
+            err_inv
+        );
+
+        // 3b. info_length == 0 with info_offset < 18 (precedes default index_tab_offset=18) must be rejected
+        let mut tmp_zero = tempfile::NamedTempFile::new().unwrap();
+        tmp_zero.write_all(&make_container(10, &[], false)).unwrap();
+        let err_zero = KfxContainer::open(tmp_zero.path()).unwrap_err();
+        assert!(
+            matches!(err_zero, ContainerError::CorruptedHeader(_)),
+            "Expected CorruptedHeader for info_offset < 18 with info_length == 0, got {:?}",
+            err_zero
         );
     }
 }

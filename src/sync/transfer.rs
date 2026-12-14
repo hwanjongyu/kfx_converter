@@ -11,10 +11,10 @@ use super::sanitize::{
 };
 use super::types::SyncError;
 use crate::storage::{
-    ensure_dir_exists_safe, is_gio_uri, is_mtp_path, join_path_or_gio_uri,
+    ensure_dir_exists_safe, ensure_non_symlink_dir, is_gio_uri, is_mtp_path, join_path_or_gio_uri,
     join_path_or_gio_uri_segments, prepare_writable_non_symlink, reject_symlink_ancestors_under,
-    run_gio_info_with_timeout, set_readonly_non_symlink, write_bytes_local_safe,
-    write_staged_local_safe,
+    run_gio_info_with_timeout, run_gio_mkdir_with_timeout, set_readonly_non_symlink,
+    write_bytes_local_safe, write_staged_local_safe,
 };
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -102,6 +102,21 @@ pub(crate) fn expected_sync_sdr_dir(
     join_path_or_gio_uri(&docs_dir, &sdr_name).unwrap_or_else(|_| docs_dir.join(sdr_name))
 }
 
+fn has_verified_kindle_system_dir(device_root: &Path) -> bool {
+    if is_gio_uri(device_root) {
+        ["system", ".system"].into_iter().any(|name| {
+            join_path_or_gio_uri(device_root, name)
+                .is_ok_and(|p| run_gio_info_with_timeout(&p, Duration::from_secs(10)).is_ok())
+        })
+    } else {
+        ["system", ".system"].into_iter().any(|name| {
+            let p = device_root.join(name);
+            std::fs::symlink_metadata(&p)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+        })
+    }
+}
+
 /// Synchronizes a converted KFX file, multi-identifier cover thumbnails, and optional sidecars to the Kindle.
 #[allow(clippy::too_many_arguments)]
 pub fn sync_to_device(
@@ -123,7 +138,12 @@ pub fn sync_to_device(
         match run_gio_info_with_timeout(&docs_dir, Duration::from_secs(15)) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(SyncError::DeviceNotFound(docs_dir));
+                if has_verified_kindle_system_dir(device_root) {
+                    run_gio_mkdir_with_timeout(&docs_dir, Duration::from_secs(15))
+                        .map_err(|err| SyncError::GioFailed(err.to_string()))?;
+                } else {
+                    return Err(SyncError::DeviceNotFound(docs_dir));
+                }
             }
             Err(e) => return Err(SyncError::GioFailed(e.to_string())),
         }
@@ -131,7 +151,29 @@ pub fn sync_to_device(
         let docs_meta = match std::fs::symlink_metadata(&docs_dir) {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(SyncError::DeviceNotFound(docs_dir));
+                if has_verified_kindle_system_dir(device_root) {
+                    let create_res = if is_mtp_path(&docs_dir) {
+                        ensure_dir_exists_safe(&docs_dir)
+                    } else {
+                        ensure_non_symlink_dir(&docs_dir)
+                    };
+                    if let Err(create_err) = create_res {
+                        let is_readonly_err =
+                            matches!(create_err.kind(), std::io::ErrorKind::ReadOnlyFilesystem);
+                        #[cfg(unix)]
+                        let is_readonly_err =
+                            is_readonly_err || create_err.raw_os_error() == Some(libc::EROFS);
+                        if create_err.kind() == std::io::ErrorKind::PermissionDenied
+                            || is_readonly_err
+                        {
+                            return Err(SyncError::SecurityViolation(create_err.to_string()));
+                        }
+                        return Err(SyncError::Io(create_err));
+                    }
+                    std::fs::symlink_metadata(&docs_dir)?
+                } else {
+                    return Err(SyncError::DeviceNotFound(docs_dir));
+                }
             }
             Err(e) => return Err(SyncError::Io(e)),
         };

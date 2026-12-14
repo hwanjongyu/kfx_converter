@@ -665,3 +665,81 @@ fn test_wrap_enty_header_roundtrip() {
     assert_eq!(wrapped.len(), 21 + payload.len());
     assert_eq!(&wrapped[21..], payload);
 }
+
+#[test]
+fn test_container_info_trailing_bytes_and_inverted_offsets_boundary() {
+    let temp = common::temp_dir();
+
+    let mut w_ci = IonWriter::new();
+    w_ci.write_bvm();
+    w_ci.write_value(&IonValue::Struct(vec![
+        (410, IonValue::Int(0)),
+        (411, IonValue::Int(0)),
+    ]));
+    let base_ci = w_ci.into_bytes();
+
+    let build_raw = |info_offset: u32, ci_bytes: &[u8]| -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"CONT");
+        buf.write_u16::<LittleEndian>(2).unwrap();
+        buf.write_u32::<LittleEndian>(info_offset + ci_bytes.len() as u32)
+            .unwrap();
+        buf.write_u32::<LittleEndian>(info_offset).unwrap();
+        buf.write_u32::<LittleEndian>(ci_bytes.len() as u32)
+            .unwrap();
+        if buf.len() < info_offset as usize {
+            buf.resize(info_offset as usize, 0);
+        }
+        buf.extend_from_slice(ci_bytes);
+        buf
+    };
+
+    // 1. Trailing non-NOP byte in ContainerInfo rejected
+    let mut bad_ci = base_ci.clone();
+    bad_ci.push(0x20);
+    let bad_path = temp.path().join("trailing_non_nop.kfx");
+    std::fs::write(&bad_path, build_raw(18, &bad_ci)).unwrap();
+    let err = KfxContainer::open(&bad_path).unwrap_err();
+    assert!(matches!(err, ContainerError::CorruptedHeader(_)));
+
+    // 2. Trailing Ion NOP pad accepted
+    let mut nop_ci = base_ci;
+    nop_ci.extend_from_slice(&[0x02, 0x00, 0x00]);
+    let ok_path = temp.path().join("trailing_nop.kfx");
+    std::fs::write(&ok_path, build_raw(18, &nop_ci)).unwrap();
+    assert!(KfxContainer::open(&ok_path).is_ok());
+
+    // 3. Inverted info_offset (< 18) with info_length == 0 rejected
+    let inv_path = temp.path().join("inverted_offset.kfx");
+    std::fs::write(&inv_path, build_raw(10, &[])).unwrap();
+    let err_inv = KfxContainer::open(&inv_path).unwrap_err();
+    assert!(matches!(err_inv, ContainerError::CorruptedHeader(_)));
+}
+
+#[test]
+fn test_ion_decimal_i128_roundtrip_and_overflow_bounds() {
+    // High-precision >64-bit decimal roundtrips through IonWriter -> IonReader
+    let high_prec = "12345678901234567890123456789.012345";
+    let mut w = IonWriter::new();
+    w.write_decimal(high_prec);
+    assert_eq!(
+        IonReader::new(w.to_bytes()).decode_value().unwrap(),
+        IonValue::Decimal(high_prec.to_string())
+    );
+
+    // Exact i128::MIN roundtrip
+    let mut w_min = IonWriter::new();
+    w_min.write_decimal("-170141183460469231731687303715884105728");
+    assert_eq!(
+        IonReader::new(w_min.to_bytes()).decode_value().unwrap(),
+        IonValue::Decimal("-170141183460469231731687303715884105728.0".to_string())
+    );
+
+    // 17-byte positive +2^127 must be rejected
+    let mut pos_2_127 = vec![0x5E, 0x92, 0x80, 0x00, 0x80];
+    pos_2_127.extend(std::iter::repeat_n(0x00, 15));
+    assert!(matches!(
+        IonReader::new(&pos_2_127).decode_value(),
+        Err(IonError::MalformedIon(_))
+    ));
+}

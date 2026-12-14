@@ -2007,3 +2007,111 @@ fn test_p2_1_unclosed_nested_eof_and_stray_ruby_flushing() {
         sp
     );
 }
+
+#[test]
+fn test_unclosed_ruby_flushes_before_list_overflow_cell_and_img_boundaries() {
+    let parse = |html: &str| {
+        let mut href_to_id = HashMap::new();
+        href_to_id.insert("cover.png".to_string(), "img_cover".to_string());
+        parse_xhtml_with_manifest(html, &href_to_id)
+    };
+
+    // 1. Unclosed <ruby> inside <li> immediately before nested <ul>
+    let (blocks_ul, _) =
+        parse("<html><body><ul><li><ruby>漢<rt>かん<ul><li>Sub</li></ul></li></ul></body></html>");
+    let Block::List { items, .. } = &blocks_ul[0] else {
+        panic!("Expected outer List");
+    };
+    let Block::Paragraph { spans: p0, .. } = &items[0][0] else {
+        panic!("Expected Paragraph before nested ul");
+    };
+    assert_eq!(p0[0].text, "漢");
+    assert_eq!(p0[0].ruby.as_deref(), Some("かん"));
+
+    // 2. Unclosed <ruby> inside overflow nested <li> (depth > MAX_LIST_DEPTH)
+    let mut deep_open = String::from("<html><body>");
+    let mut deep_close = String::from("</body></html>");
+    for _ in 0..super::MAX_LIST_DEPTH {
+        deep_open.push_str("<ul><li>");
+        deep_close.insert_str(0, "</li></ul>");
+    }
+    let overflow_html = format!("{deep_open}<ul><li><ruby>字<rt>じ<li>Next</li></ul>{deep_close}");
+    let (blocks_ov, _) = parse(&overflow_html);
+    let mut spans_found = Vec::new();
+    fn collect_all_spans(blocks: &[Block], out: &mut Vec<(String, Option<String>)>) {
+        for b in blocks {
+            match b {
+                Block::Paragraph { spans, .. } | Block::Heading { spans, .. } => {
+                    for s in spans {
+                        out.push((s.text.clone(), s.ruby.clone()));
+                    }
+                }
+                Block::List { items, .. } => {
+                    for item in items {
+                        collect_all_spans(item, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    collect_all_spans(&blocks_ov, &mut spans_found);
+    assert!(
+        spans_found
+            .iter()
+            .any(|(t, r)| t == "字" && r.as_deref() == Some("じ")),
+        "Expected flushed ruby span in overflow list, got {:?}",
+        spans_found
+    );
+    assert!(
+        spans_found.iter().any(|(t, r)| t == "Next" && r.is_none()),
+        "Next overflow list item must not inherit unclosed ruby, got {:?}",
+        spans_found
+    );
+
+    // 3. Unclosed <ruby> inside <td> immediately before <p> and before <img alt="..."/>
+    let (blocks_cell, _) = parse(
+        r#"<html><body><table><tr><td><ruby>表<rt>ひょう<p>Para</p></td><td><ruby>図<rt>ず<img src="cover.png" alt="Fig"/></td></tr></table></body></html>"#,
+    );
+    let Block::Table { cell_spans, .. } = &blocks_cell[0] else {
+        panic!("Expected Table block");
+    };
+    assert!(
+        cell_spans[0][0]
+            .iter()
+            .any(|s| s.text == "表" && s.ruby.as_deref() == Some("ひょう")),
+        "Expected flushed ruby before <p> in cell: {:?}",
+        cell_spans[0][0]
+    );
+    assert!(
+        cell_spans[0][0]
+            .iter()
+            .any(|s| s.text == "Para" && s.ruby.is_none()),
+        "Expected Para without leaked ruby: {:?}",
+        cell_spans[0][0]
+    );
+    assert!(
+        cell_spans[0][1]
+            .iter()
+            .any(|s| s.text == "図" && s.ruby.as_deref() == Some("ず")),
+        "Expected flushed ruby before <img/> in cell: {:?}",
+        cell_spans[0][1]
+    );
+    assert!(
+        cell_spans[0][1]
+            .iter()
+            .any(|s| s.text == "Fig" && s.ruby.is_none()),
+        "Expected alt text without leaked ruby: {:?}",
+        cell_spans[0][1]
+    );
+
+    // 4. Unclosed <ruby> inside <p> immediately before <img/> outside table cell
+    let (blocks_img, _) =
+        parse(r#"<html><body><p><ruby>絵<rt>え<img src="cover.png"/></p></body></html>"#);
+    let Block::Paragraph { spans: img_p, .. } = &blocks_img[0] else {
+        panic!("Expected Paragraph before Image");
+    };
+    assert_eq!(img_p[0].text, "絵");
+    assert_eq!(img_p[0].ruby.as_deref(), Some("え"));
+    assert!(matches!(blocks_img[1], Block::Image { .. }));
+}

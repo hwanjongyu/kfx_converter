@@ -99,7 +99,7 @@ flowchart TD
         POS_MAP[Position Map: $264]
         POS_ID_MAP[Position ID Map: $265]
         SEC_PID[Section Position ID Map: $609]
-        LOC_MAP[Location Map: $550<br/><i>350 Chars / Amazon Location</i>]
+        LOC_MAP[Location Map: $550<br/><i>350 PIDs / Amazon Location</i>]
         YJ_LOC[yj.location_pid_map: $621]
     end
 
@@ -250,7 +250,7 @@ Standard publishing typography dictates that the opening paragraph of a chapter 
 | **`style_dropcap`** | `span.dropcap`, `p.has-dropcap` | `$16`, `$42`, `$50`, `$125`, `$126` (bold variants use `style_dropcap_l2_bold` / `style_dropcap_l2_c2_bold` / `style_dropcap_l3_bold` / `style_dropcap_l3_c2_bold`) | `3.0em`, `0.9em`, `0.15em`, `3`, `1` |
 | **`style_uppercase`** | `text-transform: uppercase`, `.all-caps` | `$41` (text_transform) | `$372` (uppercase) |
 | **`style_ruby`** | `<ruby>`, `<rt>` | `$765` (ruby_text_align), `$766` (ruby_base_align), `$770` (ruby_base_edge_align) | `$773` (space_around), `$773` (space_around), `$771` (separate) |
-| **`style_link`** | `<a href="...">` | `$23` (underline) (omits `$19` text_color for Light/Dark/Sepia safety) | `true` (SID `890`, emitted iff links exist) |
+| **`style_link`** | `<a href="...">` | `$23` (underline) (omits `$19` text_color for Light/Dark/Sepia safety) | `true` (symbolic `$ion_symbol_table` entry, emitted iff links exist) |
 
 ### 8.5 Forced Page Break & Section Boundary Mechanics
 Kindle's e-ink rendering engine does not honor CSS `page-break-*` inside a single layout partition. To achieve guaranteed hardware page breaks:

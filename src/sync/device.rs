@@ -1284,8 +1284,8 @@ pub(crate) fn detect_device_info_with_override(
             // Confirm it has either documents directory or system directory (typical Kindle layout)
             if doc_path.is_dir() || cand.join("system").is_dir() || cand.join(".system").is_dir() {
                 let (used_gb, total_gb) = get_storage_stats(&cand).unwrap_or((0.0, 0.0));
-                if total_gb <= 0.05 {
-                    // Media ejected or dummy unmounted mountpoint
+                // Filter 0-block / ejected virtual mounts (< ~1 MiB) while permitting small loopback test images.
+                if !total_gb.is_finite() || total_gb <= 0.001 {
                     continue;
                 }
 

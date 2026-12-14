@@ -145,7 +145,7 @@ pub fn format_task_error(context: &str, err: &str) -> String {
 /// Strips Windows verbatim `\\?\` prefixes (`\\?\UNC\server\share` -> `\\server\share`
 /// and `\\?\C:\...` -> `C:\...`).
 #[cfg(any(windows, test))]
-fn strip_windows_extended_prefix(canon: PathBuf) -> PathBuf {
+pub(crate) fn strip_windows_extended_prefix(canon: PathBuf) -> PathBuf {
     let raw = canon.to_string_lossy();
     if let Some(unc_tail) = raw.strip_prefix(r"\\?\UNC\") {
         PathBuf::from(format!(r"\\{}", unc_tail))
@@ -550,6 +550,22 @@ pub fn apply_conversion_outcome_to_state(
         )
     });
 
+    let target_canon: Option<PathBuf> = (!target_path.as_os_str().is_empty())
+        .then(|| {
+            folder_items
+                .iter()
+                .find(|i| i.path == target_path)
+                .map(|i| i.canonical_path.clone())
+        })
+        .flatten()
+        .filter(|c| !c.as_os_str().is_empty());
+    let matches_target = |item: &LocalEpubItem| {
+        item.path == target_path
+            || target_canon
+                .as_ref()
+                .is_some_and(|c| item.canonical_path == *c)
+    };
+
     match outcome {
         ConversionOutcome::Finished(res) => {
             if let Some(ref ww_err) = res.word_wise_error {
@@ -672,7 +688,7 @@ pub fn apply_conversion_outcome_to_state(
                 }
             }
 
-            if let Some(item) = folder_items.iter_mut().find(|i| i.path == target_path) {
+            for item in folder_items.iter_mut().filter(|i| matches_target(i)) {
                 item.status = if res.synced_to_device {
                     LocalEpubStatus::OnDevice
                 } else {
@@ -692,7 +708,7 @@ pub fn apply_conversion_outcome_to_state(
                 t.progress = 1.0;
                 t.status = TaskStatus::Failed(formatted.clone());
             }
-            if let Some(item) = folder_items.iter_mut().find(|i| i.path == target_path) {
+            for item in folder_items.iter_mut().filter(|i| matches_target(i)) {
                 item.status = LocalEpubStatus::Error(formatted.clone());
                 item.is_selected = false;
             }
@@ -708,13 +724,13 @@ pub fn apply_conversion_outcome_to_state(
                 t.progress = 0.0;
                 t.status = TaskStatus::Failed("Batch conversion cancelled".into());
             }
-            if let Some(item) = folder_items.iter_mut().find(|i| i.path == target_path)
-                && matches!(
+            for item in folder_items.iter_mut().filter(|i| matches_target(i)) {
+                if matches!(
                     item.status,
                     LocalEpubStatus::InQueue | LocalEpubStatus::Processing { .. }
-                )
-            {
-                item.status = LocalEpubStatus::Unconverted;
+                ) {
+                    item.status = LocalEpubStatus::Unconverted;
+                }
             }
         }
     }

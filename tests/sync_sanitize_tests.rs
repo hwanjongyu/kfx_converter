@@ -161,6 +161,66 @@ fn test_sync_to_device_missing_documents_dir_returns_error() {
     }
 }
 
+#[test]
+fn test_sync_to_device_auto_creates_documents_when_system_dir_present() {
+    for sys_name in ["system", ".system"] {
+        let temp = common::temp_dir();
+        let root = temp.path().join("kindle_root");
+        fs::create_dir_all(root.join(sys_name)).unwrap();
+
+        let kfx_file = temp.path().join("book.kfx");
+        fs::write(&kfx_file, b"DUMMY_KFX").unwrap();
+
+        let dest = KindleSync::sync_to_device(
+            &root,
+            &kfx_file,
+            "Test Book",
+            "B00TESTASIN",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("sync_to_device must auto-create documents/ when Kindle system dir exists");
+
+        assert!(root.join("documents").is_dir());
+        assert!(dest.exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_sync_to_device_rejects_symlinked_system_dir_when_documents_missing() {
+    let temp = common::temp_dir();
+    let outside = temp.path().join("outside");
+    let root = temp.path().join("kindle_root");
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(&root).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("system")).unwrap();
+
+    let kfx_file = temp.path().join("book.kfx");
+    fs::write(&kfx_file, b"DUMMY_KFX").unwrap();
+
+    let res = KindleSync::sync_to_device(
+        &root,
+        &kfx_file,
+        "Test Book",
+        "B00TESTASIN",
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    assert!(
+        matches!(res, Err(SyncError::DeviceNotFound(_))),
+        "Symlinked system/ must NOT auto-create documents/: {:?}",
+        res
+    );
+    assert!(!root.join("documents").exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn test_sync_to_device_read_only_mount_detection() {

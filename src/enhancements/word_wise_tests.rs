@@ -2237,3 +2237,52 @@ fn test_priority_paced_partial_zero_tier_caps_rejects_zero_tier_and_keeps_active
         "Tier 1 (cap 0) must be rejected while active tiers 2..=5 remain eligible"
     );
 }
+
+#[test]
+fn test_word_wise_normalize_lang_and_get_kll_filename_sanitization() {
+    // Valid BCP-47 / Kindle tags preserve lowercased primary tag
+    assert_eq!(
+        WordWiseBuilder::get_kll_filename("B00TEST123", "en-US"),
+        "LanguageLayer.en.B00TEST123.kll"
+    );
+    assert_eq!(
+        WordWiseBuilder::get_kll_filename("B00TEST123", "JA_JP"),
+        "LanguageLayer.ja.B00TEST123.kll"
+    );
+    assert_eq!(
+        WordWiseBuilder::get_kll_filename("B00TEST123", "es-419"),
+        "LanguageLayer.es.B00TEST123.kll"
+    );
+
+    // Unsafe / non-ASCII / traversal / oversized language tags default to "en"
+    for bad_lang in [
+        "",
+        "   ",
+        "../../etc/en-US",
+        "en/evil",
+        "en\\evil",
+        "en\0",
+        "日本語",
+        "toolonglanguagetag17",
+    ] {
+        assert_eq!(
+            WordWiseBuilder::get_kll_filename("B00TEST123", bad_lang),
+            "LanguageLayer.en.B00TEST123.kll",
+            "Bad language tag {:?} must normalize to 'en'",
+            bad_lang
+        );
+        let builder = WordWiseBuilder::new("B00TEST123", "CR!TEST", bad_lang, bad_lang, "1");
+        assert_eq!(builder.target_language, "en");
+        assert_eq!(builder.source_language, "en");
+    }
+
+    // Unsafe ASINs are sanitized via storage::sanitize_asin
+    assert_eq!(
+        WordWiseBuilder::get_kll_filename("../../etc/B00TEST\0", "en"),
+        "LanguageLayer.en.etcB00TEST.kll"
+    );
+    assert_eq!(
+        WordWiseBuilder::get_kll_filename("", "en"),
+        "LanguageLayer.en.UNKNOWN_ASIN.kll"
+    );
+}

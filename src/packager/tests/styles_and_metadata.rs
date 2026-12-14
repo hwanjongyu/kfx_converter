@@ -1286,3 +1286,67 @@ fn test_p_first_justify_and_blockquote_precedence_with_style_link() {
     assert_eq!(elem_style(2), Some(IonValue::Symbol(bq_justify_id)));
     assert_eq!(elem_style(3), Some(IonValue::Symbol(bq_normal_id)));
 }
+
+#[test]
+fn test_document_data_max_id_matches_exact_highest_allocated_id() {
+    let mut book = BookIR::default();
+    book.sections.push(Section {
+        id: "sec1".to_string(),
+        title: "Sec 1".to_string(),
+        blocks: vec![Block::Paragraph {
+            id: "p1".to_string(),
+            spans: vec![TextSpan {
+                text: "Hello world".to_string(),
+                style: None,
+                anchor_id: None,
+                href: None,
+                ruby: None,
+            }],
+            style: None,
+        }],
+    });
+
+    let mut packager = KfxPackager::new(&book, "EBOK");
+    let mut buf = Cursor::new(Vec::new());
+    packager
+        .package(&mut buf)
+        .expect("Packaging should succeed");
+    let raw = buf.into_inner();
+    let sym_table = decode_local_symbols_from_kfx_bytes(&raw);
+
+    let sym_doc_data = symbol_id("document_data").unwrap_or(538);
+    let doc_ent = packager
+        .entities
+        .iter()
+        .find(|e| e.chunk_type == sym_doc_data)
+        .expect("$538 document_data entity must exist");
+    let doc_vals = crate::ion::IonReader::new(&doc_ent.data)
+        .decode_all()
+        .expect("decode document_data");
+    let IonValue::Struct(fields) = &doc_vals[0] else {
+        panic!("document_data must be a struct");
+    };
+    let sym_max_id = KfxSymbol::MaxId as u32;
+    let emitted_max_id = fields
+        .iter()
+        .find(|(k, _)| *k == sym_max_id)
+        .and_then(|(_, v)| match v {
+            IonValue::Int(n) => Some(*n),
+            _ => None,
+        })
+        .expect("$8 max_id field must exist");
+
+    let highest_entity_id = packager
+        .entities
+        .iter()
+        .map(|e| e.entity_id)
+        .max()
+        .unwrap_or(0);
+    let highest_sym_id = if sym_table.names.is_empty() {
+        0
+    } else {
+        crate::symbols::FIRST_LOCAL_SYMBOL_ID + sym_table.names.len() as u32 - 1
+    };
+    let expected_max_id = highest_entity_id.max(highest_sym_id) as i64;
+    assert_eq!(emitted_max_id, expected_max_id);
+}
