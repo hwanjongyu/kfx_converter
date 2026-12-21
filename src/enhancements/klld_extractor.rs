@@ -562,8 +562,15 @@ mod tests {
         let klld_file = kll_dir.join("KLL.EN.EN.KLLD");
         std::fs::write(&klld_file, b"placeholder").unwrap();
 
-        let found = find_kindle_klld(tmp.path());
-        assert_eq!(found, Some(klld_file));
+        let found = find_kindle_klld(tmp.path()).expect("should find KLLD case-insensitively");
+        assert!(found.is_file());
+        assert_eq!(std::fs::read(&found).unwrap(), b"placeholder");
+        assert!(
+            found
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&klld_file.to_string_lossy()),
+            "expected path matching {klld_file:?} case-insensitively, got {found:?}"
+        );
         assert_eq!(find_kindle_klld(&tmp.path().join("nonexistent")), None);
     }
 }
