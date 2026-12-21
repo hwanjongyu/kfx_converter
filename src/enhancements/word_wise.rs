@@ -75,6 +75,100 @@ struct SelectedEntry {
     word_len: usize,
 }
 
+fn exceeds_tier_window_quotas(
+    selected: &BTreeMap<usize, SelectedEntry>,
+    start: usize,
+    difficulty: u8,
+    max_tier: u8,
+    window_size: usize,
+    tier_caps: [usize; 5],
+    window_buf: &mut Vec<(usize, u8)>,
+) -> bool {
+    let start_tier = difficulty.saturating_sub(1) as usize;
+    let end_tier = max_tier as usize;
+    let active_caps = &tier_caps[start_tier..end_tier];
+    if active_caps.contains(&0) {
+        return true;
+    }
+    if window_size == 0 {
+        return false;
+    }
+    let window_start = start.saturating_sub(window_size);
+    let window_end = start.saturating_add(window_size);
+    window_buf.clear();
+    let mut inserted = false;
+    let mut min_cap = usize::MAX;
+    for &cap in active_caps {
+        if cap < min_cap {
+            min_cap = cap;
+        }
+    }
+
+    if end_tier - start_tier == 1 {
+        // Single active tier (difficulty == max_tier): exact flat window count without tier buckets
+        for (&pos, entry) in selected.range(window_start..=window_end) {
+            if !inserted && start < pos {
+                window_buf.push((start, 0));
+                inserted = true;
+            }
+            window_buf.push((pos, entry.gloss.difficulty));
+        }
+        if !inserted {
+            window_buf.push((start, 0));
+        }
+        if window_buf.len() <= min_cap {
+            return false;
+        }
+        let quota = tier_caps[start_tier];
+        let mut left = 0usize;
+        for right in 0..window_buf.len() {
+            let r_pos = window_buf[right].0;
+            while r_pos.saturating_sub(window_buf[left].0) >= window_size {
+                left += 1;
+            }
+            if right - left + 1 > quota {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    let self_bucket = start_tier as u8;
+    for (&pos, entry) in selected.range(window_start..=window_end) {
+        if !inserted && start < pos {
+            window_buf.push((start, self_bucket));
+            inserted = true;
+        }
+        let bucket = (entry.gloss.difficulty.saturating_sub(1) as usize).max(start_tier) as u8;
+        window_buf.push((pos, bucket));
+    }
+    if !inserted {
+        window_buf.push((start, self_bucket));
+    }
+    if window_buf.len() <= min_cap {
+        return false;
+    }
+
+    let mut counts = [0usize; 5];
+    let mut left = 0usize;
+    for right in 0..window_buf.len() {
+        let (r_pos, r_bucket) = window_buf[right];
+        counts[r_bucket as usize] += 1;
+        while r_pos.saturating_sub(window_buf[left].0) >= window_size {
+            counts[window_buf[left].1 as usize] -= 1;
+            left += 1;
+        }
+        let mut cum = 0usize;
+        for t in start_tier..end_tier {
+            cum += counts[t];
+            if cum > tier_caps[t] {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn exceeds_window_quota(
     selected: &BTreeMap<usize, SelectedEntry>,
     start: usize,
@@ -142,25 +236,13 @@ fn is_non_sentence_ending_dot_token(token: &str) -> bool {
     {
         return true;
     }
-    matches!(
-        trimmed.to_ascii_lowercase().as_str(),
-        "mr" | "mrs"
-            | "ms"
-            | "dr"
-            | "st"
-            | "prof"
-            | "rev"
-            | "capt"
-            | "gen"
-            | "col"
-            | "sgt"
-            | "lt"
-            | "hon"
-            | "jr"
-            | "sr"
-            | "vs"
-            | "etc"
-    )
+    const ABBREVS: &[&str] = &[
+        "mr", "mrs", "ms", "dr", "st", "prof", "rev", "capt", "gen", "col", "sgt", "lt", "hon",
+        "jr", "sr", "vs", "etc",
+    ];
+    ABBREVS
+        .iter()
+        .any(|&abbr| trimmed.eq_ignore_ascii_case(abbr))
 }
 
 impl WordWiseBuilder {
@@ -362,6 +444,7 @@ impl WordWiseBuilder {
         let mut selected: BTreeMap<usize, SelectedEntry> = BTreeMap::new();
         let mut selected_by_sense: HashMap<u32, Vec<usize>> = HashMap::new();
         let mut window_buf: Vec<usize> = Vec::new();
+        let mut tier_window_buf: Vec<(usize, u8)> = Vec::new();
 
         for (_occ_idx, cand) in ranked {
             let start = cand.gloss.start;
@@ -417,19 +500,17 @@ impl WordWiseBuilder {
                 }
             }
 
-            // Cumulative tier sliding-window check (O(k) two-pointer sweep)
+            // Cumulative tier sliding-window check (single-pass O(k) two-pointer sweep)
             let window_violated = if let Some(tier_caps) = pacing.max_glosses_per_window_by_tier {
-                (cand.gloss.difficulty..=max_tier).any(|tier| {
-                    let quota = tier_caps[(tier - 1) as usize];
-                    exceeds_window_quota(
-                        &selected,
-                        start,
-                        pacing.window_size,
-                        quota,
-                        Some(tier),
-                        &mut window_buf,
-                    )
-                })
+                exceeds_tier_window_quotas(
+                    &selected,
+                    start,
+                    cand.gloss.difficulty,
+                    max_tier,
+                    pacing.window_size,
+                    tier_caps,
+                    &mut tier_window_buf,
+                )
             } else {
                 exceeds_window_quota(
                     &selected,
@@ -486,6 +567,7 @@ impl WordWiseBuilder {
 
     fn flush_scanned_word(
         word_str: &mut String,
+        word_utf16_len: &mut usize,
         start_c: usize,
         token_sentence_start: bool,
         pid: usize,
@@ -493,6 +575,7 @@ impl WordWiseBuilder {
         raw_candidates: &mut Vec<RawCandidate>,
     ) {
         let trimmed_word = word_str.trim_end_matches('-');
+        let trimmed_utf16_len = *word_utf16_len - (word_str.len() - trimmed_word.len());
         if !trimmed_word.is_empty() {
             if trimmed_word.contains('-') {
                 if let Some((difficulty, sense_id)) =
@@ -506,7 +589,7 @@ impl WordWiseBuilder {
                             sense_id,
                             low_confidence: false,
                         },
-                        word_len: crate::ir::str_utf16_len(trimmed_word),
+                        word_len: trimmed_utf16_len,
                     });
                 } else {
                     let mut sub_offset_utf16 = 0usize;
@@ -543,11 +626,12 @@ impl WordWiseBuilder {
                         sense_id,
                         low_confidence: false,
                     },
-                    word_len: crate::ir::str_utf16_len(trimmed_word),
+                    word_len: trimmed_utf16_len,
                 });
             }
         }
         word_str.clear();
+        *word_utf16_len = 0;
     }
 
     fn scan_text_for_glosses(
@@ -558,6 +642,7 @@ impl WordWiseBuilder {
     ) {
         let mut word_char_start: Option<usize> = None;
         let mut word_str = String::new();
+        let mut word_utf16_len = 0usize;
         let mut char_idx = 0usize;
         let mut at_sentence_start = true;
         let mut token_sentence_start = true;
@@ -569,6 +654,7 @@ impl WordWiseBuilder {
                 if let Some(start_c) = word_char_start.take() {
                     Self::flush_scanned_word(
                         &mut word_str,
+                        &mut word_utf16_len,
                         start_c,
                         token_sentence_start,
                         *pid,
@@ -596,6 +682,7 @@ impl WordWiseBuilder {
                     token_sentence_start = at_sentence_start;
                 }
                 word_str.push(ch);
+                word_utf16_len += ch.len_utf16();
             } else {
                 let keep_mid_sentence = ch == '.'
                     && word_char_start.is_some()
@@ -603,6 +690,7 @@ impl WordWiseBuilder {
                 if let Some(start_c) = word_char_start.take() {
                     Self::flush_scanned_word(
                         &mut word_str,
+                        &mut word_utf16_len,
                         start_c,
                         token_sentence_start,
                         *pid,
@@ -629,6 +717,7 @@ impl WordWiseBuilder {
         if let Some(start_c) = word_char_start.take() {
             Self::flush_scanned_word(
                 &mut word_str,
+                &mut word_utf16_len,
                 start_c,
                 token_sentence_start,
                 *pid,
@@ -673,9 +762,12 @@ impl WordWiseBuilder {
                         let has_res = book.resolve_resource_key(resource_id).is_some();
                         pid += block.yellowjacket_pid_len(has_res);
                     }
-                    crate::ir::Block::Heading { .. } if self.pacing.skip_headings => {
-                        let text = block.plain_text();
-                        pid += crate::ir::str_utf16_len(&text).max(1);
+                    crate::ir::Block::Heading { spans, .. } if self.pacing.skip_headings => {
+                        let len: usize = spans
+                            .iter()
+                            .map(|s| crate::ir::str_utf16_len(&s.text))
+                            .sum();
+                        pid += len.max(1);
                     }
                     crate::ir::Block::List { .. } if block.contains_image() => {
                         let mut stack = vec![block];

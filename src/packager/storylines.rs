@@ -287,6 +287,74 @@ fn extract_event_offset_len(ev: &IonValue, sym_offset: u32, sym_length: u32) -> 
     }
 }
 
+#[derive(Default, Clone, Copy)]
+struct InlineStyleFlags {
+    bold_override: Option<bool>,
+    italic_override: Option<bool>,
+    has_bold_tok: bool,
+    has_italic_tok: bool,
+    underline: bool,
+    strike: bool,
+    sup: bool,
+    sub: bool,
+    code: bool,
+    small_caps: bool,
+    uppercase: bool,
+    dropcap: bool,
+    dropcap_2: bool,
+    dropcap_l2: bool,
+    noteref: bool,
+    font_size_sym: Option<u32>,
+}
+
+impl InlineStyleFlags {
+    fn parse(tokens: &str, styles: &StyleSymMap) -> Self {
+        let mut flags = Self::default();
+        for tok in tokens.split_whitespace() {
+            match tok {
+                "bold" => {
+                    flags.bold_override = Some(true);
+                    flags.has_bold_tok = true;
+                }
+                "font_weight_normal" => flags.bold_override = Some(false),
+                "italic" => {
+                    flags.italic_override = Some(true);
+                    flags.has_italic_tok = true;
+                }
+                "font_style_normal" => flags.italic_override = Some(false),
+                "underline" => flags.underline = true,
+                "strike" | "strikethrough" => flags.strike = true,
+                "sup" | "superscript" => flags.sup = true,
+                "sub" | "subscript" => flags.sub = true,
+                "code" => flags.code = true,
+                "small_caps" => flags.small_caps = true,
+                "uppercase" => flags.uppercase = true,
+                "dropcap" => flags.dropcap = true,
+                "dropcap_2" => flags.dropcap_2 = true,
+                "dropcap_l2" => flags.dropcap_l2 = true,
+                "noteref" => flags.noteref = true,
+                "font_size_xs" if flags.font_size_sym.is_none() => {
+                    flags.font_size_sym = Some(styles.font_size_xs);
+                }
+                "font_size_sm" if flags.font_size_sym.is_none() => {
+                    flags.font_size_sym = Some(styles.font_size_sm);
+                }
+                "font_size_lg" if flags.font_size_sym.is_none() => {
+                    flags.font_size_sym = Some(styles.font_size_lg);
+                }
+                "font_size_xl" if flags.font_size_sym.is_none() => {
+                    flags.font_size_sym = Some(styles.font_size_xl);
+                }
+                "font_size_xxl" if flags.font_size_sym.is_none() => {
+                    flags.font_size_sym = Some(styles.font_size_xxl);
+                }
+                _ => {}
+            }
+        }
+        flags
+    }
+}
+
 /// Extracts plain text, inline style events, anchor offsets, and pending link spans starting at `base_offset`.
 /// All offsets and lengths are measured in UTF-16 code units (`str_utf16_len`).
 fn extract_style_events_with_base(
@@ -301,6 +369,11 @@ fn extract_style_events_with_base(
     let mut anchors = Vec::new();
     let mut pending_links = Vec::new();
     let mut offset = base_offset;
+    let inh = if inherited.is_empty() {
+        InlineStyleFlags::default()
+    } else {
+        InlineStyleFlags::parse(inherited, styles)
+    };
 
     for span in spans {
         let span_len = crate::ir::str_utf16_len(&span.text);
@@ -312,43 +385,20 @@ fn extract_style_events_with_base(
         }
         if span_len > 0 {
             let span_st = span.style.as_deref();
-            let mut span_bold_override: Option<bool> = None;
-            let mut span_italic_override: Option<bool> = None;
-            if let Some(st) = span_st {
-                for tok in st.split_whitespace() {
-                    match tok {
-                        "bold" => span_bold_override = Some(true),
-                        "font_weight_normal" => span_bold_override = Some(false),
-                        "italic" => span_italic_override = Some(true),
-                        "font_style_normal" => span_italic_override = Some(false),
-                        _ => {}
-                    }
-                }
-            }
+            let sp = match span_st {
+                Some(st) if !st.is_empty() => InlineStyleFlags::parse(st, styles),
+                _ => InlineStyleFlags::default(),
+            };
 
-            let has_bold = span_bold_override
-                .unwrap_or_else(|| !inherited.is_empty() && has_token(inherited, "bold"));
-            let has_italic = span_italic_override
-                .unwrap_or_else(|| !inherited.is_empty() && has_token(inherited, "italic"));
-            let has_underline = span_st.is_some_and(|s| has_token(s, "underline"))
-                || (!inherited.is_empty() && has_token(inherited, "underline"));
-            let has_strike = span_st
-                .is_some_and(|s| has_token(s, "strike") || has_token(s, "strikethrough"))
-                || (!inherited.is_empty()
-                    && (has_token(inherited, "strike") || has_token(inherited, "strikethrough")));
-            let has_sup = span_st
-                .is_some_and(|s| has_token(s, "sup") || has_token(s, "superscript"))
-                || (!inherited.is_empty()
-                    && (has_token(inherited, "sup") || has_token(inherited, "superscript")));
-            let has_sub = span_st.is_some_and(|s| has_token(s, "sub") || has_token(s, "subscript"))
-                || (!inherited.is_empty()
-                    && (has_token(inherited, "sub") || has_token(inherited, "subscript")));
-            let has_code = span_st.is_some_and(|s| has_token(s, "code"))
-                || (!inherited.is_empty() && has_token(inherited, "code"));
-            let has_small_caps = span_st.is_some_and(|s| has_token(s, "small_caps"))
-                || (!inherited.is_empty() && has_token(inherited, "small_caps"));
-            let has_uppercase = span_st.is_some_and(|s| has_token(s, "uppercase"))
-                || (!inherited.is_empty() && has_token(inherited, "uppercase"));
+            let has_bold = sp.bold_override.unwrap_or(inh.has_bold_tok);
+            let has_italic = sp.italic_override.unwrap_or(inh.has_italic_tok);
+            let has_underline = sp.underline || inh.underline;
+            let has_strike = sp.strike || inh.strike;
+            let has_sup = sp.sup || inh.sup;
+            let has_sub = sp.sub || inh.sub;
+            let has_code = sp.code || inh.code;
+            let has_small_caps = sp.small_caps || inh.small_caps;
+            let has_uppercase = sp.uppercase || inh.uppercase;
 
             let push_style_ev = |events: &mut Vec<IonValue>, style_sym: u32| {
                 events.push(IonValue::Struct(vec![
@@ -382,12 +432,8 @@ fn extract_style_events_with_base(
             if has_small_caps {
                 push_style_ev(&mut style_events, styles.small_caps);
             }
-            let is_dropcap = span_st.is_some_and(|s| {
-                has_token(s, "dropcap") || has_token(s, "dropcap_2") || has_token(s, "dropcap_l2")
-            });
-            if let Some(st) = span_st
-                && is_dropcap
-            {
+            let is_dropcap = sp.dropcap || sp.dropcap_2 || sp.dropcap_l2;
+            if is_dropcap {
                 let char_count = span.text.chars().count();
                 let has_quote = char_count == 2
                     && span
@@ -395,9 +441,9 @@ fn extract_style_events_with_base(
                         .chars()
                         .next()
                         .is_some_and(crate::util::is_opening_quote);
-                let is_two_char = has_token(st, "dropcap_2") || has_quote;
-                let is_l2 = has_token(st, "dropcap_l2");
-                let is_bold = span_bold_override.unwrap_or(false);
+                let is_two_char = sp.dropcap_2 || has_quote;
+                let is_l2 = sp.dropcap_l2;
+                let is_bold = sp.bold_override.unwrap_or(false);
 
                 let target_style = match (is_l2, is_two_char, is_bold) {
                     (true, false, false) => styles.dropcap_l2,
@@ -414,27 +460,8 @@ fn extract_style_events_with_base(
             if has_uppercase {
                 push_style_ev(&mut style_events, styles.uppercase);
             }
-            if !is_dropcap {
-                let find_font_size = |s: &str| {
-                    s.split_whitespace().find_map(|tok| match tok {
-                        "font_size_xs" => Some(styles.font_size_xs),
-                        "font_size_sm" => Some(styles.font_size_sm),
-                        "font_size_lg" => Some(styles.font_size_lg),
-                        "font_size_xl" => Some(styles.font_size_xl),
-                        "font_size_xxl" => Some(styles.font_size_xxl),
-                        _ => None,
-                    })
-                };
-                let size_style = span_st.and_then(find_font_size).or_else(|| {
-                    if !inherited.is_empty() {
-                        find_font_size(inherited)
-                    } else {
-                        None
-                    }
-                });
-                if let Some(sz) = size_style {
-                    push_style_ev(&mut style_events, sz);
-                }
+            if !is_dropcap && let Some(sz) = sp.font_size_sym.or(inh.font_size_sym) {
+                push_style_ev(&mut style_events, sz);
             }
             if let Some(ref rt) = span.ruby {
                 style_events.push(IonValue::Struct(vec![
@@ -445,7 +472,7 @@ fn extract_style_events_with_base(
                 ]));
             }
             if let Some(ref href) = span.href {
-                let is_noteref = span_st.is_some_and(|s| has_token(s, "noteref"));
+                let is_noteref = sp.noteref;
                 let link_styles = span_st.and_then(LinkStyleOverrides::from_tokens);
                 pending_links.push(PendingLink {
                     char_offset: offset,
@@ -897,6 +924,9 @@ impl<'a> KfxPackager<'a> {
         raw_href: &str,
         _is_noteref: bool,
     ) -> Option<(String, String)> {
+        if self.book.footnotes.is_empty() {
+            return None;
+        }
         if !matches!(classify_uri(raw_href), Some(UriKind::InternalOrRelative)) {
             return None;
         }

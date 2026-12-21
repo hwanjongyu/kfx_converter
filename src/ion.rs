@@ -542,22 +542,21 @@ impl IonWriter {
         let (exp_bytes, exp_len) = encode_varint_buf(exp as i64);
         // 2. Coefficient as signed Int (big-endian sign-magnitude encoding)
         let needs_sign_byte = (mag_bytes[0] & 0x80) != 0;
-        let mut payload =
-            Vec::with_capacity(exp_len + mag_bytes.len() + usize::from(needs_sign_byte));
-        payload.extend_from_slice(&exp_bytes[..exp_len]);
+        let payload_len = exp_len + mag_bytes.len() + usize::from(needs_sign_byte);
+        self.write_container_header(0x50, payload_len);
+        self.buf.extend_from_slice(&exp_bytes[..exp_len]);
         if needs_sign_byte {
-            payload.push(if is_neg_coef { 0x80 } else { 0x00 });
-            payload.extend_from_slice(&mag_bytes);
+            self.buf.push(if is_neg_coef { 0x80 } else { 0x00 });
+            self.buf.extend_from_slice(&mag_bytes);
         } else {
-            payload.push(if is_neg_coef {
+            self.buf.push(if is_neg_coef {
                 mag_bytes[0] | 0x80
             } else {
                 mag_bytes[0]
             });
-            payload.extend_from_slice(&mag_bytes[1..]);
+            self.buf.extend_from_slice(&mag_bytes[1..]);
         }
 
-        self.write_typed_bytes(0x50, &payload);
         Ok(())
     }
 

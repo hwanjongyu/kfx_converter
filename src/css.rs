@@ -1067,7 +1067,10 @@ fn is_supported_single_media_query(query: &str) -> bool {
     true
 }
 
-fn strip_comments(css: &str) -> String {
+fn strip_comments(css: &str) -> Cow<'_, str> {
+    if !css.contains("/*") {
+        return Cow::Borrowed(css);
+    }
     let mut out = String::with_capacity(css.len());
     let bytes = css.as_bytes();
     let mut copy_from = 0usize;
@@ -1108,7 +1111,7 @@ fn strip_comments(css: &str) -> String {
     if copy_from < bytes.len() {
         out.push_str(&css[copy_from..]);
     }
-    out
+    Cow::Owned(out)
 }
 
 pub(crate) fn split_declarations_quote_aware(body: &str) -> Vec<&str> {
@@ -1175,13 +1178,18 @@ fn parse_declarations_limited(
             if p_trim.is_empty() {
                 return None;
             }
-            let p_lc = p_trim.to_ascii_lowercase();
+            let prop_interned = if p_trim.bytes().any(|b| b.is_ascii_uppercase()) {
+                let p_lc = p_trim.to_ascii_lowercase();
+                intern_css_property(&p_lc)
+            } else {
+                intern_css_property(p_trim)
+            };
             let (val_stripped, important) = split_css_important(v);
             let v = val_stripped.to_string();
             if v.is_empty() {
                 None
             } else {
-                Some((intern_css_property(&p_lc), v, important))
+                Some((prop_interned, v, important))
             }
         })
         .take(max_decls)

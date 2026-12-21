@@ -182,3 +182,20 @@ fn test_all_22_dos_reserved_names_prefixed() {
         }
     }
 }
+
+#[test]
+fn test_sanitize_filename_unicode_whitespace_idempotence_regression() {
+    for (input, expected) in [
+        ("a\u{a0}|", "a"),
+        ("\u{a0}_", "book"),
+        ("|\u{a0}a", "_\u{a0}a"),
+    ] {
+        let once = sanitize_filename(input);
+        assert_eq!(once, expected, "unexpected result for {input:?}");
+        assert_eq!(
+            sanitize_filename(&once),
+            once,
+            "not idempotent for {input:?} -> {once:?}"
+        );
+    }
+}

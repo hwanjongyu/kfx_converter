@@ -730,16 +730,51 @@ impl LemmaDictionary {
         let plural_upper = is_plural_all_upper(raw_base);
         let title_case = is_title_case(raw_base);
 
-        let mut clean = raw_base.to_lowercase();
-        if clean.contains('’') {
-            clean = clean.replace('’', "'");
-        }
+        const STACK_CAP: usize = 64;
 
-        if clean.len() < min_word_len || stopwords.contains(clean.as_str()) {
+        let mut clean_stack = [0u8; STACK_CAP];
+        let clean_heap: Option<String>;
+        let clean: &str = {
+            let bytes = raw_base.as_bytes();
+            let mut i = 0usize;
+            let mut len = 0usize;
+            let mut fast = true;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b < 0x80 && len < STACK_CAP {
+                    clean_stack[len] = b.to_ascii_lowercase();
+                    len += 1;
+                    i += 1;
+                } else if b == 0xE2
+                    && bytes.get(i + 1) == Some(&0x80)
+                    && bytes.get(i + 2) == Some(&0x99)
+                    && len < STACK_CAP
+                {
+                    clean_stack[len] = b'\'';
+                    len += 1;
+                    i += 3;
+                } else {
+                    fast = false;
+                    break;
+                }
+            }
+            if fast {
+                std::str::from_utf8(&clean_stack[..len]).expect("ASCII bytes are valid UTF-8")
+            } else {
+                let mut owned = raw_base.to_lowercase();
+                if owned.contains('’') {
+                    owned = owned.replace('’', "'");
+                }
+                clean_heap = Some(owned);
+                clean_heap.as_deref().unwrap_or_default()
+            }
+        };
+
+        if clean.len() < min_word_len || stopwords.contains(clean) {
             return None;
         }
 
-        if acronyms.contains(clean.as_str()) && !is_upper {
+        if acronyms.contains(clean) && !is_upper {
             return None;
         }
 
@@ -748,12 +783,41 @@ impl LemmaDictionary {
         }
 
         // Direct lookup (VOCAB_MAP always takes precedence over COMMON_ENGLISH_LEMMAS)
-        if let Some(&res) = vocab.get(clean.as_str()) {
+        if let Some(&res) = vocab.get(clean) {
             return Some(res);
         }
-        if common_lemmas.contains(clean.as_str()) {
+        if common_lemmas.contains(clean) {
             return None;
         }
+
+        let mut stem_buf = [0u8; STACK_CAP];
+        let mut stem_heap = String::new();
+        let mut build_stem = |stem: &str, suffix: &str| -> StemOutcome {
+            let total = stem.len().saturating_add(suffix.len());
+            let s = if total <= stem_buf.len() {
+                stem_buf[..stem.len()].copy_from_slice(stem.as_bytes());
+                stem_buf[stem.len()..total].copy_from_slice(suffix.as_bytes());
+                std::str::from_utf8(&stem_buf[..total]).expect("valid UTF-8 stem + ASCII suffix")
+            } else {
+                stem_heap.clear();
+                stem_heap.reserve(total);
+                stem_heap.push_str(stem);
+                stem_heap.push_str(suffix);
+                stem_heap.as_str()
+            };
+            if acronyms.contains(s) && !(is_upper || plural_upper) {
+                return StemOutcome::CommonStop;
+            }
+            if s.len() >= min_word_len
+                && let Some(&res) = vocab.get(s)
+            {
+                return StemOutcome::Found(res);
+            }
+            if common_lemmas.contains(s) || stopwords.contains(s) {
+                return StemOutcome::CommonStop;
+            }
+            StemOutcome::Miss
+        };
 
         let probe_stem = |s: &str| -> StemOutcome {
             if acronyms.contains(s) && !(is_upper || plural_upper) {
@@ -774,14 +838,12 @@ impl LemmaDictionary {
         if let Some(stem) = clean.strip_suffix("ies")
             && stem.len() >= 2
         {
-            let with_ie = format!("{stem}ie");
-            match probe_stem(&with_ie) {
+            match build_stem(stem, "ie") {
                 StemOutcome::Found(res) => return Some(res),
                 StemOutcome::CommonStop => return None,
                 StemOutcome::Miss => {}
             }
-            let with_y = format!("{stem}y");
-            match probe_stem(&with_y) {
+            match build_stem(stem, "y") {
                 StemOutcome::Found(res) => return Some(res),
                 StemOutcome::CommonStop => return None,
                 StemOutcome::Miss => {}
@@ -802,14 +864,12 @@ impl LemmaDictionary {
                     StemOutcome::CommonStop => return None,
                     StemOutcome::Miss => {}
                 }
-                let with_e = format!("{stem}e");
-                return match probe_stem(&with_e) {
+                return match build_stem(stem, "e") {
                     StemOutcome::Found(res) => Some(res),
                     StemOutcome::CommonStop | StemOutcome::Miss => None,
                 };
             }
-            let with_e = format!("{stem}e");
-            match probe_stem(&with_e) {
+            match build_stem(stem, "e") {
                 StemOutcome::Found(res) => return Some(res),
                 StemOutcome::CommonStop => return None,
                 StemOutcome::Miss => {}
@@ -834,8 +894,7 @@ impl LemmaDictionary {
         if let Some(stem) = clean.strip_suffix("ied")
             && stem.len() >= 2
         {
-            let with_y = format!("{stem}y");
-            match probe_stem(&with_y) {
+            match build_stem(stem, "y") {
                 StemOutcome::Found(res) => return Some(res),
                 StemOutcome::CommonStop => return None,
                 StemOutcome::Miss => {}
@@ -850,8 +909,7 @@ impl LemmaDictionary {
                     && let Some(y_base) = stem.strip_suffix('y')
                     && !y_base.is_empty()
                 {
-                    let with_ie = format!("{y_base}ie");
-                    match probe_stem(&with_ie) {
+                    match build_stem(y_base, "ie") {
                         StemOutcome::Found(res) => return Some(res),
                         StemOutcome::CommonStop => return None,
                         StemOutcome::Miss => {}
@@ -903,8 +961,7 @@ impl LemmaDictionary {
 
                 // (d) Bare stem vs +e ordering with English CVC orthography guard
                 if ends_in_single_vowel_consonant(stem) {
-                    let with_e = format!("{stem}e");
-                    match probe_stem(&with_e) {
+                    match build_stem(stem, "e") {
                         StemOutcome::Found(res) => return Some(res),
                         StemOutcome::CommonStop => return None,
                         StemOutcome::Miss => {}
@@ -936,8 +993,7 @@ impl LemmaDictionary {
                             StemOutcome::Miss => {}
                         }
                     }
-                    let with_e = format!("{stem}e");
-                    match probe_stem(&with_e) {
+                    match build_stem(stem, "e") {
                         StemOutcome::Found(res) => return Some(res),
                         StemOutcome::CommonStop => return None,
                         StemOutcome::Miss => {}
@@ -950,8 +1006,7 @@ impl LemmaDictionary {
         if let Some(stem) = clean.strip_suffix("ily")
             && stem.len() >= 2
         {
-            let with_y = format!("{stem}y");
-            match probe_stem(&with_y) {
+            match build_stem(stem, "y") {
                 StemOutcome::Found(res) => return Some(res),
                 StemOutcome::CommonStop => return None,
                 StemOutcome::Miss => {}
@@ -971,8 +1026,7 @@ impl LemmaDictionary {
             if let Some(stem) = clean.strip_suffix(suffix)
                 && stem.len() >= 2
             {
-                let with_y = format!("{stem}y");
-                match probe_stem(&with_y) {
+                match build_stem(stem, "y") {
                     StemOutcome::Found(res) => return Some(res),
                     StemOutcome::CommonStop => return None,
                     StemOutcome::Miss => {}

@@ -1732,12 +1732,14 @@ fn is_dos_reserved(name: &str) -> bool {
 }
 
 /// Truncates `s` on UTF-8 char boundaries to at most `max_bytes` and trims
-/// trailing FAT32-unsafe characters (`'.'`, `'_'`, `' '`).
+/// trailing FAT32-unsafe characters (`'.'`, `'_'`, and Unicode whitespace).
 fn clamp_and_trim_filename(s: &mut String, max_bytes: usize) {
     while s.len() > max_bytes {
         s.pop();
     }
-    let trimmed_len = s.trim_end_matches(['.', '_', ' ']).len();
+    let trimmed_len = s
+        .trim_end_matches(|c: char| c == '.' || c == '_' || c.is_whitespace())
+        .len();
     s.truncate(trimmed_len);
 }
 
@@ -1763,10 +1765,8 @@ pub fn sanitize_filename(name: &str) -> String {
     }
 
     let mut clean = clean
-        .trim()
-        .trim_start_matches(['.', ' '])
-        .trim_end_matches(['.', '_', ' '])
-        .trim_start_matches('.')
+        .trim_start_matches(|c: char| c == '.' || c.is_whitespace())
+        .trim_end_matches(|c: char| c == '.' || c == '_' || c.is_whitespace())
         .to_string();
     if clean.is_empty() {
         clean = "book".to_string();
@@ -1779,7 +1779,9 @@ pub fn sanitize_filename(name: &str) -> String {
 
     // Clamp UTF-8 byte length to <= 128 bytes, re-trim tail, and re-verify invariants
     clamp_and_trim_filename(&mut clean, MAX_FILENAME_BYTES);
-    clean = clean.trim_start_matches(['.', ' ']).to_string();
+    clean = clean
+        .trim_start_matches(|c: char| c == '.' || c.is_whitespace())
+        .to_string();
     if clean.is_empty() {
         clean = "book".to_string();
     }

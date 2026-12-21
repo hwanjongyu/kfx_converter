@@ -195,28 +195,44 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
         (self.blocks, self.footnotes)
     }
 
-    /// Resolves cascaded stylesheet declarations + inline `style` attribute into IR tokens.
-    fn element_style_tokens(&self, tag: &[u8], e: &BytesStart<'_>) -> Vec<String> {
-        let mut class_attr: Option<String> = None;
-        let mut inline_style: Option<String> = None;
-        for attr in e.attributes().flatten() {
-            match attr.key.as_ref() {
-                "class" => class_attr = Some(crate::epub::unescape_attr_value(&attr)),
-                "style" => inline_style = Some(crate::epub::unescape_attr_value(&attr)),
-                _ => {}
-            }
+    /// Lowercases an XHTML tag name without heap allocation on lowercase or <=32-byte tags.
+    #[inline]
+    fn lower_tag_bytes<'t>(
+        raw: &'t [u8],
+        stack: &'t mut [u8; 32],
+        heap: &'t mut Vec<u8>,
+    ) -> &'t [u8] {
+        if !raw.iter().any(u8::is_ascii_uppercase) {
+            return raw;
         }
+        if raw.len() <= stack.len() {
+            for (dst, &src) in stack[..raw.len()].iter_mut().zip(raw.iter()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            &stack[..raw.len()]
+        } else {
+            heap.clear();
+            heap.extend(raw.iter().map(u8::to_ascii_lowercase));
+            heap.as_slice()
+        }
+    }
+
+    /// Resolves cascaded stylesheet declarations + inline `style` attribute into IR tokens.
+    fn element_style_tokens_from_attrs(
+        &self,
+        tag: &[u8],
+        class_attr: Option<&str>,
+        inline_style: Option<&str>,
+    ) -> Vec<String> {
         let tag_str = String::from_utf8_lossy(tag);
         if let Some(inline) = inline_style {
-            let decls =
-                self.style_cache
-                    .get_or_resolve_decls(&tag_str, class_attr.as_deref(), |t, c| {
-                        self.css.decls_for(t, c)
-                    });
-            sanitize_css_decls(&decls, Some(&inline))
+            let decls = self
+                .style_cache
+                .get_or_resolve_decls(&tag_str, class_attr, |t, c| self.css.decls_for(t, c));
+            sanitize_css_decls(&decls, Some(inline))
         } else {
             self.style_cache
-                .get_or_resolve_style(&tag_str, class_attr.as_deref(), |t, c| {
+                .get_or_resolve_style(&tag_str, class_attr, |t, c| {
                     let decls = self.css.decls_for(t, c);
                     if decls.is_empty() {
                         Vec::new()
@@ -227,18 +243,28 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
         }
     }
 
-    /// Resolves cascaded stylesheet declarations for `::first-letter` pseudo-elements.
-    fn element_first_letter_tokens(&self, tag: &[u8], e: &BytesStart<'_>) -> Vec<String> {
+    fn element_style_tokens(&self, tag: &[u8], e: &BytesStart<'_>) -> Vec<String> {
         let mut class_attr: Option<String> = None;
+        let mut inline_style: Option<String> = None;
         for attr in e.attributes().flatten() {
-            if attr.key.as_ref() == "class" {
-                class_attr = Some(crate::epub::unescape_attr_value(&attr));
-                break;
+            match attr.key.as_ref() {
+                "class" => class_attr = Some(crate::epub::unescape_attr_value(&attr)),
+                "style" => inline_style = Some(crate::epub::unescape_attr_value(&attr)),
+                _ => {}
             }
         }
+        self.element_style_tokens_from_attrs(tag, class_attr.as_deref(), inline_style.as_deref())
+    }
+
+    /// Resolves cascaded stylesheet declarations for `::first-letter` pseudo-elements.
+    fn element_first_letter_tokens_from_attrs(
+        &self,
+        tag: &[u8],
+        class_attr: Option<&str>,
+    ) -> Vec<String> {
         let tag_str = String::from_utf8_lossy(tag);
         self.style_cache
-            .get_or_resolve_first_letter(&tag_str, class_attr.as_deref(), |t, c| {
+            .get_or_resolve_first_letter(&tag_str, class_attr, |t, c| {
                 let decls = self.css.first_letter_decls_for(t, c);
                 if decls.is_empty() {
                     Vec::new()
@@ -919,8 +945,11 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
         if !self.ignore_stack.is_empty() {
             return;
         }
-        let tag_lc = e.local_name().as_ref().to_ascii_lowercase();
-        let local_bytes = tag_lc.as_bytes();
+        let tag_raw = e.local_name();
+        let mut tag_stack = [0u8; 32];
+        let mut tag_heap = Vec::new();
+        let local_bytes =
+            Self::lower_tag_bytes(tag_raw.as_ref().as_bytes(), &mut tag_stack, &mut tag_heap);
         let inside_cell = self.in_table_cell();
 
         match local_bytes {
@@ -1332,8 +1361,11 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
     }
 
     fn handle_start(&mut self, e: &BytesStart<'_>) {
-        let tag_lc = e.local_name().as_ref().to_ascii_lowercase();
-        let local_bytes = tag_lc.as_bytes();
+        let tag_raw = e.local_name();
+        let mut tag_stack = [0u8; 32];
+        let mut tag_heap = Vec::new();
+        let local_bytes =
+            Self::lower_tag_bytes(tag_raw.as_ref().as_bytes(), &mut tag_stack, &mut tag_heap);
 
         if !self.ignore_stack.is_empty()
             || matches!(local_bytes, b"script" | b"style" | b"head")
@@ -2032,15 +2064,85 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                     self.first_paragraph_seen = true;
                     p_tokens.push("p_first".to_string());
                 }
-                // Stylesheet (class/tag rules) + inline style attribute
-                let resolved = self.element_style_tokens(local_bytes, e);
+                // Single-pass extraction for stylesheet (class/tag rules), ::first-letter,
+                // inline style, class flags, and align attributes preserving exact duplicate-attr precedence.
+                let mut first_class_attr: Option<String> = None;
+                let mut last_class_attr: Option<String> = None;
+                let mut inline_style: Option<String> = None;
+                let mut attr_tokens: Vec<&'static str> = Vec::new();
+                let mut class_has_dropcap = false;
+                for attr in e.attributes().flatten() {
+                    match attr.key.as_ref() {
+                        "class" => {
+                            let val = crate::epub::unescape_attr_value(&attr);
+                            let val_lc_owned;
+                            let val_lc: &str = if val.bytes().any(|b| b.is_ascii_uppercase()) {
+                                val_lc_owned = val.to_ascii_lowercase();
+                                val_lc_owned.as_str()
+                            } else {
+                                val.as_str()
+                            };
+                            if val_lc.contains("pagebreak") || val_lc.contains("page-break") {
+                                attr_tokens.push("page_break_before");
+                            }
+                            if val_lc.contains("small-caps") || val_lc.contains("smallcaps") {
+                                attr_tokens.push("small_caps");
+                            }
+                            for cls in val_lc.split_whitespace() {
+                                if cls == "dropcap"
+                                    || cls == "drop-cap"
+                                    || cls == "initial"
+                                    || cls == "first-letter"
+                                    || cls == "has-dropcap"
+                                    || cls == "has-drop-cap"
+                                    || cls == "dc"
+                                {
+                                    class_has_dropcap = true;
+                                }
+                            }
+                            if let Some(prev) = last_class_attr.replace(val)
+                                && first_class_attr.is_none()
+                            {
+                                first_class_attr = Some(prev);
+                            }
+                        }
+                        "style" => {
+                            inline_style = Some(crate::epub::unescape_attr_value(&attr));
+                        }
+                        "align" => {
+                            let val = crate::epub::unescape_attr_value(&attr);
+                            let tok = if val.eq_ignore_ascii_case("left") {
+                                Some("align_left")
+                            } else if val.eq_ignore_ascii_case("center") {
+                                Some("align_center")
+                            } else if val.eq_ignore_ascii_case("right") {
+                                Some("align_right")
+                            } else if val.eq_ignore_ascii_case("justify") {
+                                Some("align_justify")
+                            } else {
+                                None
+                            };
+                            if let Some(t) = tok {
+                                attr_tokens.push(t);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let resolved = self.element_style_tokens_from_attrs(
+                    local_bytes,
+                    last_class_attr.as_deref(),
+                    inline_style.as_deref(),
+                );
                 if resolved.iter().any(|t| t == "dropcap") {
                     self.p_has_dropcap = true;
                 }
                 if resolved.iter().any(|t| t == "dropcap_l2") {
                     self.p_dropcap_l2 = true;
                 }
-                let fl_tokens = self.element_first_letter_tokens(local_bytes, e);
+                let first_class = first_class_attr.as_deref().or(last_class_attr.as_deref());
+                let fl_tokens =
+                    self.element_first_letter_tokens_from_attrs(local_bytes, first_class);
                 if fl_tokens.iter().any(|t| t == "dropcap") {
                     self.p_has_dropcap = true;
                 }
@@ -2048,43 +2150,12 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                     self.p_dropcap_l2 = true;
                 }
                 push_unique_tokens(&mut p_tokens, resolved);
-                for attr in e.attributes().flatten() {
-                    let key = attr.key.as_ref();
-                    if key == "class" {
-                        let val = crate::epub::unescape_attr_value(&attr).to_ascii_lowercase();
-                        if val.contains("pagebreak") || val.contains("page-break") {
-                            push_unique_tokens(
-                                &mut p_tokens,
-                                vec!["page_break_before".to_string()],
-                            );
-                        }
-                        if val.contains("small-caps") || val.contains("smallcaps") {
-                            push_unique_tokens(&mut p_tokens, vec!["small_caps".to_string()]);
-                        }
-                        for cls in val.split_whitespace() {
-                            if cls == "dropcap"
-                                || cls == "drop-cap"
-                                || cls == "initial"
-                                || cls == "first-letter"
-                                || cls == "has-dropcap"
-                                || cls == "has-drop-cap"
-                                || cls == "dc"
-                            {
-                                self.p_has_dropcap = true;
-                            }
-                        }
-                    } else if key == "align" {
-                        let val = crate::epub::unescape_attr_value(&attr).to_ascii_lowercase();
-                        let tok = match val.as_str() {
-                            "left" => Some("align_left"),
-                            "center" => Some("align_center"),
-                            "right" => Some("align_right"),
-                            "justify" => Some("align_justify"),
-                            _ => None,
-                        };
-                        if let Some(t) = tok {
-                            push_unique_tokens(&mut p_tokens, vec![t.to_string()]);
-                        }
+                if class_has_dropcap {
+                    self.p_has_dropcap = true;
+                }
+                if !attr_tokens.is_empty() {
+                    for tok in attr_tokens {
+                        push_unique_tokens(&mut p_tokens, vec![tok.to_string()]);
                     }
                 }
                 if self.pending_page_break {
@@ -2302,8 +2373,11 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
     }
 
     fn handle_end(&mut self, e: &BytesEnd<'_>) {
-        let tag_lc = e.local_name().as_ref().to_ascii_lowercase();
-        let local_bytes = tag_lc.as_bytes();
+        let tag_raw = e.local_name();
+        let mut tag_stack = [0u8; 32];
+        let mut tag_heap = Vec::new();
+        let local_bytes =
+            Self::lower_tag_bytes(tag_raw.as_ref().as_bytes(), &mut tag_stack, &mut tag_heap);
 
         // Ignore stray closing tags for HTML5 void elements
         if is_html_void_tag(local_bytes) {

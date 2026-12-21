@@ -60,38 +60,50 @@ pub fn inherited_text_tokens(block_style: Option<&str>, include_size: bool) -> S
     };
     let mut italic_override: Option<bool> = None;
     let mut bold_override: Option<bool> = None;
+    let mut has_any = false;
     for t in st.split_whitespace() {
         match t {
-            "italic" => italic_override = Some(true),
+            "italic" => {
+                italic_override = Some(true);
+                has_any = true;
+            }
             "font_style_normal" => italic_override = Some(false),
-            "bold" => bold_override = Some(true),
+            "bold" => {
+                bold_override = Some(true);
+                has_any = true;
+            }
             "font_weight_normal" => bold_override = Some(false),
+            "small_caps" | "uppercase" | "underline" => has_any = true,
+            _ if include_size && t.starts_with("font_size_") => has_any = true,
             _ => {}
         }
     }
-    let mut out = Vec::new();
+    if !has_any {
+        return String::new();
+    }
+    let mut out = String::new();
     let mut emitted_italic = false;
     let mut emitted_bold = false;
     for t in st.split_whitespace() {
-        match t {
-            "italic" | "font_style_normal" => {
-                if italic_override == Some(true) && !emitted_italic {
-                    out.push("italic");
-                    emitted_italic = true;
-                }
+        let tok = match t {
+            "italic" | "font_style_normal" if italic_override == Some(true) && !emitted_italic => {
+                emitted_italic = true;
+                "italic"
             }
-            "bold" | "font_weight_normal" => {
-                if bold_override == Some(true) && !emitted_bold {
-                    out.push("bold");
-                    emitted_bold = true;
-                }
+            "bold" | "font_weight_normal" if bold_override == Some(true) && !emitted_bold => {
+                emitted_bold = true;
+                "bold"
             }
-            "small_caps" | "uppercase" | "underline" => out.push(t),
-            _ if include_size && t.starts_with("font_size_") => out.push(t),
-            _ => {}
+            "small_caps" | "uppercase" | "underline" => t,
+            _ if include_size && t.starts_with("font_size_") => t,
+            _ => continue,
+        };
+        if !out.is_empty() {
+            out.push(' ');
         }
+        out.push_str(tok);
     }
-    out.join(" ")
+    out
 }
 
 impl<'a> KfxPackager<'a> {
