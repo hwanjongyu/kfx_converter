@@ -5,6 +5,9 @@ const SOFT_FILE_SIZE_LIMIT_BYTES = 100 * 1024 * 1024; // 100 MiB
 const els = {
   version: document.getElementById("wasm-version"),
   usageCounter: document.getElementById("usage-counter"),
+  themeToggle: document.getElementById("theme-toggle"),
+  iconSun: document.getElementById("icon-sun"),
+  iconMoon: document.getElementById("icon-moon"),
   status: document.getElementById("status-banner"),
   tabConvert: document.getElementById("tab-convert"),
   tabInspect: document.getElementById("tab-inspect"),
@@ -14,7 +17,6 @@ const els = {
   epubDropzone: document.getElementById("epub-dropzone"),
   epubInput: document.getElementById("epub-input"),
   epubFileInfo: document.getElementById("epub-file-info"),
-  contentType: document.getElementById("content-type"),
   convertBtn: document.getElementById("convert-btn"),
   resetConvertBtn: document.getElementById("reset-convert-btn"),
   convertWarning: document.getElementById("convert-warning"),
@@ -50,6 +52,56 @@ function setBanner(kind, message) {
 
 function hideBanner() {
   els.status.hidden = true;
+}
+
+function getSelectedContentType() {
+  const checked = document.querySelector('input[name="content-type"]:checked');
+  return checked && checked.value === "PDOC" ? "PDOC" : "EBOK";
+}
+
+function resolveEffectiveTheme() {
+  try {
+    const saved = localStorage.getItem("kfx-theme");
+    if (saved === "dark" || saved === "light") {
+      return saved;
+    }
+  } catch {
+    // Ignore storage access errors in private browsing.
+  }
+  return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches
+    ? "dark"
+    : "light";
+}
+
+function applyTheme(theme) {
+  const isDark = theme === "dark";
+  document.documentElement.dataset.theme = theme;
+  if (els.iconSun && els.iconMoon) {
+    els.iconSun.hidden = !isDark;
+    els.iconMoon.hidden = isDark;
+  }
+  if (els.themeToggle) {
+    els.themeToggle.setAttribute(
+      "aria-label",
+      isDark ? "Switch to light mode" : "Switch to dark mode",
+    );
+  }
+}
+
+function initThemeToggle() {
+  applyTheme(resolveEffectiveTheme());
+  if (!els.themeToggle) {
+    return;
+  }
+  els.themeToggle.addEventListener("click", () => {
+    const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+    applyTheme(next);
+    try {
+      localStorage.setItem("kfx-theme", next);
+    } catch {
+      // Ignore storage access errors.
+    }
+  });
 }
 
 function trackAnonymousEvent(path, title) {
@@ -335,7 +387,7 @@ async function handleConvert() {
 
   try {
     const buffer = new Uint8Array(await selectedEpubFile.arrayBuffer());
-    const contentType = els.contentType.value;
+    const contentType = getSelectedContentType();
     const { kfxBytes, metadata } = kfxWasm.convertEpub(buffer, contentType);
     trackAnonymousEvent("/event/convert-epub", "Convert EPUB to KFX");
 
@@ -414,6 +466,7 @@ function handleResetConvert() {
 }
 
 async function init() {
+  initThemeToggle();
   els.tabConvert.addEventListener("click", () => activateTab("convert"));
   els.tabInspect.addEventListener("click", () => activateTab("inspect"));
   els.chunkFilter.addEventListener("input", renderChunkTable);

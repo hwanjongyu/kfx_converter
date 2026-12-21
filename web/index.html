@@ -13,6 +13,28 @@
       <div class="header-top">
         <h1>kfx-converter <span id="wasm-version" class="version-pill">WASM</span></h1>
         <div class="header-actions">
+          <button
+            id="theme-toggle"
+            class="theme-btn"
+            type="button"
+            aria-label="Toggle color theme"
+            title="Toggle light/dark theme"
+          >
+            <svg id="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden>
+              <circle cx="12" cy="12" r="5"/>
+              <line x1="12" y1="1" x2="12" y2="3"/>
+              <line x1="12" y1="21" x2="12" y2="23"/>
+              <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/>
+              <line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/>
+              <line x1="1" y1="12" x2="3" y2="12"/>
+              <line x1="21" y1="12" x2="23" y2="12"/>
+              <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/>
+              <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>
+            </svg>
+            <svg id="icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+            </svg>
+          </button>
           <a
             class="github-link"
             href="https://github.com/hwanjongyu/kfx_converter"
@@ -87,19 +109,24 @@
         <input id="epub-input" type="file" accept=".epub,application/epub+zip" hidden>
 
         <div class="controls-row">
-          <label class="field-label" for="content-type">
-            Content type:
-            <select id="content-type">
-              <option value="EBOK" selected>EBOK (Book / lockscreen cover)</option>
-              <option value="PDOC">PDOC (Personal document)</option>
-            </select>
-          </label>
-          <button id="convert-btn" class="btn btn-primary" type="button" disabled>
-            Convert to KFX
-          </button>
-          <button id="reset-convert-btn" class="btn btn-secondary" type="button" hidden>
-            Reset
-          </button>
+          <div class="content-type-group" role="radiogroup" aria-label="Kindle content type">
+            <label class="radio-chip">
+              <input type="radio" name="content-type" value="EBOK" checked>
+              <span>EBOK <small>Book / Cover</small></span>
+            </label>
+            <label class="radio-chip">
+              <input type="radio" name="content-type" value="PDOC">
+              <span>PDOC <small>Document</small></span>
+            </label>
+          </div>
+          <div class="controls-actions">
+            <button id="reset-convert-btn" class="btn btn-secondary" type="button" hidden>
+              Reset
+            </button>
+            <button id="convert-btn" class="btn btn-primary" type="button" disabled>
+              Convert to KFX
+            </button>
+          </div>
         </div>
 
         <div id="convert-warning" class="banner banner-warning" role="alert" hidden></div>
@@ -170,10 +197,42 @@
       </section>
     </main>
 
+    <section class="highlights-grid" aria-label="Key features">
+      <div class="highlight-card">
+        <div class="highlight-icon" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
+          </svg>
+        </div>
+        <h2 class="highlight-title">Zero Kindle Previewer</h2>
+        <p class="highlight-desc">Pure-Rust Ion &amp; Yellowjacket engine running natively on Linux, macOS, Windows, and WebAssembly.</p>
+      </div>
+      <div class="highlight-card">
+        <div class="highlight-icon" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/>
+            <polyline points="3.27 6.96 12 12.01 20.73 6.96"/>
+            <line x1="12" y1="22.08" x2="12" y2="12"/>
+          </svg>
+        </div>
+        <h2 class="highlight-title">CLI · GUI · Calibre</h2>
+        <p class="highlight-desc">
+          Install via <a href="https://github.com/hwanjongyu/kfx_converter#installation--building" target="_blank" rel="noopener noreferrer">Homebrew, Scoop, WinGet, or Calibre</a> for one-click conversion.
+        </p>
+      </div>
+      <div class="highlight-card">
+        <div class="highlight-icon" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/>
+            <path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/>
+          </svg>
+        </div>
+        <h2 class="highlight-title">Word Wise &amp; Kindle Sync</h2>
+        <p class="highlight-desc">Native <code>kfx-conv</code> &amp; <code>kfx-studio</code> add on-device <code>.klld</code> Word Wise extraction and USB/MTP sideloading.</p>
+      </div>
+    </section>
+
     <footer class="site-footer">
-      <p>
-        <strong>Need Word Wise or Kindle Sync?</strong> Word Wise (<code>.kll</code>) sidecar generation and USB/MTP Kindle sync require the native <code>kfx-conv</code> CLI, <code>kfx-studio</code> GUI, or Calibre plugin — see <a href="https://github.com/hwanjongyu/kfx_converter#installation--building" target="_blank" rel="noopener noreferrer">Homebrew, Scoop, WinGet &amp; Calibre install instructions</a>.
-      </p>
       <p>
         <strong>Disclaimer:</strong> <code>kfx-converter</code> is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Amazon.com, Inc. “Amazon”, “Kindle”, “KFX”, and “Word Wise” are trademarks of Amazon.com, Inc. or its affiliates. Intended strictly for personal use with DRM-free e-books (not for KDP commercial publishing).
       </p>
