@@ -82,11 +82,19 @@ kfx_converter/
 ├── .github/workflows/
 │   ├── ci.yml                           # Multi-platform (Linux, macOS, Windows) CI lint/test/coverage/docs pipeline
 │   └── release.yml                      # Test-gated cross-platform release & package-manager publishing workflow
+├── calibre-plugin/
+│   ├── __init__.py                      # Calibre OutputFormatPlugin (`KfxConverterOutput`)
+│   ├── binary_manager.py                # Pure-stdlib kfx-conv locator & verified HTTPS downloader
+│   ├── config.py                        # JSONConfig storage & lazy Qt5/Qt6 preferences widget
+│   ├── plugin-import-name-kfx_converter_output.txt  # Calibre namespace marker
+│   └── README.md                        # Calibre plugin installation & usage guide
 ├── packaging/
 │   └── README.md                        # Maintainer guide for Homebrew, Scoop, and WinGet distribution
 ├── scripts/
+│   ├── build_calibre_plugin.py          # Deterministic, bytecode-free Calibre plugin ZIP builder
 │   └── generate_package_manifests.py    # Pure-stdlib generator & validator for Homebrew, Scoop, and WinGet manifests
 ├── tests/
+│   ├── test_calibre_plugin.py           # Unit tests & optional live Calibre E2E test for plugin
 │   └── test_package_manifests.py        # Unit tests and release.yml matrix cross-check for manifest generator
 ├── src/
 │   ├── lib.rs                           # Core library definitions and re-exports
@@ -195,6 +203,17 @@ kfx_converter/
   ```
 - **Prebuilt Archives (GitHub Releases):**
   Download the archive and `checksums.txt` for your platform (`x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, or `x86_64-pc-windows-msvc`) from the [Releases page](https://github.com/hwanjongyu/kfx_converter/releases).
+
+### Calibre Plugin (One-Click GUI & CLI)
+
+Convert EPUB, AZW3, MOBI, FB2, DOCX, and other Calibre formats directly to native KFX inside Calibre without Kindle Previewer 3 or Wine (see [`calibre-plugin/README.md`](calibre-plugin/README.md)):
+
+- **GUI:** Download `kfx-converter-calibre-plugin.zip` from [GitHub Releases](https://github.com/hwanjongyu/kfx_converter/releases), then open Calibre → **Preferences → Plugins → Load plugin from file**, select the `.zip`, and restart Calibre.
+- **CLI:**
+  ```bash
+  calibre-customize -a kfx-converter-calibre-plugin.zip
+  ebook-convert input.epub output.kfx
+  ```
 
 ### Prerequisites
 

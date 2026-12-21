@@ -288,6 +288,23 @@ jobs:
             ruby -c dist/package-manifests/homebrew/Formula/kfx-converter.rb
           fi
 
+      - name: Build and validate Calibre output plugin
+        shell: bash
+        env:
+          PKG_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 scripts/build_calibre_plugin.py \
+            --version "$PKG_VERSION" \
+            --source-dir calibre-plugin \
+            --out dist/kfx-converter-calibre-plugin.zip \
+            --validate
+          PLUGIN_HASH="$(sha256sum dist/kfx-converter-calibre-plugin.zip | awk '{print tolower($1)}')"
+          printf '%s  %s\n' "$PLUGIN_HASH" "kfx-converter-calibre-plugin.zip" >> artifacts/checksums.txt
+          LC_ALL=C sort -k2 -o artifacts/checksums.txt artifacts/checksums.txt
+          ! grep -q $'\r' artifacts/checksums.txt
+          (cd dist && grep -F '  kfx-converter-calibre-plugin.zip' ../artifacts/checksums.txt | sha256sum -c -)
+
       - name: Pack package manifests archive
         shell: bash
         run: |
@@ -313,6 +330,13 @@ jobs:
         with:
           name: package-manifests-archive
           path: dist/kfx-converter-package-manifests.tar.gz
+          retention-days: 7
+
+      - name: Upload Calibre output plugin
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: calibre-plugin
+          path: dist/kfx-converter-calibre-plugin.zip
           retention-days: 7
 
   release:
@@ -347,6 +371,12 @@ jobs:
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: package-manifests-archive
+          path: artifacts
+
+      - name: Download Calibre output plugin
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: calibre-plugin
           path: artifacts
 
       - name: Verify release archives against checksums
