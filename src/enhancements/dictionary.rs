@@ -469,7 +469,13 @@ impl LemmaDictionary {
                 .map_err(|_| DictionaryError::Truncated(format!("entry {idx} missing sense_id")))?;
             let sense_id = u32::from_le_bytes(sense_bytes);
             offset += 4;
-            map.entry(lemma.to_lowercase()).or_insert((diff, sense_id));
+            let lower = lemma.to_lowercase();
+            if map.contains_key(&lower) {
+                return Err(DictionaryError::InvalidFormat(format!(
+                    "entry {idx} ('{lemma}') collides with existing lowercase key '{lower}'"
+                )));
+            }
+            map.insert(lower, (diff, sense_id));
         }
 
         if offset != bytes.len() {

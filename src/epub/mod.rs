@@ -299,7 +299,7 @@ impl EpubReader {
         let mut fallback_book_css = CssStylesheet::new();
         for item in &manifest_items {
             if item.media_type == "text/css" || item.href.to_ascii_lowercase().ends_with(".css") {
-                let full_path = Self::resolve_zip_path(&opf_dir, &item.href);
+                let full_path = Self::resolve_zip_path(&opf_dir, &Self::decode_percent(&item.href));
                 if let Ok(mut entry) =
                     archive::open_zip_entry_indexed(archive, &zip_index, &full_path)
                 {
@@ -340,10 +340,10 @@ impl EpubReader {
         let mut href_to_id = HashMap::new();
         let mut href_lc_to_id = HashMap::new();
         for item in &manifest_items {
-            let full_path = Self::resolve_zip_path(&opf_dir, &item.href);
+            let decoded_href = Self::decode_percent(&item.href);
+            let full_path = Self::resolve_zip_path(&opf_dir, &decoded_href);
             let decoded_full_path = Self::decode_percent(&full_path);
             let clean_href = item.href.trim_start_matches("./").to_string();
-            let decoded_href = Self::decode_percent(&item.href);
             let decoded_clean_href = Self::decode_percent(&clean_href);
 
             for key in [
@@ -421,9 +421,9 @@ impl EpubReader {
         for (idx, item_id) in spine.iter().enumerate() {
             if let Some(item) = manifest.get(item_id) {
                 let sec_id = format!("section_{}", idx + 1);
-                let full_path = Self::resolve_zip_path(&opf_dir, &item.href);
-                let clean_href = item.href.trim_start_matches("./").to_string();
                 let decoded_href = Self::decode_percent(&item.href);
+                let full_path = Self::resolve_zip_path(&opf_dir, &decoded_href);
+                let clean_href = item.href.trim_start_matches("./").to_string();
                 let decoded_clean_href = Self::decode_percent(&clean_href);
                 let decoded_full_path = Self::decode_percent(&full_path);
 

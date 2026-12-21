@@ -7,7 +7,8 @@
 
 use kfx_converter::WordWiseBuilder;
 use kfx_converter::enhancements::dictionary::{
-    CASE_SENSITIVE_ACRONYMS, COMMON_ENGLISH_LEMMAS, ENGLISH_STOPWORDS, LemmaDictionary, WWK1_MAGIC,
+    CASE_SENSITIVE_ACRONYMS, COMMON_ENGLISH_LEMMAS, DictionaryError, ENGLISH_STOPWORDS,
+    LemmaDictionary, WWK1_MAGIC,
 };
 use kfx_converter::enhancements::klld_extractor::difficulty_from_corpus_count;
 use kfx_converter::enhancements::word_wise::{WordWiseGloss, WordWisePacingConfig};
@@ -184,25 +185,27 @@ proptest! {
         prop_assert_eq!(acc, expected);
     }
 
-    // INV: WW-GAP-1, commit 164f441 (probe: WWK1 case-collision drops lowercase entry)
+    // INV: WW-GAP-1, commit 164f441 (WWK1 case-colliding entries rejected with InvalidFormat)
     #[test]
     fn probe_ww_gap_1_wwk1_case_collision_order(
         tail in "[a-z]{1,12}",
     ) {
         let upper = format!("A{tail}");
         let lower = format!("a{tail}");
-        let dict = LemmaDictionary::from_entries([
-            (upper.as_str(), 1, 111),
-            (lower.as_str(), 4, 444),
-        ]);
-        let bytes = dict.to_wwk1_bytes();
-        let decoded = LemmaDictionary::from_wwk1_bytes(&bytes).expect("valid WWK1");
-        // Current behavior: "A..." sorts before "a..." by raw byte order, and
-        // `from_wwk1_bytes` executes `map.entry(lemma.to_lowercase()).or_insert(...)`,
-        // so the uppercase entry (1, 111) silently wins and (4, 444) is dropped.
-        let expected_single = LemmaDictionary::from_entries([(lower.as_str(), 1, 111)]);
-        prop_assert_eq!(decoded.len(), 1);
-        prop_assert_eq!(decoded.to_wwk1_bytes(), expected_single.to_wwk1_bytes());
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(WWK1_MAGIC);
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        for (lemma, diff, sense_id) in [(upper.as_str(), 1u8, 111u32), (lower.as_str(), 4u8, 444u32)] {
+            bytes.push(lemma.len() as u8);
+            bytes.extend_from_slice(lemma.as_bytes());
+            bytes.push(diff);
+            bytes.extend_from_slice(&sense_id.to_le_bytes());
+        }
+        let res = LemmaDictionary::from_wwk1_bytes(&bytes);
+        prop_assert!(
+            matches!(res, Err(DictionaryError::InvalidFormat(_))),
+            "expected InvalidFormat for case-colliding WWK1 entries '{upper}' and '{lower}', got {res:?}"
+        );
     }
 
     // INV: WW-GAP-2 (probe: non-ASCII uppercase expansion under stemming/lookup)

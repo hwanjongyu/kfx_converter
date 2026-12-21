@@ -269,10 +269,18 @@ proptest! {
     fn probe_ion_gap_1_unparseable_decimal_coerces_to_zero(
         garbage in "[a-zA-Z!@#$%^&*()_]{1,16}"
     ) {
+        let mut w_try = IonWriter::new();
+        let err = w_try.try_write_decimal(&garbage);
+        prop_assert!(
+            matches!(err, Err(IonError::MalformedIon(_))),
+            "expected MalformedIon for {garbage:?}, got {err:?}"
+        );
+        prop_assert!(w_try.into_bytes().is_empty());
+
+        // Backwards compatibility: infallible write_decimal falls back to decimal zero [0x51, 0x80].
         let mut w = IonWriter::new();
         w.write_decimal(&garbage);
         let bytes = w.into_bytes();
-        // Current behavior: silently emits decimal zero [0x51, 0x80], decoded as "0.0".
         prop_assert_eq!(bytes.as_slice(), &[0x51, 0x80]);
         let mut reader = IonReader::new(&bytes);
         prop_assert_eq!(reader.decode_value(), Ok(IonValue::Decimal("0.0".to_string())));
@@ -299,12 +307,17 @@ fn test_ion_extreme_boundaries() {
     for (input, expected) in [
         (&i128::MIN.to_string()[..], format!("{}.0", i128::MIN)),
         (&i128::MAX.to_string()[..], format!("{}.0", i128::MAX)),
-        ("-0d0", "0.0".to_string()), // "-0d0" unparseable -> coerced to 0.0 (ION-GAP-1)
+        ("-0d0", "0.0".to_string()), // Parsed as valid Ion 1.0 decimal; IonReader strips sign on zero
+        ("123d-2", "1.23".to_string()),
+        ("123D-2", "1.23".to_string()),
+        ("-5d1", "-5e1".to_string()),
         ("-0.0", "0.0".to_string()),
         ("0", "0.0".to_string()),
     ] {
-        let enc = encode_value(&IonValue::Decimal(input.to_string()));
-        let mut r = IonReader::new(&enc);
+        let mut w = IonWriter::new();
+        w.write_bvm();
+        assert_eq!(w.try_write_decimal(input), Ok(()), "failed for {input:?}");
+        let mut r = IonReader::new(w.to_bytes());
         assert_eq!(r.decode_value(), Ok(IonValue::Decimal(expected)));
     }
 }

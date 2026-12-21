@@ -1725,7 +1725,9 @@ fn is_dos_reserved(name: &str) -> bool {
         .split('.')
         .next()
         .unwrap_or("")
-        .trim_end_matches(|c: char| c.is_ascii_whitespace() || c == '.');
+        .trim_end_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '\u{200B}'..='\u{200D}' | '\u{FEFF}') || c == '.'
+        });
     DOS_DEVICES.iter().any(|dev| stem.eq_ignore_ascii_case(dev))
 }
 
@@ -2588,14 +2590,27 @@ mod prop_tests {
         }
     }
 
-    // INV: SYS-GAP-1 (explicit check of Unicode whitespace gap in is_dos_reserved)
+    // INV: SYS-GAP-1 (Unicode whitespace and zero-width format chars in is_dos_reserved)
     #[test]
     fn probe_sys_gap_1_is_dos_reserved_ascii_vs_unicode_ws() {
         assert!(is_dos_reserved("CON "));
         assert!(is_dos_reserved("CON\t.txt"));
-        // Current behavior: is_dos_reserved checks is_ascii_whitespace() only.
-        assert!(!is_dos_reserved("CON\u{00A0}.txt"));
-        assert!(!is_dos_reserved("CON\u{200B}"));
-        assert_eq!(sanitize_filename("CON\u{00A0}.txt"), "CON\u{00A0}.txt");
+        assert!(is_dos_reserved("CON\u{00A0}.txt"));
+        assert!(is_dos_reserved("CON\u{200B}"));
+        assert_eq!(sanitize_filename("CON\u{00A0}.txt"), "book_CON\u{00A0}.txt");
+        assert_eq!(sanitize_filename("CON\u{200B}"), "book_CON\u{200B}");
+        assert_eq!(
+            sanitize_filename("book_CON\u{00A0}.txt"),
+            "book_CON\u{00A0}.txt"
+        );
+        assert_eq!(sanitize_filename("book_CON\u{200B}"), "book_CON\u{200B}");
+        assert_eq!(
+            sanitize_sidecar_stem("CON\u{200B}"),
+            Some("id_CON\u{200B}".to_string())
+        );
+        assert_eq!(
+            sanitize_sidecar_stem("id_CON\u{200B}"),
+            Some("id_CON\u{200B}".to_string())
+        );
     }
 }

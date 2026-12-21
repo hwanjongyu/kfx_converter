@@ -213,7 +213,7 @@ fn parse_decimal_wide(s: &str) -> Option<(bool, Vec<u8>, i32)> {
         (false, s)
     };
 
-    let (base_str, exp_str) = match s.split_once(['e', 'E']) {
+    let (base_str, exp_str) = match s.split_once(['e', 'E', 'd', 'D']) {
         Some((b, e)) => (b, Some(e)),
         None => (s, None),
     };
@@ -525,17 +525,17 @@ impl IonWriter {
     }
 
     /// Serializes an Ion Decimal (type 5) with VarInt exponent and sign-magnitude coefficient.
-    pub fn write_decimal(&mut self, s: &str) {
-        let Some((is_neg_coef, mag_bytes, exp)) = parse_decimal_wide(s) else {
-            // Unparseable decimal string: emit Ion decimal zero (exp 0, empty coefficient)
-            self.write_typed_bytes(0x50, &[0x80]);
-            return;
-        };
+    ///
+    /// Returns `Err(IonError::MalformedIon(_))` if `s` cannot be parsed as a valid Ion decimal.
+    pub fn try_write_decimal(&mut self, s: &str) -> Result<(), IonError> {
+        let (is_neg_coef, mag_bytes, exp) = parse_decimal_wide(s)
+            .ok_or_else(|| IonError::MalformedIon(format!("invalid decimal literal: '{s}'")))?;
 
         if mag_bytes.is_empty() {
-            // Zero: single byte with exponent 0 (0x80 in VarInt)
+            // Zero: single byte with exponent 0 (0x80 in VarInt).
+            // IonReader strips the sign when magnitude == 0, so negative zero matches [0x80].
             self.write_typed_bytes(0x50, &[0x80]);
-            return;
+            return Ok(());
         }
 
         // 1. Exponent as VarInt (signed)
@@ -558,6 +558,17 @@ impl IonWriter {
         }
 
         self.write_typed_bytes(0x50, &payload);
+        Ok(())
+    }
+
+    /// Serializes an Ion Decimal (type 5) with VarInt exponent and sign-magnitude coefficient.
+    ///
+    /// Delegates to [`Self::try_write_decimal`]; on unparseable inputs, falls back to emitting
+    /// Ion decimal zero (`[0x80]`) for backwards compatibility.
+    pub fn write_decimal(&mut self, s: &str) {
+        if self.try_write_decimal(s).is_err() {
+            self.write_typed_bytes(0x50, &[0x80]);
+        }
     }
 
     /// Serializes an annotated value (Type descriptor 0xEE: length + ann_length + annotations + value).

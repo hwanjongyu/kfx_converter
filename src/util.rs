@@ -44,10 +44,11 @@ pub fn collapse_zip_path(path: &str) -> String {
 /// preventing path traversal vulnerabilities (`..`).
 pub fn resolve_zip_path(base_dir: &str, relative_path: &str) -> String {
     let normalized_rel = relative_path.replace('\\', "/");
-    let combined = if base_dir.is_empty() || normalized_rel.starts_with('/') {
+    let normalized_base = base_dir.replace('\\', "/");
+    let combined = if normalized_base.is_empty() || normalized_rel.starts_with('/') {
         normalized_rel
     } else {
-        format!("{}/{}", base_dir.trim_matches('/'), normalized_rel)
+        format!("{}/{}", normalized_base.trim_matches('/'), normalized_rel)
     };
     collapse_zip_path(&combined)
 }
@@ -541,19 +542,20 @@ mod prop_tests {
             }
         }
 
-        // INV: WEB-GAP-1 (probe: resolve_zip_path does not percent-decode or normalize base_dir backslashes)
+        // INV: WEB-GAP-1 (resolve_zip_path normalizes base_dir backslashes; decode_percent before resolve eliminates %2e%2e/)
         #[test]
         fn probe_web_gap_1_resolve_zip_path_precondition(
             tail in "[a-z]{1,8}",
         ) {
-            let resolved = resolve_zip_path("OEBPS", &format!("%2e%2e/{tail}"));
-            let after_decode = decode_percent(&resolved);
-            // Current behavior: percent-encoded traversal survives collapse_zip_path when decoded AFTER resolve.
-            prop_assert!(after_decode.contains("../"), "expected traversal after late decode: {after_decode:?}");
+            let decoded = decode_percent(&format!("%2e%2e/{tail}"));
+            let resolved = resolve_zip_path("OEBPS", &decoded);
+            prop_assert!(!resolved.contains("../"), "expected traversal eliminated when decoded before resolve: {resolved:?}");
+            prop_assert_eq!(&resolved, &tail);
 
-            // Backslash in base_dir is NOT normalized (only relative_path replaces '\\').
+            // Backslash in base_dir is normalized to '/'.
             let bs_resolved = resolve_zip_path(r"OEBPS\sub", &tail);
-            prop_assert!(bs_resolved.contains('\\'), "base_dir backslash kept: {bs_resolved:?}");
+            prop_assert!(!bs_resolved.contains('\\'), "base_dir backslash must be normalized: {bs_resolved:?}");
+            prop_assert_eq!(bs_resolved, format!("OEBPS/sub/{tail}"));
         }
     }
 

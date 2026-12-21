@@ -111,7 +111,7 @@ pub(crate) fn extract_navigation_with_budget_counted<R: Read + std::io::Seek>(
             || item.id == "nav"
             || item.href.to_ascii_lowercase().ends_with("nav.xhtml");
         if is_nav && (item.media_type.contains("xml") || item.media_type.contains("html")) {
-            let full_path = resolve_zip_path(opf_dir, &item.href);
+            let full_path = resolve_zip_path(opf_dir, &decode_percent(&item.href));
             let nav_dir = Path::new(&full_path)
                 .parent()
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
@@ -160,7 +160,7 @@ pub(crate) fn extract_navigation_with_budget_counted<R: Read + std::io::Seek>(
                 || item.id == "ncx"
                 || item.href.to_ascii_lowercase().ends_with(".ncx");
             if is_ncx {
-                let full_path = resolve_zip_path(opf_dir, &item.href);
+                let full_path = resolve_zip_path(opf_dir, &decode_percent(&item.href));
                 let nav_dir = Path::new(&full_path)
                     .parent()
                     .map(|p| p.to_string_lossy().replace('\\', "/"))

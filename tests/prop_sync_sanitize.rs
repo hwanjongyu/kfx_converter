@@ -24,7 +24,9 @@ fn ref_is_dos_reserved(name: &str) -> bool {
         .split('.')
         .next()
         .unwrap_or("")
-        .trim_end_matches(|c: char| c.is_ascii_whitespace() || c == '.');
+        .trim_end_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '\u{200B}'..='\u{200D}' | '\u{FEFF}') || c == '.'
+        });
     DOS_RESERVED_22.iter().any(|d| stem.eq_ignore_ascii_case(d))
 }
 
@@ -125,7 +127,7 @@ proptest! {
         }
     }
 
-    // INV: SYS-GAP-1 (probe Unicode whitespace + DOS device interaction)
+    // INV: SYS-GAP-1 (Unicode whitespace and zero-width format chars + DOS device names)
     #[test]
     fn probe_sys_gap_1_unicode_ws_and_dos_reserved(
         dev_idx in 0..DOS_RESERVED_22.len(),
@@ -134,9 +136,11 @@ proptest! {
     ) {
         let raw = format!("{}{ws}{ext}", DOS_RESERVED_22[dev_idx]);
         let r = sanitize_filename(&raw);
-        // Document current behavior: sanitize_filename always produces a non-empty valid UTF-8
-        // idempotent name <= 128 bytes. Note that `is_dos_reserved` checks ASCII whitespace only,
-        // so `"CON\u{00A0}.txt"` does NOT get prefixed with `"book_"`, though it is idempotent.
+        prop_assert!(
+            r.starts_with("book_"),
+            "expected book_ prefix for DOS-reserved '{raw:?}', got '{r:?}'"
+        );
+        prop_assert!(!ref_is_dos_reserved(&r));
         prop_assert!(!r.is_empty());
         prop_assert!(r.len() <= 128);
         prop_assert_eq!(sanitize_filename(&r), r);
