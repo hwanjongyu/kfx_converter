@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import os
+import re
 import shutil
 import subprocess
 import sys
@@ -28,6 +30,86 @@ REQUIRED_NON_EMPTY_FILES = (
     "kfx_converter_wasm.wasm",
 )
 OPTIONAL_WEB_FILES = ("README.md",)
+GOATCOUNTER_CODE_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+GOATCOUNTER_SCRIPT_HOST = "https://gc.zgo.at"
+GOATCOUNTER_CSP_REPLACEMENTS = (
+    (
+        "script-src 'self' 'wasm-unsafe-eval'",
+        f"script-src 'self' 'wasm-unsafe-eval' {GOATCOUNTER_SCRIPT_HOST}",
+        "script-src",
+    ),
+)
+GOATCOUNTER_PRIVACY_NOTE = (
+    "<p><strong>Privacy &amp; Analytics:</strong> Cookie-free, anonymous pageview "
+    "and conversion counts are collected via GoatCounter. File names, book metadata, "
+    "and file contents never leave your browser.</p>"
+)
+
+
+def _validate_goatcounter_code(code: str) -> str:
+    if not code:
+        return ""
+    if not GOATCOUNTER_CODE_RE.fullmatch(code):
+        raise ValueError(
+            "Invalid GOATCOUNTER_CODE: must match "
+            r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+        )
+    return code
+
+
+def _goatcounter_csp_pairs(code: str) -> list[tuple[str, str, str]]:
+    origin = f"https://{code}.goatcounter.com"
+    return [
+        *GOATCOUNTER_CSP_REPLACEMENTS,
+        (
+            "img-src 'self' data: blob:",
+            f"img-src 'self' data: blob: {origin}",
+            "img-src",
+        ),
+        (
+            "connect-src 'self'",
+            f"connect-src 'self' {origin}",
+            "connect-src",
+        ),
+    ]
+
+
+def _replace_unique_anchor(html: str, anchor: str, replacement: str, label: str) -> str:
+    count = html.count(anchor)
+    if count != 1:
+        raise RuntimeError(
+            f"GoatCounter injection failed: expected exactly 1 {label} anchor "
+            f"({anchor!r}), found {count}"
+        )
+    return html.replace(anchor, replacement, 1)
+
+
+def _inject_goatcounter(html: str, code: str) -> str:
+    code = _validate_goatcounter_code(code)
+    if not code:
+        return html
+
+    updated = html
+    for old, new, label in _goatcounter_csp_pairs(code):
+        updated = _replace_unique_anchor(updated, old, new, label)
+
+    updated = _replace_unique_anchor(
+        updated,
+        "</footer>",
+        f"{GOATCOUNTER_PRIVACY_NOTE}\n</footer>",
+        "</footer>",
+    )
+    script_tag = (
+        f'<script data-goatcounter="https://{code}.goatcounter.com/count" '
+        f'async src="{GOATCOUNTER_SCRIPT_HOST}/count.js"></script>'
+    )
+    updated = _replace_unique_anchor(
+        updated,
+        "</body>",
+        f"{script_tag}\n</body>",
+        "</body>",
+    )
+    return updated
 
 
 def _build_wasm() -> None:
@@ -51,7 +133,8 @@ def _build_wasm() -> None:
         raise RuntimeError(f"cargo build failed with exit code {result.returncode}")
 
 
-def _stage_output(out_dir: Path, wasm_path: Path) -> None:
+def _stage_output(out_dir: Path, wasm_path: Path, goatcounter_code: str = "") -> None:
+    code = _validate_goatcounter_code(goatcounter_code)
     if not wasm_path.is_file():
         raise FileNotFoundError(f"Compiled WASM binary not found: {wasm_path}")
 
@@ -60,7 +143,13 @@ def _stage_output(out_dir: Path, wasm_path: Path) -> None:
         src = WEB_DIR / name
         if not src.is_file():
             raise FileNotFoundError(f"Missing required web asset: {src}")
-        shutil.copy2(src, out_dir / name)
+        if name == "index.html" and code:
+            html = src.read_text(encoding="utf-8")
+            (out_dir / name).write_text(
+                _inject_goatcounter(html, code), encoding="utf-8"
+            )
+        else:
+            shutil.copy2(src, out_dir / name)
 
     for name in OPTIONAL_WEB_FILES:
         src = WEB_DIR / name
@@ -71,7 +160,8 @@ def _stage_output(out_dir: Path, wasm_path: Path) -> None:
     (out_dir / ".nojekyll").write_bytes(b"")
 
 
-def _validate_output(out_dir: Path) -> None:
+def _validate_output(out_dir: Path, goatcounter_code: str = "") -> None:
+    code = _validate_goatcounter_code(goatcounter_code)
     for name in REQUIRED_NON_EMPTY_FILES:
         path = out_dir / name
         if not path.is_file():
@@ -83,6 +173,25 @@ def _validate_output(out_dir: Path) -> None:
     nojekyll = out_dir / ".nojekyll"
     if not nojekyll.is_file():
         raise RuntimeError(f"Validation failed: missing {nojekyll}")
+
+    index_html = (out_dir / "index.html").read_text(encoding="utf-8")
+    if code:
+        expected_tokens = [
+            f"https://{code}.goatcounter.com/count",
+            f"{GOATCOUNTER_SCRIPT_HOST}/count.js",
+            *(new for _, new, _ in _goatcounter_csp_pairs(code)),
+        ]
+        for token in expected_tokens:
+            if token not in index_html:
+                raise RuntimeError(
+                    f"Validation failed: staged index.html missing expected GoatCounter token {token!r}"
+                )
+    else:
+        for forbidden in ("goatcounter.com", "gc.zgo.at"):
+            if forbidden in index_html:
+                raise RuntimeError(
+                    f"Validation failed: unexpected analytics reference {forbidden!r} in staged index.html"
+                )
 
     wasm_out = out_dir / "kfx_converter_wasm.wasm"
     with wasm_out.open("rb") as fh:
@@ -124,14 +233,20 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Validate staged web files and WASM binary header.",
     )
+    parser.add_argument(
+        "--goatcounter-code",
+        default=os.environ.get("GOATCOUNTER_CODE", "").strip(),
+        help="Optional GoatCounter site code to inject into staged index.html.",
+    )
     args = parser.parse_args(argv)
 
     try:
+        goatcounter_code = _validate_goatcounter_code(args.goatcounter_code)
         if not args.skip_cargo:
             _build_wasm()
-        _stage_output(args.out_dir, args.wasm_path)
+        _stage_output(args.out_dir, args.wasm_path, goatcounter_code=goatcounter_code)
         if args.validate:
-            _validate_output(args.out_dir)
+            _validate_output(args.out_dir, goatcounter_code=goatcounter_code)
         else:
             wasm_size = (args.out_dir / "kfx_converter_wasm.wasm").stat().st_size
             print(

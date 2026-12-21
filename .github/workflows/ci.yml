@@ -240,6 +240,9 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Test WASM demo builder
+        run: python3 -m unittest discover -s tests -p "test_build_wasm_demo.py" -v
+
       - name: Build and validate WASM browser demo
         run: python3 scripts/build_wasm_demo.py --out-dir dist/web --validate
 

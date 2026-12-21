@@ -12,13 +12,35 @@
     <header class="site-header">
       <div class="header-top">
         <h1>kfx-converter <span id="wasm-version" class="version-pill">WASM</span></h1>
-        <span class="privacy-badge" aria-label="Privacy guarantee">
-          100% Local in Your Browser — No Files Uploaded
-        </span>
+        <div class="header-actions">
+          <a
+            class="github-link"
+            href="https://github.com/hwanjongyu/kfx_converter"
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label="View kfx-converter on GitHub and give it a star"
+          >
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+              <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8z"/>
+            </svg>
+            <span>GitHub</span>
+            <span class="github-star" aria-hidden="true">★</span>
+          </a>
+        </div>
       </div>
       <p class="subtitle">
         Convert DRM-free EPUB files to native Amazon KFX or inspect KFX containers directly in client memory using WebAssembly.
       </p>
+      <div class="header-meta">
+        <span class="privacy-badge" aria-label="Privacy guarantee">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/>
+            <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+          </svg>
+          100% Local in Your Browser — No Files Uploaded
+        </span>
+        <span id="usage-counter" class="usage-badge" hidden aria-label="Anonymous usage statistics"></span>
+      </div>
     </header>
 
     <div id="status-banner" class="banner banner-info" role="status" aria-live="polite">
@@ -52,6 +74,12 @@
     <main>
       <section id="panel-convert" class="panel" role="tabpanel" aria-labelledby="tab-convert">
         <div id="epub-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Drop an EPUB file or click to choose one">
+          <svg class="dropzone-icon" width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/>
+            <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>
+            <path d="M12 13V7"/>
+            <path d="m9.5 9.5 2.5-2.5 2.5 2.5"/>
+          </svg>
           <p class="dropzone-title">Drop an <code>.epub</code> file here</p>
           <p class="dropzone-hint">or click to browse — files never leave your device</p>
           <p id="epub-file-info" class="file-info" hidden></p>
@@ -98,6 +126,12 @@
 
       <section id="panel-inspect" class="panel" role="tabpanel" aria-labelledby="tab-inspect" hidden>
         <div id="kfx-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Drop a KFX file or click to choose one">
+          <svg class="dropzone-icon" width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+            <polyline points="14 2 14 8 20 8"/>
+            <circle cx="11.5" cy="14.5" r="2.5"/>
+            <line x1="13.5" y1="16.5" x2="15.5" y2="18.5"/>
+          </svg>
           <p class="dropzone-title">Drop a <code>.kfx</code> file here</p>
           <p class="dropzone-hint">or click to browse — parses header and bcIndexTab locally</p>
           <p id="kfx-file-info" class="file-info" hidden></p>
@@ -138,10 +172,10 @@
 
     <footer class="site-footer">
       <p>
-        <strong>Note:</strong> Word Wise (<code>.kll</code>) sidecar generation and USB/MTP Kindle sync require the native <code>kfx-conv</code> CLI, <code>kfx-studio</code> GUI, or Calibre plugin.
+        <strong>Need Word Wise or Kindle Sync?</strong> Word Wise (<code>.kll</code>) sidecar generation and USB/MTP Kindle sync require the native <code>kfx-conv</code> CLI, <code>kfx-studio</code> GUI, or Calibre plugin — see <a href="https://github.com/hwanjongyu/kfx_converter#installation--building" target="_blank" rel="noopener noreferrer">Homebrew, Scoop, WinGet &amp; Calibre install instructions</a>.
       </p>
       <p>
-        <strong>Disclaimer:</strong> <code>kfx-converter</code> is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Amazon.com, Inc. “Amazon”, “Kindle”, and “KFX” are trademarks of Amazon.com, Inc. or its affiliates. Intended strictly for personal use with DRM-free e-books (not for KDP commercial publishing).
+        <strong>Disclaimer:</strong> <code>kfx-converter</code> is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Amazon.com, Inc. “Amazon”, “Kindle”, “KFX”, and “Word Wise” are trademarks of Amazon.com, Inc. or its affiliates. Intended strictly for personal use with DRM-free e-books (not for KDP commercial publishing).
       </p>
     </footer>
   </div>

@@ -4,6 +4,7 @@ const SOFT_FILE_SIZE_LIMIT_BYTES = 100 * 1024 * 1024; // 100 MiB
 
 const els = {
   version: document.getElementById("wasm-version"),
+  usageCounter: document.getElementById("usage-counter"),
   status: document.getElementById("status-banner"),
   tabConvert: document.getElementById("tab-convert"),
   tabInspect: document.getElementById("tab-inspect"),
@@ -44,6 +45,83 @@ let currentInspectData = null;
 function setBanner(kind, message) {
   els.status.className = `banner banner-${kind}`;
   els.status.textContent = message;
+  els.status.hidden = false;
+}
+
+function hideBanner() {
+  els.status.hidden = true;
+}
+
+function trackAnonymousEvent(path, title) {
+  try {
+    if (typeof globalThis.goatcounter?.count === "function") {
+      globalThis.goatcounter.count({ path, title, event: true });
+    }
+  } catch {
+    // Analytics must never interrupt local browser processing.
+  }
+}
+
+const GOATCOUNTER_SCRIPT_RE =
+  /^https:\/\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.goatcounter\.com\/count$/;
+
+function getGoatCounterBaseUrl() {
+  try {
+    const script = document.querySelector("script[data-goatcounter]");
+    const endpoint = script?.getAttribute("data-goatcounter")?.trim() || "";
+    if (!GOATCOUNTER_SCRIPT_RE.test(endpoint)) {
+      return null;
+    }
+    return endpoint.slice(0, -"/count".length);
+  } catch {
+    return null;
+  }
+}
+
+async function fetchGoatCounterCount(baseUrl, path) {
+  const url = `${baseUrl}/counter/${encodeURIComponent(path)}.json`;
+  const response = await fetch(url, {
+    mode: "cors",
+    credentials: "omit",
+    cache: "no-store",
+  });
+  if (response.status === 404) {
+    return "0";
+  }
+  if (!response.ok) {
+    return null;
+  }
+  const data = await response.json();
+  return typeof data?.count === "string" ? data.count : null;
+}
+
+async function refreshUsageCounter() {
+  if (!els.usageCounter) {
+    return;
+  }
+  const baseUrl = getGoatCounterBaseUrl();
+  if (!baseUrl) {
+    return;
+  }
+  try {
+    const [visitors, conversions] = await Promise.all([
+      fetchGoatCounterCount(baseUrl, "TOTAL").catch(() => null),
+      fetchGoatCounterCount(baseUrl, "/event/convert-epub").catch(() => null),
+    ]);
+    const parts = [];
+    if (visitors !== null) {
+      parts.push(`Visitors: ${visitors}`);
+    }
+    if (conversions !== null) {
+      parts.push(`Converted: ${conversions}`);
+    }
+    if (parts.length > 0) {
+      els.usageCounter.textContent = parts.join(" · ");
+      els.usageCounter.hidden = false;
+    }
+  } catch {
+    // Fail-silent: public counter badge must never affect local conversion.
+  }
 }
 
 function formatBytes(bytes) {
@@ -259,6 +337,7 @@ async function handleConvert() {
     const buffer = new Uint8Array(await selectedEpubFile.arrayBuffer());
     const contentType = els.contentType.value;
     const { kfxBytes, metadata } = kfxWasm.convertEpub(buffer, contentType);
+    trackAnonymousEvent("/event/convert-epub", "Convert EPUB to KFX");
 
     lastOutputBytes = kfxBytes;
     lastDownloadName = sanitizeOutputFilename(selectedEpubFile.name);
@@ -292,6 +371,7 @@ async function handleInspectFile(file) {
     }
     const bytes = new Uint8Array(await file.arrayBuffer());
     const data = kfxWasm.inspectKfx(bytes);
+    trackAnonymousEvent("/event/inspect-kfx", "Inspect KFX Container");
     renderInspectResult(data);
     setBanner("ok", `Inspected ${file.name}: ${data.total_chunks} chunks (version ${data.version}).`);
   } catch (err) {
@@ -306,6 +386,7 @@ function handleInspectLastOutput() {
   }
   try {
     const data = kfxWasm.inspectKfx(lastOutputBytes);
+    trackAnonymousEvent("/event/inspect-kfx", "Inspect KFX Container");
     els.kfxFileInfo.textContent = `${lastDownloadName} (${formatBytes(lastOutputBytes.length)})`;
     els.kfxFileInfo.hidden = false;
     els.chunkFilter.value = "";
@@ -329,7 +410,7 @@ function handleResetConvert() {
   els.convertResult.hidden = true;
   els.convertBtn.disabled = true;
   els.resetConvertBtn.hidden = true;
-  setBanner("ok", "Ready — all processing stays 100% inside your browser.");
+  hideBanner();
 }
 
 async function init() {
@@ -358,13 +439,15 @@ async function init() {
   try {
     kfxWasm = await loadKfxWasm({ wasmUrl: "./kfx_converter_wasm.wasm" });
     els.version.textContent = `v${kfxWasm.getVersion()} WASM`;
-    setBanner("ok", "Ready — drop an EPUB or KFX file to process it 100% locally.");
+    hideBanner();
   } catch (err) {
     setBanner(
       "error",
       `Failed to load WebAssembly module: ${err && err.message ? err.message : String(err)}`,
     );
   }
+
+  void refreshUsageCounter();
 }
 
 init();

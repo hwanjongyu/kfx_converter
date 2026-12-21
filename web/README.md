@@ -2,7 +2,8 @@
 
 Zero-install, zero-backend browser demo powered by `kfx_converter_wasm.wasm`.
 All EPUB-to-KFX conversions and `.kfx` container inspections execute **100% locally inside your
-browser memory** — no files are uploaded and no external CDN scripts or fonts are loaded.
+browser memory** — no files are uploaded and no external CDN fonts or tracking scripts are loaded
+by default (optional build-time GoatCounter analytics can be enabled via `GOATCOUNTER_CODE`).
 
 ## Features
 
@@ -28,6 +29,37 @@ WASM_PATH=dist/web/kfx_converter_wasm.wasm node --test tests/test_wasm_demo.mjs
 # Serve locally
 python3 -m http.server -d dist/web 8080
 ```
+
+## Optional Analytics (GoatCounter)
+
+Analytics are **disabled by default**. When `GOATCOUNTER_CODE` is unset or empty, `index.html` is
+copied verbatim with zero external network origins allowed by the Content Security Policy.
+
+To enable cookie-free, anonymous analytics on GitHub Pages, set the repository variable:
+
+```bash
+gh variable set GOATCOUNTER_CODE --body "<your-code>" --repo hwanjongyu/kfx_converter
+```
+
+To test analytics injection locally (only the staged `dist/web/index.html` is modified;
+`web/index.html` is never mutated):
+
+```bash
+python3 scripts/build_wasm_demo.py --out-dir dist/web --validate --goatcounter-code "<your-code>"
+```
+
+When enabled, the build script updates the staged CSP minimally (`https://gc.zgo.at` for
+`script-src` and `https://<code>.goatcounter.com` for `img-src` / `connect-src`), injects the async
+GoatCounter script, and appends a privacy notice in the footer.
+
+- **What is counted:** anonymous pageviews and two fixed events (`/event/convert-epub` on
+  successful conversion and `/event/inspect-kfx` on successful inspection).
+- **What is never sent:** cookies, file names, book titles, metadata, ASINs, file contents, byte
+  counts, or error text.
+- **Showing live counts on the page:** In your GoatCounter dashboard, enable
+  **Settings → "Allow adding visitor counts on your website"**. When enabled, the header badge
+  fetches public counts from `/counter/TOTAL.json` and `/counter/%2Fevent%2Fconvert-epub.json`
+  (fail-silent if disabled, offline, or blocked).
 
 ## Disclaimer
 
