@@ -2355,7 +2355,10 @@ mod tests {
         let clamped_whitespace = format!("{}\u{a0}𐀀", "a".repeat(63));
         let sanitized_whitespace = sanitize_sidecar_stem(&clamped_whitespace).unwrap();
         assert_eq!(sanitized_whitespace, "a".repeat(63));
-        assert_eq!(sanitize_sidecar_stem(&sanitized_whitespace), Some(sanitized_whitespace));
+        assert_eq!(
+            sanitize_sidecar_stem(&sanitized_whitespace),
+            Some(sanitized_whitespace)
+        );
 
         let emojis = "📚".repeat(40); // 40 chars * 4 bytes = 160 bytes
         let sanitized = sanitize_sidecar_stem(&emojis).unwrap();
