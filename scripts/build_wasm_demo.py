@@ -191,6 +191,7 @@ def _try_wasm_opt(wasm_out: Path) -> None:
             )
             return
 
+        os.chmod(tmp_path, (wasm_out.stat().st_mode & 0o777) or 0o644)
         os.replace(tmp_path, wasm_out)
         saved = orig_size - opt_size
         pct = (saved / orig_size) * 100.0 if orig_size else 0.0

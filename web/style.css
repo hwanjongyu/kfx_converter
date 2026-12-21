@@ -568,6 +568,95 @@ h1 {
   padding-left: 1.2rem;
 }
 
+.batch-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.batch-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.65rem 0.8rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.batch-item-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.batch-item-name {
+  font-weight: 600;
+  font-size: 0.92rem;
+  word-break: break-word;
+}
+
+.batch-item-meta {
+  margin-top: 0.15rem;
+  font-size: 0.82rem;
+  color: var(--muted);
+  word-break: break-word;
+}
+
+.batch-status {
+  display: inline-flex;
+  align-items: center;
+  font-size: 0.75rem;
+  font-weight: 600;
+  padding: 0.15rem 0.55rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.batch-status.queued {
+  background: var(--surface-alt);
+  color: var(--muted);
+}
+
+.batch-status.running {
+  background: var(--info-bg);
+  border-color: var(--info-border);
+  color: var(--info-text);
+}
+
+.batch-status.ok {
+  background: var(--ok-bg);
+  border-color: var(--ok-border);
+  color: var(--ok-text);
+}
+
+.batch-status.error {
+  background: var(--err-bg);
+  border-color: var(--err-border);
+  color: var(--err-text);
+}
+
+.batch-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-shrink: 0;
+}
+
+.batch-item-actions[hidden] {
+  display: none;
+}
+
+.batch-item-actions .btn {
+  padding: 0.35rem 0.7rem;
+  font-size: 0.82rem;
+}
+
 .summary-cards {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
@@ -834,5 +923,24 @@ h1 {
   .filter-input {
     width: 100%;
     min-width: 100%;
+  }
+
+  .batch-item {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .batch-status {
+    align-self: flex-start;
+  }
+
+  .batch-item-actions {
+    flex-wrap: wrap;
+    width: 100%;
+  }
+
+  .batch-item-actions .btn {
+    flex: 1 1 auto;
+    text-align: center;
   }
 }

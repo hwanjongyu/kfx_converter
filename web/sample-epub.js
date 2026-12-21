@@ -24,7 +24,7 @@ function concatBytes(chunks) {
   return out;
 }
 
-function buildStoredZip(entries) {
+export function buildStoredZip(entries) {
   const localParts = [];
   const centralParts = [];
   let offset = 0;

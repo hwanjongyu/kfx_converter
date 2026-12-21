@@ -206,3 +206,95 @@ test("WASM demo E2E: version parity, EBOK/PDOC conversion, inspect round-trip, a
   const sampleInspected = kfx.inspectKfx(sampleResult.kfxBytes);
   assert.equal(sampleInspected.total_chunks, sampleResult.metadata.chunk_count);
 });
+
+test("WASM worker protocol: init, convert, inspect, and errors", async () => {
+  const wasmBytes = await fs.readFile(WASM_PATH);
+  const expectedVersion = await readCargoVersion();
+
+  const hadSelf = Object.prototype.hasOwnProperty.call(globalThis, "self");
+  const originalSelf = globalThis.self;
+  const hadFetch = Object.prototype.hasOwnProperty.call(globalThis, "fetch");
+  const originalFetch = globalThis.fetch;
+
+  const posted = [];
+  const fetchedUrls = [];
+  const fakeSelf = {
+    location: { href: "https://example.test/web/kfx-worker.js" },
+    onmessage: null,
+    postMessage(message, transferList) {
+      posted.push({ message, transferList });
+    },
+  };
+
+  globalThis.self = fakeSelf;
+  globalThis.fetch = async (url) => {
+    fetchedUrls.push(String(url));
+    return new Response(wasmBytes, {
+      status: 200,
+      headers: { "content-type": "application/wasm" },
+    });
+  };
+
+  const send = async (id, type, payload) => {
+    posted.length = 0;
+    await fakeSelf.onmessage({ data: { id, type, payload } });
+    assert.equal(posted.length, 1);
+    return posted[0];
+  };
+
+  try {
+    await import("../web/kfx-worker.js");
+    assert.equal(typeof fakeSelf.onmessage, "function");
+
+    const epubBytes = buildMinimalEpub();
+
+    // 1. Pre-init error
+    const preInit = await send(1, "convert", { epubBytes, contentType: "EBOK" });
+    assert.equal(preInit.message.id, 1);
+    assert.equal(preInit.message.ok, false);
+    assert.match(preInit.message.error, /not initialized/i);
+
+    // 2. Init version parity
+    const initRes = await send(2, "init", { wasmUrl: "./kfx_converter_wasm.wasm" });
+    assert.equal(initRes.message.id, 2);
+    assert.equal(initRes.message.ok, true);
+    assert.equal(initRes.message.data.version, expectedVersion);
+    assert.deepEqual(fetchedUrls, ["https://example.test/web/kfx_converter_wasm.wasm"]);
+
+    // 3. Convert with transferable buffer
+    const convertRes = await send(3, "convert", { epubBytes, contentType: "EBOK" });
+    assert.equal(convertRes.message.id, 3);
+    assert.equal(convertRes.message.ok, true);
+    const { kfxBytes, metadata } = convertRes.message.data;
+    assert.ok(kfxBytes instanceof Uint8Array);
+    assert.deepEqual(Array.from(kfxBytes.slice(0, 4)), [0x43, 0x4f, 0x4e, 0x54]); // "CONT"
+    assert.ok(Array.isArray(convertRes.transferList));
+    assert.ok(convertRes.transferList.includes(kfxBytes.buffer));
+    assert.ok(metadata.chunk_count > 0);
+
+    // 4. Inspect chunk parity
+    const inspectRes = await send(4, "inspect", { kfxBytes });
+    assert.equal(inspectRes.message.id, 4);
+    assert.equal(inspectRes.message.ok, true);
+    assert.equal(inspectRes.message.data.version, 2);
+    assert.equal(inspectRes.message.data.total_chunks, metadata.chunk_count);
+    assert.equal(inspectRes.message.data.chunks.length, metadata.chunk_count);
+
+    // 5. Unknown message type error
+    const unknownRes = await send(5, "unknown-op", {});
+    assert.equal(unknownRes.message.id, 5);
+    assert.equal(unknownRes.message.ok, false);
+    assert.match(unknownRes.message.error, /unknown worker message type/i);
+  } finally {
+    if (hadSelf) {
+      globalThis.self = originalSelf;
+    } else {
+      delete globalThis.self;
+    }
+    if (hadFetch) {
+      globalThis.fetch = originalFetch;
+    } else {
+      delete globalThis.fetch;
+    }
+  }
+});

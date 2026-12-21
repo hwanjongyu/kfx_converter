@@ -104,18 +104,18 @@
 
     <main>
       <section id="panel-convert" class="panel" role="tabpanel" aria-labelledby="tab-convert">
-        <div id="epub-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Drop an EPUB file or click to choose one">
+        <div id="epub-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Drop one or more EPUB files or click to choose">
           <svg class="dropzone-icon" width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/>
             <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>
             <path d="M12 13V7"/>
             <path d="m9.5 9.5 2.5-2.5 2.5 2.5"/>
           </svg>
-          <p class="dropzone-title">Drop an <code>.epub</code> file here</p>
+          <p class="dropzone-title">Drop one or more <code>.epub</code> files here</p>
           <p class="dropzone-hint">or click to browse — files never leave your device</p>
           <p id="epub-file-info" class="file-info" hidden></p>
         </div>
-        <input id="epub-input" type="file" accept=".epub,application/epub+zip" hidden>
+        <input id="epub-input" type="file" accept=".epub,application/epub+zip" multiple hidden>
 
         <div class="sample-row">
           <span class="sample-hint">No EPUB handy?</span>
@@ -170,6 +170,28 @@
               <li>Connect your Kindle to your computer with a USB cable.</li>
               <li>Copy the downloaded <code>.kfx</code> file into the Kindle&rsquo;s <code>documents/</code> folder.</li>
               <li>Safely eject the device and open the book from your Kindle library.</li>
+            </ol>
+            <p class="transfer-note">
+              For automated USB/MTP sideloading and Word Wise (<code>.kll</code>) sidecars, use the native <code>kfx-conv</code> CLI or <code>kfx-studio</code> GUI.
+            </p>
+          </details>
+        </div>
+
+        <div id="batch-result" class="card" hidden>
+          <div class="card-header">
+            <h2 id="batch-summary-title">Batch Conversion</h2>
+            <button id="batch-download-all-btn" class="btn btn-primary" type="button" hidden>
+              Download All (.zip)
+            </button>
+          </div>
+          <ul id="batch-list" class="batch-list"></ul>
+          <details class="transfer-guide">
+            <summary>How to transfer these .kfx files to your Kindle</summary>
+            <ol>
+              <li>Unzip <code>kfx-batch.zip</code> (or use the individually downloaded <code>.kfx</code> files).</li>
+              <li>Connect your Kindle to your computer with a USB cable.</li>
+              <li>Copy the <code>.kfx</code> files into the Kindle&rsquo;s <code>documents/</code> folder.</li>
+              <li>Safely eject the device and open the books from your Kindle library.</li>
             </ol>
             <p class="transfer-note">
               For automated USB/MTP sideloading and Word Wise (<code>.kll</code>) sidecars, use the native <code>kfx-conv</code> CLI or <code>kfx-studio</code> GUI.
