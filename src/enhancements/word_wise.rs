@@ -641,9 +641,13 @@ impl WordWiseBuilder {
         *pid += block_len;
     }
 
-    /// Extracts tokens and populates Word Wise glosses directly from a BookIR document.
-    pub fn generate_from_book(&mut self, book: &crate::ir::BookIR) -> usize {
-        let dict = super::dictionary::LemmaDictionary::new();
+    /// Extracts tokens and populates Word Wise glosses directly from a BookIR document
+    /// using the provided dictionary.
+    pub fn generate_from_book_with_dictionary(
+        &mut self,
+        book: &crate::ir::BookIR,
+        dict: &super::dictionary::LemmaDictionary,
+    ) -> usize {
         let initial_count = self.glosses.len();
         let sections = book.sections_with_cover();
 
@@ -691,7 +695,7 @@ impl WordWiseBuilder {
                                         Self::scan_text_for_glosses(
                                             &text_buf,
                                             &mut pid,
-                                            &dict,
+                                            dict,
                                             &mut raw_candidates,
                                         );
                                         text_buf.clear();
@@ -716,14 +720,14 @@ impl WordWiseBuilder {
                             Self::scan_text_for_glosses(
                                 &text_buf,
                                 &mut pid,
-                                &dict,
+                                dict,
                                 &mut raw_candidates,
                             );
                         }
                     }
                     _ => {
                         let text = block.plain_text();
-                        Self::scan_text_for_glosses(&text, &mut pid, &dict, &mut raw_candidates);
+                        Self::scan_text_for_glosses(&text, &mut pid, dict, &mut raw_candidates);
                     }
                 }
             }
@@ -741,6 +745,14 @@ impl WordWiseBuilder {
         }
 
         self.glosses.len() - initial_count
+    }
+
+    /// Extracts tokens and populates Word Wise glosses directly from a BookIR document.
+    ///
+    /// Delegates to [`Self::generate_from_book_with_dictionary`] with an empty dictionary so
+    /// no proprietary vocabulary is embedded in the library.
+    pub fn generate_from_book(&mut self, book: &crate::ir::BookIR) -> usize {
+        self.generate_from_book_with_dictionary(book, &super::dictionary::LemmaDictionary::empty())
     }
 
     /// Writes the Word Wise `.kll` SQLite database atomically to disk.

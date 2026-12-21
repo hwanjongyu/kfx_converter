@@ -1,5 +1,25 @@
 use super::*;
 
+fn synthetic_test_dict() -> super::super::dictionary::LemmaDictionary {
+    super::super::dictionary::LemmaDictionary::from_entries([
+        ("abstruse", 1, 1001),
+        ("elucidate", 1, 1002),
+        ("compelling", 2, 1003),
+        ("dilemma", 3, 1004),
+        ("theorem", 3, 1005),
+        ("grace", 5, 1006),
+        ("grave", 4, 1007),
+        ("sage", 3, 1008),
+        ("deaf-mute", 3, 1009),
+        ("galvanize", 3, 1010),
+        ("hiatus", 3, 1011),
+        ("cache", 3, 1012),
+        ("led", 4, 1013),
+        ("cd-rom", 4, 1014),
+        ("url", 4, 1015),
+    ])
+}
+
 #[test]
 fn test_word_wise_kll_database() {
     let mut builder = WordWiseBuilder::new(
@@ -180,7 +200,7 @@ fn test_generate_from_book() {
         },
     );
 
-    let count = builder.generate_from_book(&ir);
+    let count = builder.generate_from_book_with_dictionary(&ir, &synthetic_test_dict());
     assert!(
         count >= 2,
         "Expected at least 2 glosses (abstruse, elucidate), got {}",
@@ -233,7 +253,7 @@ fn test_word_wise_apostrophe_and_hyphen_tokenization() {
         },
     );
 
-    let count = builder.generate_from_book(&ir);
+    let count = builder.generate_from_book_with_dictionary(&ir, &synthetic_test_dict());
     // "abstruse's" has 's stripped by dictionary and matches abstruse
     assert!(count >= 2, "Expected at least 2 glosses, got {}", count);
 }
@@ -291,7 +311,7 @@ fn test_word_wise_pid_matches_cover_section_offset() {
         },
     );
 
-    let count = builder.generate_from_book(&ir);
+    let count = builder.generate_from_book_with_dictionary(&ir, &synthetic_test_dict());
     assert_eq!(count, 2);
     let gloss = builder.glosses.values().next().unwrap();
     // Cover section: 1 (root) + 1 (resolved $271 cover image) = 2 PIDs
@@ -655,14 +675,14 @@ fn test_word_wise_skips_image_alt_glosses_while_advancing_pid() {
         },
     );
 
-    let count = builder.generate_from_book(&ir);
+    let count = builder.generate_from_book_with_dictionary(&ir, &synthetic_test_dict());
     assert_eq!(
         count, 1,
         "Image alt text must NOT emit glosses; only 'elucidate' should match: {:?}",
         builder.glosses
     );
     let gloss = builder.glosses.values().next().unwrap();
-    assert_eq!(gloss.sense_id, 36391, "Expected gloss for 'elucidate'");
+    assert_eq!(gloss.sense_id, 1002, "Expected gloss for 'elucidate'");
     // Cover section: 1 (root) + 1 (resolved cover img) = 2
     // Section 1: 1 (root) + 34 (unresolved alt) + 7 (unresolved "[Image]") + 1 (resolved alt None)
     //          + 1 (resolved 400-char alt) + 3 ("To ") = 49
@@ -816,7 +836,7 @@ fn test_word_wise_non_bmp_utf16_and_list_image_pid_parity() {
             skip_headings: false,
         },
     );
-    let count = builder.generate_from_book(&ir);
+    let count = builder.generate_from_book_with_dictionary(&ir, &synthetic_test_dict());
     assert!(count >= 2);
 
     // Cover: 1 (root) + 1 (resolved cover img) = 2.
@@ -955,8 +975,8 @@ fn test_write_to_file_rejects_symlinks_and_missing_parent_without_fallback() {
 #[test]
 fn test_word_wise_to_bytes_in_memory_sqlite_serialization() {
     let mut builder = WordWiseBuilder::new("B0MEMTEST", "CR!MEMTEST", "en", "en-US", "42");
-    builder.add_gloss(10, Some(18), 1, 8435, false);
-    builder.add_gloss(50, Some(59), 2, 36391, true);
+    builder.add_gloss(10, Some(18), 1, 1001, false);
+    builder.add_gloss(50, Some(59), 2, 1002, true);
 
     let bytes = builder
         .to_bytes()
@@ -1001,8 +1021,8 @@ fn test_word_wise_to_bytes_in_memory_sqlite_serialization() {
     assert_eq!(
         rows,
         vec![
-            (10, Some(18), 1, 8435, false),
-            (50, Some(59), 2, 36391, true)
+            (10, Some(18), 1, 1001, false),
+            (50, Some(59), 2, 1002, true)
         ]
     );
 
@@ -1120,8 +1140,8 @@ fn test_word_wise_to_bytes_sqlite_header_and_write_to_file_parity() {
         "en-US",
         "7",
     );
-    builder.add_gloss(10, Some(18), 1, 8435, false);
-    builder.add_gloss(50, Some(59), 2, 36391, true);
+    builder.add_gloss(10, Some(18), 1, 1001, false);
+    builder.add_gloss(50, Some(59), 2, 1002, true);
     builder.add_gloss(120, None, 3, 99102, false);
 
     let bytes = builder.to_bytes().expect("to_bytes must succeed");
@@ -1254,8 +1274,8 @@ fn test_word_wise_to_bytes_sqlite_header_and_write_to_file_parity() {
     assert_eq!(
         gloss_rows,
         vec![
-            (10, Some(18), 1, 8435, false),
-            (50, Some(59), 2, 36391, true),
+            (10, Some(18), 1, 1001, false),
+            (50, Some(59), 2, 1002, true),
             (120, None, 3, 99102, false),
         ]
     );
@@ -1344,7 +1364,7 @@ fn test_pacing_defaults_support_all_five_kindle_tiers() {
 
 #[test]
 fn test_scan_text_double_hyphen_separator_and_compound_fallback() {
-    let dict = super::super::dictionary::LemmaDictionary::new();
+    let dict = synthetic_test_dict();
 
     // 1. "--" hard separator splits tokens at exact UTF-16 PIDs without fusing "--"
     let mut pid = 0usize;
@@ -1353,10 +1373,10 @@ fn test_scan_text_double_hyphen_separator_and_compound_fallback() {
     assert_eq!(pid, 19);
     assert_eq!(raw.len(), 2);
     assert_eq!(raw[0].gloss.start, 0);
-    assert_eq!(raw[0].gloss.sense_id, 8435);
+    assert_eq!(raw[0].gloss.sense_id, 1001);
     assert_eq!(raw[0].word_len, 8);
     assert_eq!(raw[1].gloss.start, 10);
-    assert_eq!(raw[1].gloss.sense_id, 36391);
+    assert_eq!(raw[1].gloss.sense_id, 1002);
     assert_eq!(raw[1].word_len, 9);
 
     // 2. Hyphenated compound fallback: "semi-abstruse" -> "abstruse" at offset +5, word_len == 8
@@ -1365,18 +1385,18 @@ fn test_scan_text_double_hyphen_separator_and_compound_fallback() {
     WordWiseBuilder::scan_text_for_glosses("semi-abstruse", &mut pid, &dict, &mut raw);
     let abstruse = raw
         .iter()
-        .find(|c| c.gloss.sense_id == 8435)
+        .find(|c| c.gloss.sense_id == 1001)
         .expect("abstruse sub-word must be matched");
     assert_eq!(abstruse.gloss.start, 5);
     assert_eq!(abstruse.word_len, 8);
 
-    // 3. Known compound in VOCAB_MAP matches as a single compound token first
+    // 3. Known compound in dictionary matches as a single compound token first
     pid = 0;
     raw.clear();
     WordWiseBuilder::scan_text_for_glosses("deaf-mute", &mut pid, &dict, &mut raw);
     assert_eq!(raw.len(), 1);
     assert_eq!(raw[0].gloss.start, 0);
-    assert_eq!(raw[0].gloss.sense_id, 80418);
+    assert_eq!(raw[0].gloss.sense_id, 1009);
     assert_eq!(raw[0].word_len, 9);
 
     // 4. Sentence-start tracking suppresses mid-sentence Title-Case proper nouns
@@ -1400,7 +1420,7 @@ fn test_scan_text_double_hyphen_separator_and_compound_fallback() {
     );
     assert!(
         raw.iter()
-            .any(|c| c.gloss.start == 20 && c.gloss.sense_id == 36391),
+            .any(|c| c.gloss.start == 20 && c.gloss.sense_id == 1002),
         "Expected 'elucidated' at offset 20: {raw:?}"
     );
 
@@ -1464,14 +1484,14 @@ fn test_generate_from_book_skips_headings_with_exact_pid_parity() {
 
     let mut builder = WordWiseBuilder::new("B0TEST", "CR!TEST", "en", "en", "1");
     assert!(builder.pacing.skip_headings);
-    let count = builder.generate_from_book(&ir);
+    let count = builder.generate_from_book_with_dictionary(&ir, &synthetic_test_dict());
     assert_eq!(
         count, 1,
         "Heading gloss must be skipped: {:?}",
         builder.glosses
     );
     let gloss = builder.glosses.values().next().unwrap();
-    assert_eq!(gloss.sense_id, 36391);
+    assert_eq!(gloss.sense_id, 1002);
     // sec1 root (1) + heading (19) + "To " (3) = 23
     let expected_pid = 1 + crate::ir::str_utf16_len(heading_text) + 3;
     assert_eq!(gloss.start, expected_pid);
@@ -1757,8 +1777,10 @@ fn test_word_wise_e2e_es_stemming_and_uppercase_plural_acronyms() {
     use crate::ir::{Block, BookIR, BookMetadata, Section, TextSpan};
     use rusqlite::Connection;
 
-    let dict = super::super::dictionary::LemmaDictionary::new();
-    let galvanize = dict.lookup("galvanize", 3).expect("galvanize in WWK1");
+    let dict = synthetic_test_dict();
+    let galvanize = dict
+        .lookup("galvanize", 3)
+        .expect("galvanize in synthetic dict");
     let hiatus = dict.lookup("hiatus", 3).expect("hiatus in WWK1");
     let cache = dict.lookup("cache", 3).expect("cache in WWK1");
     let led = dict.lookup("LED", 3).expect("LED in WWK1");
@@ -1841,7 +1863,7 @@ fn test_word_wise_e2e_es_stemming_and_uppercase_plural_acronyms() {
     let mut builder = WordWiseBuilder::new("B0TESTP1", "CR!TESTP1", "en", "en", "1");
     builder.pacing.min_distance = 0;
     builder.pacing.min_word_gap = 0;
-    let count = builder.generate_from_book(&ir);
+    let count = builder.generate_from_book_with_dictionary(&ir, &dict);
     assert_eq!(
         count, 3,
         "Expected exactly 3 glosses: {:?}",
@@ -1868,7 +1890,7 @@ fn test_word_wise_e2e_es_stemming_and_uppercase_plural_acronyms() {
 
 #[test]
 fn test_abbreviation_and_initial_periods_do_not_trigger_sentence_start() {
-    let dict = super::super::dictionary::LemmaDictionary::new();
+    let dict = synthetic_test_dict();
 
     // Sanity-check helper covers all 17 abbreviations (case-insensitive) and single uppercase initials,
     // while excluding lowercase single letters and ordinary words.
@@ -2006,7 +2028,7 @@ fn test_abbreviation_and_initial_periods_do_not_trigger_sentence_start() {
     let mut builder = WordWiseBuilder::new("B0P21TEST", "CR!P21TEST", "en", "en", "1");
     builder.pacing.min_distance = 0;
     builder.pacing.min_word_gap = 0;
-    builder.generate_from_book(&book);
+    builder.generate_from_book_with_dictionary(&book, &dict);
     let emitted_target_glosses: Vec<usize> = builder
         .glosses
         .values()

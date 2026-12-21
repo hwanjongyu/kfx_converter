@@ -613,6 +613,7 @@ def build_kfx_conv_command(
     output_kfx: str,
     content_type: str = "EBOK",
     word_wise: bool = False,
+    word_wise_dict: Optional[str] = None,
 ) -> List[str]:
     """Build the argument list for invoking kfx-conv without a shell."""
     normalized_type = str(content_type).strip().upper()
@@ -624,7 +625,7 @@ def build_kfx_conv_command(
         raise ValueError(
             "Invalid word_wise value {!r}: expected a bool.".format(word_wise)
         )
-    return [
+    cmd = [
         str(binary_path),
         str(input_epub),
         "-o",
@@ -633,3 +634,8 @@ def build_kfx_conv_command(
         normalized_type,
         "--word-wise={}".format("true" if word_wise else "false"),
     ]
+    if word_wise_dict is not None:
+        cleaned_dict = str(word_wise_dict).strip()
+        if cleaned_dict:
+            cmd.extend(["--word-wise-dict", cleaned_dict])
+    return cmd

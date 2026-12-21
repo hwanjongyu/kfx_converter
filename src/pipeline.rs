@@ -12,44 +12,40 @@ use thiserror::Error;
 
 static LOG_LOCK: Mutex<()> = Mutex::new(());
 
-/// Returns the default persistent conversion log file path.
-pub fn conversion_log_path() -> PathBuf {
+/// Returns the default OS-standard persistent data directory for `kfx-converter`.
+pub(crate) fn default_data_dir() -> PathBuf {
     #[cfg(windows)]
     if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-        return PathBuf::from(local_app_data)
-            .join("kfx-converter")
-            .join("conversion.log");
+        return PathBuf::from(local_app_data).join("kfx-converter");
     }
 
     if let Some(xdg_data) = std::env::var_os("XDG_DATA_HOME") {
-        return PathBuf::from(xdg_data)
-            .join("kfx-converter")
-            .join("conversion.log");
+        return PathBuf::from(xdg_data).join("kfx-converter");
     }
 
     if let Some(home) = std::env::var_os("HOME") {
         return PathBuf::from(home)
             .join(".local")
             .join("share")
-            .join("kfx-converter")
-            .join("conversion.log");
+            .join("kfx-converter");
     }
 
     #[cfg(unix)]
     {
         // SAFETY: libc::geteuid() takes no arguments and is always safe to call.
         let uid = unsafe { libc::geteuid() };
-        std::env::temp_dir()
-            .join(format!("kfx-converter-{}", uid))
-            .join("conversion.log")
+        std::env::temp_dir().join(format!("kfx-converter-{}", uid))
     }
 
     #[cfg(not(unix))]
     {
-        std::env::temp_dir()
-            .join("kfx-converter")
-            .join("conversion.log")
+        std::env::temp_dir().join("kfx-converter")
     }
+}
+
+/// Returns the default persistent conversion log file path.
+pub fn conversion_log_path() -> PathBuf {
+    default_data_dir().join("conversion.log")
 }
 
 #[cfg(unix)]
@@ -379,6 +375,8 @@ pub enum PipelineError {
     Io(#[from] std::io::Error),
     #[error("Sync error: {0}")]
     Sync(#[from] SyncError),
+    #[error("Word Wise dictionary error: {0}")]
+    Dictionary(#[from] crate::enhancements::DictionaryError),
     #[error("Pipeline error: {0}")]
     Other(String),
 }
@@ -388,6 +386,7 @@ pub enum PipelineError {
 pub struct ConversionOptions {
     pub content_type: String,
     pub word_wise: bool,
+    pub word_wise_dict: Option<PathBuf>,
     pub auto_deploy: bool,
     pub device_root: Option<PathBuf>,
 }
@@ -397,6 +396,7 @@ impl Default for ConversionOptions {
         Self {
             content_type: crate::ir::ContentType::default().as_str().to_string(),
             word_wise: true,
+            word_wise_dict: None,
             auto_deploy: true,
             device_root: None,
         }
@@ -567,43 +567,66 @@ impl ConversionPipeline {
                 if let Some(ref cb) = progress {
                     cb(0.75, "Generating Word Wise lemma sidecar database...");
                 }
-                let book_revision = content_id
-                    .chars()
-                    .take(8)
-                    .collect::<String>()
-                    .to_lowercase();
-                let mut ww_builder =
-                    WordWiseBuilder::new(&asin, &container_id, "en", "en", &book_revision);
-                let gloss_count = ww_builder.generate_from_book(&ir);
-                word_wise_glosses = Some(gloss_count);
+                let resolved_dict = match crate::enhancements::LemmaDictionary::resolve(
+                    options.word_wise_dict.as_deref(),
+                    options.device_root.as_deref(),
+                ) {
+                    Ok(dict_opt) => dict_opt,
+                    Err(err) => {
+                        log_pipeline_event(
+                            log_path,
+                            &format!("ERROR Word Wise dictionary resolution failed: {err}"),
+                        );
+                        return Err(PipelineError::Dictionary(err));
+                    }
+                };
 
-                if gloss_count == 0 {
-                    log_pipeline_event(
-                        log_path,
-                        &format!(
-                            "WARN Word Wise enabled but 0 glosses matched (asin={}, lang=\"{}\"); skipping .kll sidecar emission",
-                            asin, ir.metadata.language
-                        ),
-                    );
-                } else {
-                    match ww_builder.to_bytes() {
-                        Ok(bytes) => {
-                            log_pipeline_event(
-                                log_path,
-                                &format!(
-                                    "WORD_WISE generated glosses={} kll_bytes={}",
-                                    gloss_count,
-                                    bytes.len()
-                                ),
-                            );
-                            kll_bytes = Some(bytes);
-                        }
-                        Err(e) => {
-                            let msg = format!("Word Wise KLL serialization failed: {}", e);
-                            log_pipeline_event(log_path, &format!("ERROR {}", msg));
-                            word_wise_error = Some(msg);
+                if let Some(loaded) = resolved_dict.filter(|l| !l.dict.is_empty()) {
+                    let book_revision = content_id
+                        .chars()
+                        .take(8)
+                        .collect::<String>()
+                        .to_lowercase();
+                    let mut ww_builder =
+                        WordWiseBuilder::new(&asin, &container_id, "en", "en", &book_revision);
+                    let gloss_count =
+                        ww_builder.generate_from_book_with_dictionary(&ir, &loaded.dict);
+                    word_wise_glosses = Some(gloss_count);
+
+                    if gloss_count == 0 {
+                        log_pipeline_event(
+                            log_path,
+                            &format!(
+                                "WARN Word Wise enabled but 0 glosses matched (asin={}, lang=\"{}\"); skipping .kll sidecar emission",
+                                asin, ir.metadata.language
+                            ),
+                        );
+                    } else {
+                        match ww_builder.to_bytes() {
+                            Ok(bytes) => {
+                                log_pipeline_event(
+                                    log_path,
+                                    &format!(
+                                        "WORD_WISE generated glosses={} kll_bytes={} source={:?}",
+                                        gloss_count,
+                                        bytes.len(),
+                                        loaded.source
+                                    ),
+                                );
+                                kll_bytes = Some(bytes);
+                            }
+                            Err(e) => {
+                                let msg = format!("Word Wise KLL serialization failed: {}", e);
+                                log_pipeline_event(log_path, &format!("ERROR {}", msg));
+                                word_wise_error = Some(msg);
+                            }
                         }
                     }
+                } else {
+                    let msg = "Word Wise skipped: no dictionary cache found. Connect your Kindle, run 'kfx-conv --import-klld <path/to/kll.en.en.klld>', or pass '--word-wise-dict <path>'.".to_string();
+                    log_pipeline_event(log_path, &format!("WARN {msg}"));
+                    warnings.push(msg);
+                    word_wise_glosses = Some(0);
                 }
             }
         }
@@ -885,9 +908,21 @@ mod tests {
         let log_path = temp_dir.path().join("test.log");
         create_test_epub(&epub_path);
 
+        let dict_path = temp_dir.path().join("synthetic_dict.wwk1");
+        std::fs::write(
+            &dict_path,
+            crate::enhancements::LemmaDictionary::from_entries([
+                ("abstruse", 1, 1001),
+                ("chimerical", 1, 1002),
+            ])
+            .to_wwk1_bytes(),
+        )
+        .unwrap();
+
         let options = ConversionOptions {
             content_type: "EBOK".into(),
             word_wise: true,
+            word_wise_dict: Some(dict_path),
             auto_deploy: false,
             device_root: None,
         };
@@ -985,9 +1020,21 @@ mod tests {
         let kfx_path = temp_dir.path().join("book.kfx");
         create_test_epub(&epub_path);
 
+        let dict_path = temp_dir.path().join("synthetic_dict.wwk1");
+        std::fs::write(
+            &dict_path,
+            crate::enhancements::LemmaDictionary::from_entries([
+                ("abstruse", 1, 1001),
+                ("chimerical", 1, 1002),
+            ])
+            .to_wwk1_bytes(),
+        )
+        .unwrap();
+
         let options = ConversionOptions {
             content_type: "EBOK".into(),
             word_wise: true,
+            word_wise_dict: Some(dict_path),
             auto_deploy: false,
             device_root: None,
         };
@@ -1031,6 +1078,7 @@ mod tests {
                 let no_sync_options = ConversionOptions {
                     content_type: "EBOK".into(),
                     word_wise: false,
+                    word_wise_dict: None,
                     auto_deploy: false,
                     device_root: None,
                 };
@@ -1059,6 +1107,7 @@ mod tests {
                 let unmounted_options = ConversionOptions {
                     content_type: "EBOK".into(),
                     word_wise: false,
+                    word_wise_dict: None,
                     auto_deploy: true,
                     device_root: None,
                 };
@@ -1091,6 +1140,7 @@ mod tests {
                 let sync_options = ConversionOptions {
                     content_type: "EBOK".into(),
                     word_wise: false,
+                    word_wise_dict: None,
                     auto_deploy: true,
                     device_root: None,
                 };
@@ -1183,6 +1233,7 @@ mod tests {
             let options = ConversionOptions {
                 content_type: "EBOK".into(),
                 word_wise,
+                word_wise_dict: None,
                 auto_deploy: false,
                 device_root: None,
             };
@@ -1288,9 +1339,21 @@ mod tests {
         let output_kfx = docs_dir.join("book.kfx");
         let log_path = temp.path().join("single_sdr.log");
 
+        let dict_path = temp.path().join("synthetic_dict.wwk1");
+        std::fs::write(
+            &dict_path,
+            crate::enhancements::LemmaDictionary::from_entries([
+                ("abstruse", 1, 1001),
+                ("chimerical", 1, 1002),
+            ])
+            .to_wwk1_bytes(),
+        )
+        .unwrap();
+
         let options = ConversionOptions {
             content_type: "EBOK".into(),
             word_wise: true,
+            word_wise_dict: Some(dict_path),
             auto_deploy: true,
             device_root: Some(kindle_root.clone()),
         };
@@ -1344,9 +1407,21 @@ mod tests {
         let output_kfx = docs_dir.join("book.kfx");
         let log_path = temp.path().join("skip_sdr_sync_fail.log");
 
+        let dict_path = temp.path().join("synthetic_dict.wwk1");
+        std::fs::write(
+            &dict_path,
+            crate::enhancements::LemmaDictionary::from_entries([
+                ("abstruse", 1, 1001),
+                ("chimerical", 1, 1002),
+            ])
+            .to_wwk1_bytes(),
+        )
+        .unwrap();
+
         let options = ConversionOptions {
             content_type: "EBOK".into(),
             word_wise: true,
+            word_wise_dict: Some(dict_path),
             auto_deploy: true,
             device_root: Some(kindle_root),
         };
@@ -1388,6 +1463,7 @@ mod tests {
         let options = ConversionOptions {
             content_type: "EBOK".into(),
             word_wise: false,
+            word_wise_dict: None,
             auto_deploy: true,
             device_root: None,
         };
@@ -1514,6 +1590,7 @@ mod tests {
         let options = ConversionOptions {
             content_type: "EBOK".into(),
             word_wise: false,
+            word_wise_dict: None,
             auto_deploy: false,
             device_root: None,
         };
@@ -1616,6 +1693,7 @@ mod tests {
         let options = ConversionOptions {
             content_type: "EBOK".into(),
             word_wise: true,
+            word_wise_dict: None,
             auto_deploy: false,
             device_root: None,
         };
@@ -1719,6 +1797,7 @@ mod tests {
         let options = ConversionOptions {
             content_type: "EBOK".into(),
             word_wise: false,
+            word_wise_dict: None,
             auto_deploy: false,
             device_root: None,
         };

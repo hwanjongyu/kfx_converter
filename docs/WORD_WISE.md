@@ -261,27 +261,31 @@ KPPMainApp: [WordWisePlugin:ERROR] Database /mnt/us/system/kll/kll.EN-CA.en.klld
 
 ## 8. The `kfx-converter` Implementation Architecture
 
-`kfx-converter` incorporates a complete, zero-dependency native Word Wise engine written in pure Rust:
+`kfx-converter` incorporates a complete, 100% clean-room native Word Wise engine written in pure Rust — **zero** proprietary dictionary blobs or hardcoded Kindle `sense_id` tables are bundled in the repository or compiled binaries:
 
 ```mermaid
 flowchart LR
+    KLLD["User Kindle kll.en.en.klld<br/><i>(read-only, id/lemma/corpus_count only)</i>"] --> EXT[klld_extractor.rs]
+    EXT -->|atomic 0o600 WWK1| CACHE["&lt;data_dir&gt;/wordwise_dict.wwk1"]
+    CACHE --> LEMMA_DICT[LemmaDictionary]
     BOOK_IR[BookIR Document] --> WW_BUILDER[WordWiseBuilder]
-    EMBEDDED_DICT[wordwise_dict.bin<br/><i>52,000+ Ground Truth Lemmas</i>] --> LEMMA_DICT[LemmaDictionary]
     LEMMA_DICT -->|Lookup + Stemming| WW_BUILDER
     PACING[WordWisePacingConfig] -->|Distance & Density Guards| WW_BUILDER
     WW_BUILDER --> KLL_DB[(LanguageLayer.en.ASIN.kll)]
 ```
 
-### 8.1 52,000+ Ground Truth Vocabulary (`wordwise_dict.bin`)
-Rather than relying on small heuristic word lists, `kfx-converter` bundles **52,000+ verified Amazon ground truth lemmas and inflections** extracted directly from Kindle system master dictionaries (`kll.en.en.klld`).
-- **Embedded Size**: Stored in a compact, binary-packed format (`WWK1`) occupying only **283.8 KB**.
-- **Zero Heap Allocations**: At initialization, static string slices reference read-only memory directly via `OnceLock`.
+### 8.1 Clean-Room `.klld` Extraction & Local `WWK1` Cache
+Users supply their own dictionary metadata directly from their owned Kindle device (`system/kll/kll.en.en.klld`) via `kfx-conv --import-klld <path>`, `--word-wise-dict <path>`, `KFX_WORDWISE_DICT`, or automatic read-only extraction when a Kindle is mounted:
+- **Strict Column Allowlist**: `klld_extractor.rs` opens `.klld` with `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`, inspects table schemas via `PRAGMA table_info`, and reads **only** `lemmas(id, lemma)` and `senses(id, term_lemma_id, corpus_count, sense_number)` (plus optional `difficulty`). Prose columns (`short_def`, `full_def`, `example_sentence`) are **never** queried or stored.
+- **Difficulty Heuristic**: If no explicit `difficulty` column (`1..=5`) exists, `corpus_count` maps cleanly to tiers (`<=20 -> 1`, `21..=80 -> 2`, `81..=250 -> 3`, `251..=800 -> 4`, `>800 -> 5`), preserving Kindle slider polarity (`1` = hardest / fewest hints, `5` = easiest / most hints).
+- **Atomic Symlink-Safe Cache**: Stored in `<data_dir>/wordwise_dict.wwk1` (matching `conversion_log_path()`'s OS-standard directory: `LOCALAPPDATA` / `XDG_DATA_HOME` / `HOME/.local/share`) via `src/storage.rs` (`O_NOFOLLOW`, `0o600` on Unix, `renameat`).
+- **Deterministic Format**: `WWK1` stores entries sorted lexicographically by lemma bytes with strict header, count, UTF-8, difficulty (`1..=5`), and trailing-byte validation (`MAX_DICTIONARY_FILE_BYTES = 64 MiB`).
 
 ### 8.2 Context-Aware Morphological Stemming Engine
 The `LemmaDictionary::lookup_with_context()` routine (with `lookup()` delegating at `at_sentence_start = true`) normalizes tokens and applies guarded English suffix stemming:
-- **Case-Sensitive Acronym Gate (`CASE_SENSITIVE_ACRONYMS`)**: Ambiguous short acronyms present in `wordwise_dict.bin` (e.g., `led`, `apr`, `atm`, `abc`) are gated in both direct lookup and `probe_stem` so lowercase/Title-Case singulars and plurals (`led`, `leds`, `Leds`, `urls`) never match, while all-uppercase singulars (`LED`, `LED's`) and plural acronyms (`LEDs`, `APIs`, `URLs`, `CPUs`) resolve cleanly even mid-sentence.
+- **Case-Sensitive Acronym Gate (`CASE_SENSITIVE_ACRONYMS`)**: Ambiguous short acronyms (e.g., `led`, `apr`, `atm`, `abc`) are gated in both direct lookup and `probe_stem` so lowercase/Title-Case singulars and plurals (`led`, `leds`, `Leds`, `urls`) never match, while all-uppercase singulars (`LED`, `LED's`) and plural acronyms (`LEDs`, `APIs`, `URLs`, `CPUs`) resolve cleanly even mid-sentence.
 - **Mid-Sentence Proper Noun & Abbreviation Guard**: Title-Case tokens appearing mid-sentence (`!at_sentence_start`) are suppressed (e.g., character names like `Grace`, `Victor`, `Frank`, `Cliff`, `Wade`). `scan_text_for_glosses()` also suppresses `at_sentence_start = true` after honorific/title abbreviations (`Mr.`, `Mrs.`, `Ms.`, `Dr.`, `St.`, `Prof.`, etc.) and single uppercase initials (`A.`, `J. R. R.`).
-- **Common Lemma Stop-Bases (`COMMON_ENGLISH_LEMMAS` & `StemOutcome`)**: High-frequency A1/A2 base words absent from `wordwise_dict.bin` (e.g., `marry`, `pay`, `phone`, `cross`, `set`, `point`, `put`, `final`, `supply`, `tell`, `discuss`, `improve`, `rent`, `aid`) immediately short-circuit stemming via `StemOutcome::CommonStop` so inflected forms never fall through to rare homographs (`marri`, `paye`, `phon`, `crosse`, `sett`, `pointe`, `putt`, `finale`, `sup`, `tel`, `discus`, `improv`, `rente`, `aide`). `VOCAB_MAP` entries are always checked before `COMMON_ENGLISH_LEMMAS` and are never masked.
+- **Common Lemma Stop-Bases (`COMMON_ENGLISH_LEMMAS` & `StemOutcome`)**: High-frequency A1/A2 base words absent from user-supplied dictionaries (e.g., `marry`, `pay`, `phone`, `cross`, `set`, `point`, `put`, `final`, `supply`, `tell`, `discuss`, `improve`, `rent`, `aid`) immediately short-circuit stemming via `StemOutcome::CommonStop` so inflected forms never fall through to rare homographs (`marri`, `paye`, `phon`, `crosse`, `sett`, `pointe`, `putt`, `finale`, `sup`, `tel`, `discus`, `improv`, `rente`, `aide`). Direct dictionary entries are always checked before `COMMON_ENGLISH_LEMMAS` and are never masked.
 - **Suffix-Specific Orthography Rules**:
   - Plurals / 3rd-person verbs (`-ies` $\rightarrow$ `-y`; sibilant/`-o` `-es` probes bare stem first and falls through on `Miss` to `+e` for `-ze`/`-che`/`-she`/`-sse`/`-xe`/`-oe` lemmas like `galvanizes`/`seizes`; non-sibilant `-es` probes `+e` first and falls back to bare stem when `stem.ends_with('s')` for `hiatuses` $\rightarrow$ `hiatus`; bare `-s` requires `!clean.ends_with("ss")` so `discuss` never strips to `discus`).
   - Past tense & participles (`-ied` $\rightarrow$ `-y`; `-ying` $\rightarrow$ `-ie`; `-cked`/`-cking` $\rightarrow$ `-c` after probing `-ck`; Step 4(c) doubled-consonant handling checks `COMMON_ENGLISH_LEMMAS`/`ENGLISH_STOPWORDS` and natural double-letter `-ll`/`-ss`/`-ff`/`-zz` lemmas in `VOCAB_MAP` (`culled` $\rightarrow$ `cull`, `polled` $\rightarrow$ `poll`) *before* undoubling CVC-doubled verbs (`compelled` $\rightarrow$ `compel`, `charring` $\rightarrow$ `char`); Step 4(d) checks 3+-letter common/stopword bases in the non-CVC branch before `+e`, enforces CVC bare-stem vs `+e` ordering, and applies a strict 3-letter ASCII `VCC` guard (`erred` $\rightarrow$ `err`, `ebbed` $\rightarrow$ `ebb`) while blocking `wwwed`/`cnned`/`booing`/`seeing`).
@@ -315,14 +319,16 @@ To support all 5 Kindle slider notches while keeping e-ink pages clean and legib
 
 ## 10. Morphological Invariants & Regression Guardrails
 
-To ensure Word Wise selection precision never silently regresses across future dictionary or packager changes, all modifications to [`src/enhancements/dictionary.rs`](../src/enhancements/dictionary.rs), [`src/enhancements/word_wise.rs`](../src/enhancements/word_wise.rs), or `wordwise_dict.bin` must uphold the invariants below and pass the permanent quality suite in [`tests/word_wise_quality_tests.rs`](../tests/word_wise_quality_tests.rs) (also enforced by [`.agents/rules/word-wise-guardrails.md`](../.agents/rules/word-wise-guardrails.md)):
+To ensure Word Wise selection precision never silently regresses across future dictionary or packager changes, all modifications to [`src/enhancements/dictionary.rs`](../src/enhancements/dictionary.rs), [`src/enhancements/klld_extractor.rs`](../src/enhancements/klld_extractor.rs), or [`src/enhancements/word_wise.rs`](../src/enhancements/word_wise.rs) must uphold the invariants below and pass the permanent quality suite in [`tests/word_wise_quality_tests.rs`](../tests/word_wise_quality_tests.rs) (also enforced by [`.agents/rules/word-wise-guardrails.md`](../.agents/rules/word-wise-guardrails.md)):
 
-1. **Direct `VOCAB_MAP` Precedence:** Direct dictionary matches always beat `COMMON_ENGLISH_LEMMAS`, preventing accidental masking of calibrated words (e.g., `abstruse`, `ameliorate`, `compel`, `hop`, `rope`, `pole`, `sack`).
-2. **Never Undouble Before Stopping or Checking Natural Double-Consonant Lemmas:** In `-ed`/`-ing` stemming (Step 4(c)), `COMMON_ENGLISH_LEMMAS` / `ENGLISH_STOPWORDS` and natural double-letter lemmas (`-ll`, `-ss`, `-ff`, `-zz`) in `VOCAB_MAP` must run *before* stripping a doubled trailing consonant (`telling` stops on `tell`, `culled` $\rightarrow$ `cull`, while `compelled` $\rightarrow$ `compel` and `charring` $\rightarrow$ `char` still undouble).
+1. **Direct Dictionary Precedence:** Direct dictionary matches always beat `COMMON_ENGLISH_LEMMAS`, preventing accidental masking of loaded entries (e.g., `abstruse`, `ameliorate`, `compel`, `hop`, `rope`, `pole`, `sack`).
+2. **Never Undouble Before Stopping or Checking Natural Double-Consonant Lemmas:** In `-ed`/`-ing` stemming (Step 4(c)), `COMMON_ENGLISH_LEMMAS` / `ENGLISH_STOPWORDS` and natural double-letter lemmas (`-ll`, `-ss`, `-ff`, `-zz`) in the loaded dictionary must run *before* stripping a doubled trailing consonant (`telling` stops on `tell`, `culled` $\rightarrow$ `cull`, while `compelled` $\rightarrow$ `compel` and `charring` $\rightarrow$ `char` still undouble).
 3. **No Bare-`-s` Stripping on `-ss` Words:** Words ending in `-ss` (e.g., `discuss`) never strip a single trailing `'s'` to match unrelated words (`discus`).
 4. **Stop on 3+-Letter Common Bases Before Trying `+e` in Non-CVC Stems:** In Step 4(d)'s `else` branch, 3+-letter `COMMON_ENGLISH_LEMMAS` / `ENGLISH_STOPWORDS` stems (`aid` in `aided`, `ask` in `asking`) must short-circuit before probing `{stem}e` (`aide`).
 5. **Dual Acronym Gate & Title-Case Exemption:** `CASE_SENSITIVE_ACRONYMS` must be enforced in both direct lookup and `probe_stem` (blocking lowercase `led`, `leds`, `urls`), while uppercase singulars/plurals (`LED`, `LEDs`, `URLs`) remain eligible mid-sentence.
-6. **Exact `sense_id` & Golden Blacklist Guardrails:**
+6. **Clean-Room Synthetic Quality Tests & Optional Real-Dictionary Parity:**
+   - All committed tests use synthetic sequential `sense_id`s (zero proprietary blobs or real Kindle IDs in source/tests).
+   - Set `KFX_WORDWISE_DICT=/path/to/kll.en.en.klld` locally to additionally run the optional real-dictionary parity test.
    - Run the dedicated quality suite before committing any Word Wise change:
      ```bash
      cargo test --test word_wise_quality_tests

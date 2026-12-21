@@ -219,6 +219,12 @@ class KfxConverterOutput(OutputFormatPlugin):
             help="Generate Word Wise LanguageLayer (.kll) sidecar inside <output>.sdr/ for English books.",
         ),
         OptionRecommendation(
+            name="kfx_word_wise_dict",
+            recommended_value=config.prefs["word_wise_dict"],
+            level=OptionRecommendation.LOW,
+            help="Optional explicit path to a Word Wise WWK1 cache (.wwk1) or Kindle .klld database.",
+        ),
+        OptionRecommendation(
             name="kfx_conv_path",
             recommended_value=config.prefs["kfx_conv_path"],
             level=OptionRecommendation.LOW,
@@ -246,6 +252,9 @@ class KfxConverterOutput(OutputFormatPlugin):
             _resolve_option(opts, "kfx_content_type", "content_type")
         ).strip().upper()
         word_wise = bool(_resolve_option(opts, "kfx_word_wise", "word_wise"))
+        word_wise_dict = str(
+            _resolve_option(opts, "kfx_word_wise_dict", "word_wise_dict") or ""
+        ).strip()
         explicit_path = str(_resolve_option(opts, "kfx_conv_path", "kfx_conv_path") or "")
         auto_download = bool(_resolve_option(opts, "kfx_auto_download", "auto_download"))
 
@@ -287,6 +296,7 @@ class KfxConverterOutput(OutputFormatPlugin):
                     output_kfx=temp_kfx,
                     content_type=content_type,
                     word_wise=word_wise,
+                    word_wise_dict=word_wise_dict or None,
                 )
             except ValueError as exc:
                 raise ConversionError(str(exc)) from exc
@@ -303,6 +313,8 @@ class KfxConverterOutput(OutputFormatPlugin):
                     cmd,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     check=False,
                     timeout=_SUBPROCESS_TIMEOUT_SECONDS,
                 )

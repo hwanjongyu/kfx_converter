@@ -31,9 +31,97 @@ fn collect_sqlite_glosses(builder: &WordWiseBuilder) -> Vec<(usize, Option<usize
     rows.collect::<Result<Vec<_>, _>>().expect("collect rows")
 }
 
+fn synthetic_quality_dict() -> LemmaDictionary {
+    let mut entries: Vec<(String, u8, u32)> = vec![
+        // True lemmas exercised by whitelist & book-level precision test
+        ("abstruse", 1, 1001),
+        ("elucidate", 1, 1002),
+        ("cull", 3, 1003),
+        ("poll", 3, 1004),
+        ("install", 3, 1005),
+        ("canvass", 3, 1006),
+        ("loll", 3, 1007),
+        ("pall", 3, 1008),
+        ("char", 3, 1009),
+        ("jar", 3, 1010),
+        ("compel", 3, 1011),
+        ("hop", 5, 1012),
+        ("galvanize", 3, 1013),
+        ("scrutinize", 3, 1014),
+        ("utilize", 3, 1015),
+        ("seize", 3, 1016),
+        ("avalanche", 3, 1017),
+        ("cache", 3, 1018),
+        ("canoe", 3, 1019),
+        ("hiatus", 3, 1020),
+        ("nexus", 3, 1021),
+        ("caucus", 3, 1022),
+        ("bias", 3, 1023),
+        ("alias", 3, 1024),
+        ("pole", 5, 1025),
+        ("envy", 3, 1026),
+        ("pity", 3, 1027),
+        ("stealthy", 3, 1028),
+        ("frolic", 3, 1029),
+        ("lofty", 3, 1030),
+        ("err", 4, 1031),
+        ("ebb", 5, 1032),
+        ("cookie", 5, 1033),
+        ("reverie", 2, 1034),
+        ("overlie", 2, 1035),
+        ("collie", 5, 1036),
+        ("finesse", 3, 1037),
+        ("grave", 4, 1038),
+        ("sage", 3, 1039),
+        ("grace", 5, 1040),
+        ("cliff", 5, 1041),
+        ("foster", 4, 1042),
+        ("ides", 4, 1043),
+        // Homograph traps that must NEVER be hit from blacklisted/common-lemma forms
+        ("tel", 2, 2001),
+        ("discus", 2, 2002),
+        ("marri", 2, 2003),
+        ("paye", 2, 2004),
+        ("phon", 2, 2005),
+        ("crosse", 2, 2006),
+        ("sett", 2, 2007),
+        ("pointe", 2, 2008),
+        ("putt", 2, 2009),
+        ("finale", 2, 2010),
+        ("sup", 2, 2011),
+        ("improv", 2, 2012),
+        ("rente", 2, 2013),
+        ("aide", 2, 2014),
+        ("pol", 2, 2015),
+        ("cul", 2, 2016),
+        ("cnn", 2, 2017),
+        ("www", 2, 2018),
+        ("boo", 2, 2019),
+    ]
+    .into_iter()
+    .map(|(w, d, s)| (w.to_string(), d, s))
+    .collect();
+
+    // Add every acronym in CASE_SENSITIVE_ACRONYMS with synthetic sequential IDs
+    for (idx, &acr) in CASE_SENSITIVE_ACRONYMS.iter().enumerate() {
+        entries.push((acr.to_string(), 4, 3000 + idx as u32));
+    }
+
+    // Add truncated stems for every doubled common lemma (-ll/-ss) so property tests verify
+    // undoubling never fires before COMMON_ENGLISH_LEMMAS
+    for (idx, &lemma) in COMMON_ENGLISH_LEMMAS.iter().enumerate() {
+        if lemma.ends_with("ll") || lemma.ends_with("ss") {
+            let truncated = &lemma[..lemma.len() - 1];
+            entries.push((truncated.to_string(), 2, 4000 + idx as u32));
+        }
+    }
+
+    LemmaDictionary::from_entries(entries)
+}
+
 #[test]
 fn test_word_wise_false_positive_golden_blacklist() {
-    let dict = LemmaDictionary::new();
+    let dict = synthetic_quality_dict();
 
     // Doubled-consonant / -ss false positives (e.g., "Telling" -> "tel", "discuss" -> "discus")
     for word in ["telling", "Telling", "discuss", "discussed", "discussing"] {
@@ -139,7 +227,7 @@ fn test_word_wise_false_positive_golden_blacklist() {
 
 #[test]
 fn test_word_wise_true_lemma_identity_whitelist() {
-    let dict = LemmaDictionary::new();
+    let dict = synthetic_quality_dict();
 
     // Must match the exact sense_id of the true base lemma (not a truncated homograph)
     let expected_mappings = [
@@ -218,7 +306,7 @@ fn test_word_wise_true_lemma_identity_whitelist() {
 
 #[test]
 fn test_word_wise_property_invariants_across_tables() {
-    let dict = LemmaDictionary::new();
+    let dict = synthetic_quality_dict();
 
     // 1. Every lowercase/Title-Case acronym in CASE_SENSITIVE_ACRONYMS (and its lowercase plural,
     // except standalone English lemma "ides") must never match.
@@ -261,7 +349,7 @@ fn test_word_wise_property_invariants_across_tables() {
 
 #[test]
 fn test_word_wise_book_level_precision_and_pacing_guardrails() {
-    let dict = LemmaDictionary::new();
+    let dict = synthetic_quality_dict();
 
     let heading_text = "An Abstruse Chapter";
     let trap_para = "He met Mr. Grave, Dr. Sage, and J. R. R. Foster while telling and discussing how they improved and rented the house.";
@@ -318,7 +406,7 @@ fn test_word_wise_book_level_precision_and_pacing_guardrails() {
 
     let mut builder =
         WordWiseBuilder::new("B0QUALITY1", "CR!QUALITY1", "en", "en", "1").with_pacing(pacing);
-    builder.generate_from_book(&book);
+    builder.generate_from_book_with_dictionary(&book, &dict);
 
     let glosses = collect_sqlite_glosses(&builder);
     let p1_offset = 1 + heading_text.encode_utf16().count();

@@ -27,8 +27,8 @@ impl CliContentType {
 #[command(about = "High-performance native EPUB to Amazon KFX converter", long_about = None)]
 struct Args {
     /// Input EPUB or KFX file path
-    #[arg(required = true)]
-    input: PathBuf,
+    #[arg(required_unless_present = "import_klld")]
+    input: Option<PathBuf>,
 
     /// Output destination path
     #[arg(short, long)]
@@ -53,6 +53,22 @@ struct Args {
         action = clap::ArgAction::Set
     )]
     word_wise: bool,
+
+    /// Explicit path to a Word Wise dictionary cache (.wwk1) or Kindle .klld database
+    #[arg(
+        long = "word-wise-dict",
+        value_name = "PATH",
+        conflicts_with_all = ["inspect", "import_klld"]
+    )]
+    word_wise_dict: Option<PathBuf>,
+
+    /// Import lemma index metadata (no definitions) from a Kindle .klld file into the local WWK1 cache
+    #[arg(
+        long = "import-klld",
+        value_name = "PATH",
+        conflicts_with_all = ["inspect", "output", "sync", "word_wise_dict"]
+    )]
+    import_klld: Option<PathBuf>,
 
     /// Kindle content definition environment type (EBOK for books/lockscreen, PDOC for personal documents) [default: EBOK]
     #[arg(
@@ -133,7 +149,10 @@ where
                 continue;
             }
 
-            if matches!(flag_str, "-o" | "--output" | "-c" | "--content-type") {
+            if matches!(
+                flag_str,
+                "-o" | "--output" | "-c" | "--content-type" | "--word-wise-dict" | "--import-klld"
+            ) {
                 skip_next_value = true;
                 out.push(cur.clone());
                 i += 1;
@@ -201,6 +220,26 @@ where
     let mut cmd = Args::command();
     let matches = cmd.try_get_matches_from_mut(normalize_cli_args(args))?;
     let parsed = Args::from_arg_matches(&matches)?;
+    if parsed.import_klld.is_some() {
+        if parsed.input.is_some() {
+            return Err(cmd.error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "the argument '--import-klld' cannot be used with positional '<INPUT>'",
+            ));
+        }
+        if matches.value_source("word_wise") == Some(ValueSource::CommandLine) {
+            return Err(cmd.error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "the argument '--import-klld' cannot be used with '--word-wise'",
+            ));
+        }
+        if matches.value_source("content_type") == Some(ValueSource::CommandLine) {
+            return Err(cmd.error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "the argument '--import-klld' cannot be used with '--content-type'",
+            ));
+        }
+    }
     if parsed.inspect {
         if matches.value_source("word_wise") == Some(ValueSource::CommandLine) {
             return Err(cmd.error(
@@ -225,10 +264,33 @@ fn main() {
     };
 
     println!("=== Rust KFX Converter v{} ===", env!("CARGO_PKG_VERSION"));
-    println!("Target: {:?}", args.input);
+
+    if let Some(klld_path) = &args.import_klld {
+        let cache_path = kfx_converter::enhancements::LemmaDictionary::default_cache_path();
+        match kfx_converter::enhancements::import_klld_to_cache(klld_path, &cache_path) {
+            Ok(count) => {
+                println!(
+                    "-> [SUCCESS] Imported {} lemma entries into {}",
+                    count,
+                    cache_path.display()
+                );
+                return;
+            }
+            Err(e) => {
+                eprintln!("[ERROR] Failed to import .klld dictionary: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+
+    let input = args
+        .input
+        .as_deref()
+        .expect("input is required unless --import-klld is provided");
+    println!("Target: {:?}", input);
 
     if args.inspect {
-        match kfx_converter::KfxContainer::open(&args.input) {
+        match kfx_converter::KfxContainer::open(input) {
             Ok(container) => {
                 println!("Valid KFX Container:");
                 println!("  Version: {}", container.header.version);
@@ -265,12 +327,13 @@ fn main() {
         let options = kfx_converter::ConversionOptions {
             content_type: args.content_type.as_str().to_string(),
             word_wise: args.word_wise,
+            word_wise_dict: args.word_wise_dict,
             auto_deploy: args.sync,
             device_root: None,
         };
 
         match kfx_converter::ConversionPipeline::run(
-            &args.input,
+            input,
             args.output.as_deref(),
             &options,
             Some(|pct: f32, msg: &str| {
@@ -356,7 +419,7 @@ mod tests {
         let args = Args::try_parse_from(normalize_cli_args(["kfx-conv", "-w", "book.epub"]))
             .expect("-w book.epub should parse cleanly");
         assert!(args.word_wise);
-        assert_eq!(args.input, PathBuf::from("book.epub"));
+        assert_eq!(args.input, Some(PathBuf::from("book.epub")));
         assert_eq!(args.content_type, CliContentType::Ebok);
 
         // 2. `--word-wise false book.epub` folds into `--word-wise=false`
@@ -368,14 +431,14 @@ mod tests {
         ]))
         .expect("--word-wise false should parse cleanly");
         assert!(!args_false.word_wise);
-        assert_eq!(args_false.input, PathBuf::from("book.epub"));
+        assert_eq!(args_false.input, Some(PathBuf::from("book.epub")));
 
         // 3. `-w FALSE` case-insensitive folding
         let args_short_false =
             Args::try_parse_from(normalize_cli_args(["kfx-conv", "book.epub", "-w", "FALSE"]))
                 .expect("-w FALSE should parse cleanly");
         assert!(!args_short_false.word_wise);
-        assert_eq!(args_short_false.input, PathBuf::from("book.epub"));
+        assert_eq!(args_short_false.input, Some(PathBuf::from("book.epub")));
 
         // 4. `--word-wise=false` explicit equals form
         let args_eq = Args::try_parse_from(normalize_cli_args([
@@ -471,6 +534,76 @@ mod tests {
             vec!["kfx-conv", "book.kfx", "--inspect", "-c", "PDOC"],
             vec!["kfx-conv", "book.kfx", "--inspect", "-w", "false"],
             vec!["kfx-conv", "book.kfx", "--inspect", "--word-wise"],
+        ] {
+            let err = parse_cli_args(bad.clone()).expect_err("Conflicting flags must fail");
+            assert_eq!(
+                err.exit_code(),
+                2,
+                "Expected Clap conflict exit code 2 for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_cli_word_wise_dict_and_import_klld_flags() {
+        let with_dict =
+            parse_cli_args(["kfx-conv", "book.epub", "--word-wise-dict", "custom.wwk1"])
+                .expect("--word-wise-dict should parse cleanly");
+        assert_eq!(with_dict.word_wise_dict, Some(PathBuf::from("custom.wwk1")));
+        assert_eq!(with_dict.input, Some(PathBuf::from("book.epub")));
+
+        let import_only = parse_cli_args(["kfx-conv", "--import-klld", "kll.en.en.klld"])
+            .expect("--import-klld alone should parse cleanly");
+        assert_eq!(
+            import_only.import_klld,
+            Some(PathBuf::from("kll.en.en.klld"))
+        );
+        assert!(import_only.input.is_none());
+
+        // Value skipping prevents rewriting values like "false" or "-w" after the new flags
+        let norm_dict =
+            normalize_cli_args(["kfx-conv", "--word-wise-dict", "-w", "false", "book.epub"]);
+        assert_eq!(
+            norm_dict,
+            vec![
+                OsString::from("kfx-conv"),
+                OsString::from("--word-wise-dict"),
+                OsString::from("-w"),
+                OsString::from("false"),
+                OsString::from("book.epub"),
+            ]
+        );
+        let norm_klld = normalize_cli_args(["kfx-conv", "--import-klld", "false"]);
+        assert_eq!(
+            norm_klld,
+            vec![
+                OsString::from("kfx-conv"),
+                OsString::from("--import-klld"),
+                OsString::from("false"),
+            ]
+        );
+
+        for bad in [
+            vec!["kfx-conv", "book.epub", "--import-klld", "kll.klld"],
+            vec!["kfx-conv", "--import-klld", "kll.klld", "-o", "out.kfx"],
+            vec!["kfx-conv", "--import-klld", "kll.klld", "--sync"],
+            vec!["kfx-conv", "--import-klld", "kll.klld", "--inspect"],
+            vec![
+                "kfx-conv",
+                "--import-klld",
+                "kll.klld",
+                "--word-wise-dict",
+                "d.wwk1",
+            ],
+            vec!["kfx-conv", "--import-klld", "kll.klld", "--word-wise=false"],
+            vec!["kfx-conv", "--import-klld", "kll.klld", "-c", "PDOC"],
+            vec![
+                "kfx-conv",
+                "book.kfx",
+                "--inspect",
+                "--word-wise-dict",
+                "d.wwk1",
+            ],
         ] {
             let err = parse_cli_args(bad.clone()).expect_err("Conflicting flags must fail");
             assert_eq!(

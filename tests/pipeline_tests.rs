@@ -2,9 +2,47 @@
 
 mod common;
 
+use kfx_converter::enhancements::LemmaDictionary;
 use kfx_converter::{ConversionOptions, ConversionPipeline, KfxContainer, PipelineError};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+fn write_synthetic_pipeline_dict(dir: &Path) -> PathBuf {
+    let dict = LemmaDictionary::from_entries([
+        ("abstruse", 1, 1001),
+        ("elucidate", 1, 1002),
+        ("chimerical", 1, 1003),
+        ("ephemeral", 1, 1004),
+        ("ameliorate", 1, 1005),
+        ("endocrine", 2, 1006),
+        ("compel", 3, 1007),
+        ("scarcely", 3, 1008),
+        ("ruinous", 4, 1009),
+        ("housewife", 5, 1010),
+        ("splendid", 5, 1011),
+        ("serendipity", 1, 1012),
+        ("luminous", 3, 1013),
+        ("idiosyncratic", 2, 1014),
+        ("meticulous", 3, 1015),
+        ("grace", 5, 1016),
+        ("led", 4, 1017),
+        ("apr", 4, 1018),
+        // Homograph traps that must stay blocked
+        ("marri", 2, 2001),
+        ("paye", 2, 2002),
+        ("phon", 2, 2003),
+        ("crosse", 2, 2004),
+        ("sett", 2, 2005),
+        ("pointe", 2, 2006),
+        ("putt", 2, 2007),
+        ("finale", 2, 2008),
+        ("sup", 2, 2009),
+    ]);
+    let path = dir.join("synthetic_wordwise.wwk1");
+    std::fs::write(&path, dict.to_wwk1_bytes()).unwrap();
+    path
+}
 
 #[test]
 fn test_pipeline_end_to_end_with_cover_and_word_wise() {
@@ -24,9 +62,11 @@ fn test_pipeline_end_to_end_with_cover_and_word_wise() {
 
     let last_pct = Arc::new(std::sync::Mutex::new(0.0f32));
     let last_pct_clone = Arc::clone(&last_pct);
+    let dict_path = write_synthetic_pipeline_dict(temp.path());
     let options = ConversionOptions {
         content_type: "EBOK".to_string(),
         word_wise: true,
+        word_wise_dict: Some(dict_path),
         auto_deploy: false,
         device_root: None,
     };
@@ -112,6 +152,7 @@ fn test_pipeline_default_output_path_resolution() {
     let options = ConversionOptions {
         content_type: "EBOK".to_string(),
         word_wise: false,
+        word_wise_dict: None,
         auto_deploy: false,
         device_root: None,
     };
@@ -146,6 +187,7 @@ fn test_pipeline_word_wise_disabled_skips_kll_emission() {
     let options = ConversionOptions {
         content_type: "EBOK".to_string(),
         word_wise: false,
+        word_wise_dict: None,
         auto_deploy: false,
         device_root: None,
     };
@@ -200,6 +242,7 @@ fn test_pipeline_non_english_book_conversion() {
     let options = ConversionOptions {
         content_type: "PDOC".to_string(),
         word_wise: true, // Should gracefully handle non-English by producing 0 glosses
+        word_wise_dict: None,
         auto_deploy: false,
         device_root: None,
     };
@@ -276,9 +319,11 @@ fn test_pipeline_english_book_zero_glosses_logs_warning() {
     );
     let kfx_path = temp.path().join("simple_english.kfx");
 
+    let dict_path = write_synthetic_pipeline_dict(temp.path());
     let options = ConversionOptions {
         content_type: "EBOK".to_string(),
         word_wise: true,
+        word_wise_dict: Some(dict_path),
         auto_deploy: false,
         device_root: None,
     };
@@ -334,6 +379,7 @@ fn test_pipeline_device_subfolder_output_deploys_sdr_once_without_duplicate_copy
     let options = ConversionOptions {
         content_type: "EBOK".to_string(),
         word_wise: true,
+        word_wise_dict: None,
         auto_deploy: true,
         device_root: Some(kindle_root.clone()),
     };
@@ -565,9 +611,11 @@ fn test_pipeline_end_to_end_with_links_lists_and_footnote_popups() {
     }
     std::fs::write(&epub_path, buf.into_inner()).unwrap();
 
+    let dict_path = write_synthetic_pipeline_dict(temp.path());
     let options = ConversionOptions {
         content_type: "EBOK".to_string(),
         word_wise: true,
+        word_wise_dict: Some(dict_path),
         auto_deploy: false,
         device_root: None,
     };
@@ -757,9 +805,11 @@ fn test_pipeline_p1_nov24_end_to_end_assets_collisions_utf16_list_images_and_nav
     }
     std::fs::write(&epub_path, buf.into_inner()).unwrap();
 
+    let dict_path = write_synthetic_pipeline_dict(temp.path());
     let options = ConversionOptions {
         content_type: "EBOK".to_string(),
         word_wise: true,
+        word_wise_dict: Some(dict_path),
         auto_deploy: false,
         device_root: None,
     };
@@ -1029,6 +1079,7 @@ fn test_pipeline_content_type_typed_builder_and_lossy_sanitization() {
     let evil_opts = ConversionOptions {
         content_type: "../../evil".to_string(),
         word_wise: false,
+        word_wise_dict: None,
         auto_deploy: false,
         device_root: None,
     };
@@ -1172,9 +1223,11 @@ a.broken_cls:link { color: #AA2211; }
     }
     std::fs::write(&epub_path, zip_buf.into_inner()).unwrap();
 
+    let dict_path = write_synthetic_pipeline_dict(temp.path());
     let options = ConversionOptions {
         content_type: "EBOK".to_string(),
         word_wise: true,
+        word_wise_dict: Some(dict_path.clone()),
         auto_deploy: false,
         device_root: None,
     };
@@ -1363,7 +1416,8 @@ a.broken_cls:link { color: #AA2211; }
     let mut book = EpubReader::read_from_file(&epub_path).expect("Read Stage 3 EPUB");
     book.normalize();
     let mut ww = WordWiseBuilder::new("B0STAGE3E2", "CR!STAGE3", "en", "en", "1");
-    ww.generate_from_book(&book);
+    let synth_dict = LemmaDictionary::load_from_file(&dict_path).unwrap();
+    ww.generate_from_book_with_dictionary(&book, &synth_dict);
     let mut mem_conn = rusqlite::Connection::open_in_memory().unwrap();
     ww.populate_connection(&mut mem_conn).unwrap();
     let expected_starts: Vec<i64> = {
@@ -1426,9 +1480,11 @@ fn test_pipeline_word_wise_five_tiers_sqlite_and_precision_guards() {
     );
     let kfx_path = temp.path().join("ww_five_tiers.kfx");
     let log_path = temp.path().join("ww_five_tiers.log");
+    let dict_path = write_synthetic_pipeline_dict(temp.path());
     let options = ConversionOptions {
         content_type: "EBOK".to_string(),
         word_wise: true,
+        word_wise_dict: Some(dict_path),
         auto_deploy: false,
         device_root: None,
     };
@@ -1498,7 +1554,7 @@ fn test_pipeline_word_wise_five_tiers_sqlite_and_precision_guards() {
     );
 
     let sense_ids: Vec<i64> = rows.iter().map(|&(_, _, sid)| sid).collect();
-    for expected_sid in [8435, 36391, 79933, 1286, 55533, 69462, 7958, 54385] {
+    for expected_sid in [1001, 1002, 1006, 1007, 1008, 1009, 1010, 1011] {
         assert!(
             sense_ids.contains(&expected_sid),
             "Expected sense_id {expected_sid} in generated .kll; got {:?}",
@@ -1508,11 +1564,87 @@ fn test_pipeline_word_wise_five_tiers_sqlite_and_precision_guards() {
 
     // The final paragraph contains only precision-guard traps (mid-sentence "Grace", lowercase "led"/"apr",
     // and common-lemma inflections like "married", "paying", "phones", "crossed", "setting", "pointed",
-    // "putting", "finally", "supply") and must emit zero glosses after "splendid" (54385).
+    // "putting", "finally", "supply") and must emit zero glosses after "splendid" (1011).
     assert_eq!(
         rows.last().map(|&(_, _, sid)| sid),
-        Some(54385),
+        Some(1011),
         "Precision-guard trap paragraph must produce zero glosses: {:?}",
         rows
+    );
+}
+
+#[test]
+fn test_pipeline_invalid_explicit_word_wise_dict_fails_fast() {
+    let temp = common::temp_dir();
+    let epub_path =
+        common::create_minimal_epub(temp.path(), "bad_dict.epub", "Bad Dict Book", "en", false);
+    let kfx_path = temp.path().join("bad_dict.kfx");
+    let log_path = temp.path().join("bad_dict.log");
+    let options = ConversionOptions {
+        content_type: "EBOK".to_string(),
+        word_wise: true,
+        word_wise_dict: Some(temp.path().join("does_not_exist.wwk1")),
+        auto_deploy: false,
+        device_root: None,
+    };
+
+    let err = ConversionPipeline::run_with_log_path(
+        &epub_path,
+        Some(&kfx_path),
+        &options,
+        Some(&log_path),
+        None::<fn(f32, &str)>,
+    )
+    .expect_err("Invalid explicit --word-wise-dict must fail fast");
+    assert!(
+        matches!(err, PipelineError::Dictionary(_)),
+        "Expected PipelineError::Dictionary, got {err:?}"
+    );
+}
+
+#[test]
+fn test_pipeline_missing_dictionary_warns_cleanly_and_produces_kfx() {
+    let temp = common::temp_dir();
+    let epub_path =
+        common::create_minimal_epub(temp.path(), "no_dict.epub", "No Dict Book", "en", false);
+    let kfx_path = temp.path().join("no_dict.kfx");
+    let log_path = temp.path().join("no_dict.log");
+
+    // Empty mock Kindle root with no system/kll/kll.en.en.klld
+    let empty_kindle = temp.path().join("empty_kindle");
+    std::fs::create_dir_all(&empty_kindle).unwrap();
+
+    // Use a synthetic empty WWK1 file to deterministically verify graceful skip when no entries exist
+    // (avoiding host ~/.local/share or attached USB device interference).
+    let empty_wwk1 = temp.path().join("empty.wwk1");
+    std::fs::write(&empty_wwk1, LemmaDictionary::empty().to_wwk1_bytes()).unwrap();
+
+    let options = ConversionOptions {
+        content_type: "EBOK".to_string(),
+        word_wise: true,
+        word_wise_dict: Some(empty_wwk1),
+        auto_deploy: false,
+        device_root: Some(empty_kindle),
+    };
+
+    let report = ConversionPipeline::run_with_log_path(
+        &epub_path,
+        Some(&kfx_path),
+        &options,
+        Some(&log_path),
+        None::<fn(f32, &str)>,
+    )
+    .expect("Conversion must succeed cleanly when dictionary is missing/empty");
+
+    assert!(kfx_path.is_file());
+    assert_eq!(report.word_wise_glosses, Some(0));
+    assert!(!report.word_wise_kll_emitted);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("--import-klld") && w.contains("--word-wise-dict")),
+        "Expected actionable Word Wise remediation warning, got {:?}",
+        report.warnings
     );
 }

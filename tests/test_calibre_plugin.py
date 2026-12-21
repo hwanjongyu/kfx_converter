@@ -461,6 +461,37 @@ class TestBinaryManager(unittest.TestCase):
             cmd,
             ["/usr/bin/kfx-conv", "in.epub", "-o", "out.kfx", "-c", "PDOC", "--word-wise=true"],
         )
+        cmd_dict = bm.build_kfx_conv_command(
+            "/usr/bin/kfx-conv",
+            "in.epub",
+            "out.kfx",
+            content_type="EBOK",
+            word_wise=True,
+            word_wise_dict="  /tmp/wordwise_dict.wwk1  ",
+        )
+        self.assertEqual(
+            cmd_dict,
+            [
+                "/usr/bin/kfx-conv",
+                "in.epub",
+                "-o",
+                "out.kfx",
+                "-c",
+                "EBOK",
+                "--word-wise=true",
+                "--word-wise-dict",
+                "/tmp/wordwise_dict.wwk1",
+            ],
+        )
+        cmd_blank_dict = bm.build_kfx_conv_command(
+            "/usr/bin/kfx-conv",
+            "in.epub",
+            "out.kfx",
+            content_type="EBOK",
+            word_wise=True,
+            word_wise_dict="   ",
+        )
+        self.assertNotIn("--word-wise-dict", cmd_blank_dict)
         cmd_off = bm.build_kfx_conv_command(
             "/usr/bin/kfx-conv", "in.epub", "out.kfx", content_type="EBOK", word_wise=False
         )
@@ -597,13 +628,24 @@ print("Converted successfully")
         caller_opts = types.SimpleNamespace(
             kfx_content_type="PDOC",
             kfx_word_wise=True,
+            kfx_word_wise_dict="/tmp/custom.wwk1",
             kfx_conv_path=str(fake_bin),
             kfx_auto_download=False,
         )
         log = _RecordingLog()
         plugin = plugin_pkg.KfxConverterOutput()
 
-        with mock.patch.object(plugin_pkg, "plugin_for_output_format", return_value=fake_epub):
+        real_run = subprocess.run
+        recorded_kwargs: list[dict] = []
+
+        def _spy_run(*args, **kwargs):
+            recorded_kwargs.append(dict(kwargs))
+            return real_run(*args, **kwargs)
+
+        with (
+            mock.patch.object(plugin_pkg, "plugin_for_output_format", return_value=fake_epub),
+            mock.patch.object(plugin_pkg.subprocess, "run", side_effect=_spy_run),
+        ):
             plugin.convert(object(), str(dest_kfx), object(), caller_opts, log)
 
         # Caller opts must NOT have been mutated with EPUBOutput defaults
@@ -611,11 +653,20 @@ print("Converted successfully")
         self.assertEqual(seen_opts["epub_version"], "3")
         self.assertIs(seen_opts["dont_split_on_page_breaks"], False)
 
+        # UTF-8 safe decoding enabled on subprocess.run
+        self.assertEqual(recorded_kwargs[0].get("encoding"), "utf-8")
+        self.assertEqual(recorded_kwargs[0].get("errors"), "replace")
+
         # CLI args passed to fake kfx-conv
         recorded = json.loads(args_log.read_text(encoding="utf-8"))
         self.assertIn("-c", recorded)
         self.assertEqual(recorded[recorded.index("-c") + 1], "PDOC")
         self.assertIn("--word-wise=true", recorded)
+        self.assertIn("--word-wise-dict", recorded)
+        self.assertEqual(
+            recorded[recorded.index("--word-wise-dict") + 1],
+            "/tmp/custom.wwk1",
+        )
 
         # KFX written and .sdr merged non-destructively without symlink
         self.assertTrue(dest_kfx.read_bytes().startswith(b"CONT"))

@@ -817,6 +817,7 @@ pub(crate) fn build_conversion_options(
     kfx_converter::ConversionOptions {
         content_type: settings.content_type.clone(),
         word_wise: settings.word_wise,
+        word_wise_dict: None,
         auto_deploy: should_deploy,
         device_root,
     }

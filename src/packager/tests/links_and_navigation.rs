@@ -1812,7 +1812,12 @@ fn test_packager_list_multiblock_word_wise_pid_parity_and_anchor_payloads() {
                 window_size: 800,
                 ..crate::enhancements::WordWisePacingConfig::default()
             });
-    let gloss_count = ww.generate_from_book(&book);
+    let dict = crate::enhancements::LemmaDictionary::from_entries([
+        ("abstruse", 1, 1001),
+        ("ameliorate", 1, 1002),
+        ("jaundiced", 1, 1003),
+    ]);
+    let gloss_count = ww.generate_from_book_with_dictionary(&book, &dict);
     assert_eq!(gloss_count, 3);
     let mut conn = rusqlite::Connection::open_in_memory().unwrap();
     ww.populate_connection(&mut conn).unwrap();
@@ -1932,7 +1937,12 @@ fn test_packager_footnote_targets_backlinks_and_unshifted_real_pids() {
                 window_size: 800,
                 ..crate::enhancements::WordWisePacingConfig::default()
             });
-    ww.generate_from_book(&orphan_book);
+    let dict = crate::enhancements::LemmaDictionary::from_entries([
+        ("abstruse", 1, 1001),
+        ("ameliorate", 1, 1002),
+        ("jaundiced", 1, 1003),
+    ]);
+    ww.generate_from_book_with_dictionary(&orphan_book, &dict);
     let mut conn = rusqlite::Connection::open_in_memory().unwrap();
     ww.populate_connection(&mut conn).unwrap();
     let mut stmt = conn
@@ -2817,7 +2827,12 @@ fn test_stage3a_table_links_spans_utf16_anchors_yj_note_and_word_wise_parity() {
                 window_size: 800,
                 ..crate::enhancements::WordWisePacingConfig::default()
             });
-    let gloss_count = ww.generate_from_book(&book);
+    let dict = crate::enhancements::LemmaDictionary::from_entries([
+        ("abstruse", 1, 1001),
+        ("ameliorate", 1, 1002),
+        ("jaundiced", 1, 1003),
+    ]);
+    let gloss_count = ww.generate_from_book_with_dictionary(&book, &dict);
     assert_eq!(gloss_count, 3);
     let mut conn = rusqlite::Connection::open_in_memory().unwrap();
     ww.populate_connection(&mut conn).unwrap();
@@ -3290,7 +3305,12 @@ fn test_stage3b_image_links_resolved_list_fallback_orphan_footnote_and_broken() 
                 window_size: 800,
                 ..crate::enhancements::WordWisePacingConfig::default()
             });
-    let gloss_count = ww.generate_from_book(&book);
+    let dict = crate::enhancements::LemmaDictionary::from_entries([
+        ("abstruse", 1, 1001),
+        ("ameliorate", 1, 1002),
+        ("jaundiced", 1, 1003),
+    ]);
+    let gloss_count = ww.generate_from_book_with_dictionary(&book, &dict);
     assert_eq!(gloss_count, 1);
     let mut conn = rusqlite::Connection::open_in_memory().unwrap();
     ww.populate_connection(&mut conn).unwrap();

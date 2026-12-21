@@ -34,7 +34,7 @@ The major catch, however, is that producing valid KFX files typically relies on 
 - **EPUB-to-KFX Links, Anchors & Footnote Popups**: Full two-pass internal cross-chapter/fragment hyperlink resolution and allowlisted external URIs (`http://`, `https://`, `mailto:`) emitted as `$266 anchor` entities, `$179 link_to` + `style_link` (SID `890`) across both prose and `Block::List` rich link spans, and `$617 yj.note` pop-up footnotes in `$597 auxiliary_data`.
 - **Kindle OS Crash Mitigation (Section Fragmentation)**: Preserves native EPUB chapter boundaries while splitting oversized sections exceeding `1,000,000` characters or `10,000` blocks (`DEFAULT_MAX_SECTION_CHARS` / `DEFAULT_MAX_SECTION_BLOCKS` in `src/ir.rs`), plus author CSS forced page breaks (`page_break_before` / `page_break_after`), with TOC, Page-List, and internal link remapping to guard against Kindle's 240MB `pmond` memory ceiling.
 - **Reading Enhancements**:
-  - **Word Wise Sidecars (`.kll`)**: Enabled by default (`-w true`); automatically builds Amazon LanguageLayer SQLite databases with an expanded 52,000+ Kindle master lemma dictionary (or disables cleanly via `--word-wise false`).
+  - **Word Wise Sidecars (`.kll`)**: Enabled by default (`-w true`); clean-room bring-your-own dictionary design that extracts lemma index metadata (zero definitions or examples) read-only from your own Kindle's `kll.en.en.klld` via `--import-klld`, auto-extraction on connected devices, `KFX_WORDWISE_DICT`, or `--word-wise-dict` (disable cleanly via `--word-wise false`).
   - **Cover Thumbnails**: Generates baseline JPEG thumbnails matching Kindle display requirements (`EBOK` or `PDOC` via `-c/--content-type`).
 - **Universal Kindle Synchronization**: Automated device detection and sideloading supporting all Kindle generations (Paperwhite, Oasis, Voyage, Basic, Scribe, Colorsoft) across USB Mass Storage (UMS), Linux GVFS MTP (`/run/user/$UID/gvfs/mtp:*`), Windows/macOS volumes, and headless sysfs probing with `KINDLE_ROOT` overrides.
 - **Automated Multi-Platform CI/CD**: GitHub Actions pipelines testing **Linux, macOS, and Windows** runners with zero-warning lint gates (`-D warnings`) and test-gated releases.
@@ -150,10 +150,10 @@ kfx_converter/
 │   ├── enhancements/
 │   │   ├── mod.rs
 │   │   ├── cover.rs                     # Baseline JPEG thumbnail & content image optimizer
-│   │   ├── dictionary.rs                # Built-in Kindle master lemma database
+│   │   ├── dictionary.rs                # Clean-room dynamic WWK1 dictionary & stemming engine
+│   │   ├── klld_extractor.rs            # Read-only .klld lemma index extractor (no definitions)
 │   │   ├── sdr.rs                       # Unified .sdr sidecar deployment
-│   │   ├── word_wise.rs                 # Kindle SQLite Word Wise sidecar generator
-│   │   └── wordwise_dict.bin            # Embedded master Word Wise vocabulary blob
+│   │   └── word_wise.rs                 # Kindle SQLite Word Wise sidecar generator
 │   └── ui/                              # GPUI Desktop Application (`kfx-studio`)
 │       ├── main.rs                      # Desktop GUI binary entry point
 │       ├── state.rs                     # GUI application state and caching helpers
@@ -273,6 +273,8 @@ Options:
   -i, --inspect                      Inspect / dump KFX container metadata and chunks
   -s, --sync                         Automatically synchronize converted book to connected Kindle device
   -w, --word-wise[=<WORD_WISE>]      Generate Word Wise sidecar (.kll) [default: true] [possible values: true, false]
+      --word-wise-dict <PATH>        Explicit path to a Word Wise dictionary cache (.wwk1) or Kindle .klld database
+      --import-klld <PATH>           Import lemma index metadata (no definitions) from a Kindle .klld file into the local WWK1 cache
   -c, --content-type <CONTENT_TYPE>  Kindle content definition environment type (EBOK for books/lockscreen, PDOC for personal documents) [default: EBOK] [possible values: EBOK, PDOC]
   -h, --help                         Print help
   -V, --version                      Print version
@@ -336,6 +338,14 @@ cargo test --lib --no-default-features
 # Run full test suite (CLI + GUI + Integration)
 cargo test --all-features
 ```
+
+---
+
+## ⚠️ Disclaimer
+
+`kfx-converter` is an independent open-source project and is **not affiliated with, endorsed by, or sponsored by Amazon.com, Inc.** "Amazon", "Kindle", "KFX", and "Word Wise" are trademarks of Amazon.com, Inc. or its affiliates. This tool is intended strictly for **personal use with DRM-free e-books** and is **not intended for KDP commercial publishing**.
+
+No proprietary Amazon dictionary blobs or definition prose are distributed with this repository. Word Wise metadata is extracted locally and read-only from the user's own Kindle device (`system/kll/kll.en.en.klld`).
 
 ---
 

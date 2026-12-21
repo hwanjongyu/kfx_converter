@@ -35,8 +35,8 @@ calibre-customize -a kfx-converter-calibre-plugin.zip
 1. Select one or more books → **Convert books**.
 2. Choose **Output format: `KFX`** (top-right dropdown).
 3. Optionally adjust **KFX Converter Output** settings (`content_type`,
-   `word_wise`, binary path, auto-download) in the left sidebar or under
-   **Preferences → Plugins → File type plugins → KFX Converter Output →
+   `word_wise`, `word_wise_dict`, binary path, auto-download) in the left sidebar or under
+   **Preferences → Plugins → Conversion output → KFX Converter Output →
    Customize plugin**.
 4. Click **OK**.
 
@@ -56,8 +56,15 @@ ebook-convert input.epub output.kfx --kfx-conv-path /path/to/kfx-conv
 | :--- | :---: | :--- |
 | `--kfx-content-type` | `EBOK` | Kindle content type: `EBOK` (books/lockscreen) or `PDOC` (personal documents). |
 | `--kfx-word-wise` | `False` | Generate Word Wise LanguageLayer (`.kll`) sidecars in `<output>.sdr/` for English books. |
+| `--kfx-word-wise-dict` | `""` | Optional explicit path to a local `WWK1` cache (`.wwk1`) or Kindle `.klld` database. |
 | `--kfx-conv-path` | `""` | Explicit path to `kfx-conv` executable (fails fast if invalid). |
 | `--kfx-auto-download` | `True` | Download a SHA-256 verified release binary if none is found locally. |
+
+> **Clean-room Word Wise dictionary note:** `kfx-converter` does **not** bundle any Amazon
+> dictionary data. Before enabling Word Wise, connect your Kindle (auto-extracted read-only on
+> first run), run `kfx-conv --import-klld /path/to/system/kll/kll.en.en.klld` to build your local
+> `WWK1` lemma cache (`0o600` on Unix; zero definitions or example sentences are read or cached),
+> or set `word_wise_dict` / `--kfx-word-wise-dict`.
 
 > **Word Wise `.sdr` note:** Sidecar files are merged non-destructively into
 > `<output_stem>.sdr/` only when `word_wise` is enabled, the book is English,
@@ -97,7 +104,7 @@ Linux), install or build `kfx-conv` manually and set `kfx_conv_path` or
 | :--- | :--- | :--- |
 | External engine required | None (standalone Rust `kfx-conv`) | Amazon Kindle Previewer 3 (Windows/macOS) |
 | Linux support | Native (`x86_64`) | Requires Wine |
-| Word Wise (`.kll`) sidecars | Built in (52,000+ master lemma DB) | Not included |
+| Word Wise (`.kll`) sidecars | Clean-room bring-your-own `.klld` / local `WWK1` cache | Not included |
 | Plugin ZIP size | Tiny pure-Python wrapper | Pure-Python wrapper + large Previewer install |
 | Integrity verification | Mandatory SHA-256 check against `checksums.txt` | Installer-managed |
 
@@ -112,3 +119,12 @@ Linux), install or build `kfx-conv` manually and set `kfx_conv_path` or
   `checksums.txt`, Calibre compatibility (`>= 5.0.0`), and the MIT license.
 - Direct Kindle USB/MTP syncing is intentionally out of scope for the plugin;
   use Calibre's built-in **Send to device** or `kfx-conv -s` directly.
+
+---
+
+## Disclaimer
+
+`kfx-converter` and its Calibre plugin are independent open-source tools and are **not affiliated
+with, endorsed by, or sponsored by Amazon.com, Inc.** "Amazon", "Kindle", "KFX", and "Word Wise"
+are trademarks of Amazon.com, Inc. or its affiliates. This software is intended strictly for
+**personal use with DRM-free e-books** and is not intended for KDP commercial publishing.

@@ -40,6 +40,8 @@ kfx-conv [OPTIONS] <INPUT>
 | `--inspect` | `-i` | Inspects and displays internal KFX container metadata and chunks. |
 | `--sync` | `-s` | Automatically synchronizes the converted book and sidecars to a connected Kindle device. |
 | `--word-wise[=<WORD_WISE>]` | `-w` | Controls Word Wise LanguageLayer sidecar (`.kll`) generation (`true` or `false`, **default: `true`**). |
+| `--word-wise-dict <PATH>` | — | Explicit path to a local `WWK1` cache (`.wwk1`) or Kindle `.klld` database (overrides `KFX_WORDWISE_DICT`, cache, and Kindle auto-discovery). |
+| `--import-klld <PATH>` | — | Standalone command: imports clean-room `(lemma, difficulty, sense_id)` index metadata (no definitions or examples) from a Kindle `.klld` file into the local `WWK1` cache. |
 | `--content-type <CONTENT_TYPE>` | `-c` | Kindle content definition environment type: `EBOK` (books/lockscreen) or `PDOC` (personal documents), case-insensitive (**default: `EBOK`**). |
 | `--help` | `-h` | Prints help information. |
 | `--version` | `-V` | Prints version information. |
@@ -62,8 +64,29 @@ kfx-conv my_book.epub -o /path/to/output.kfx
 
 ---
 
-### 2.2 Configuring or Disabling Word Wise (`-w` / `--word-wise`)
-Word Wise displays inline hints above challenging words on Kindle screens using a built-in 52,000+ Kindle master lemma dictionary. It is **enabled by default (`true`)**:
+### 2.2 Configuring Word Wise (`-w`, `--word-wise-dict`, `--import-klld`)
+Word Wise displays inline hints above challenging words on Kindle screens. `kfx-converter` is **100% clean-room** and does **not** bundle any Amazon dictionary files or `sense_id` tables. Instead, it resolves a lemma index dictionary in strict precedence order:
+
+1. `--word-wise-dict <PATH>` (explicit `.wwk1` cache or `.klld` database; fails fast if invalid)
+2. `KFX_WORDWISE_DICT` environment variable (fails fast if invalid)
+3. Local `WWK1` cache (`<data_dir>/wordwise_dict.wwk1`, mode `0o600` on Unix)
+4. Auto-detected connected Kindle (`<kindle>/system/kll/kll.en.en.klld`, extracted read-only into the local cache)
+
+If no dictionary is available, conversion still succeeds cleanly and emits an actionable warning.
+
+To import a dictionary once from your own Kindle device:
+```bash
+kfx-conv --import-klld /path/to/kindle/system/kll/kll.en.en.klld
+```
+
+To pass a dictionary explicitly for a single run:
+```bash
+kfx-conv my_book.epub --word-wise-dict /path/to/wordwise_dict.wwk1
+# or via environment variable:
+KFX_WORDWISE_DICT=/path/to/kll.en.en.klld kfx-conv my_book.epub
+```
+
+Word Wise is **enabled by default (`true`)**:
 
 ```bash
 # Default behavior (Word Wise enabled)
