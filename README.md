@@ -81,7 +81,13 @@ kfx_converter/
 ├── build.rs                             # OUT_DIR Linux native library locator & Windows PE resources
 ├── .github/workflows/
 │   ├── ci.yml                           # Multi-platform (Linux, macOS, Windows) CI lint/test/coverage/docs pipeline
-│   └── release.yml                      # Test-gated cross-platform release workflow
+│   └── release.yml                      # Test-gated cross-platform release & package-manager publishing workflow
+├── packaging/
+│   └── README.md                        # Maintainer guide for Homebrew, Scoop, and WinGet distribution
+├── scripts/
+│   └── generate_package_manifests.py    # Pure-stdlib generator & validator for Homebrew, Scoop, and WinGet manifests
+├── tests/
+│   └── test_package_manifests.py        # Unit tests and release.yml matrix cross-check for manifest generator
 ├── src/
 │   ├── lib.rs                           # Core library definitions and re-exports
 │   ├── main.rs                          # CLI entry point (`kfx-conv`)
@@ -168,6 +174,27 @@ kfx_converter/
 ---
 
 ## 🚀 Installation & Building
+
+### Package Managers (Recommended)
+
+> **Note:** Homebrew Tap, Scoop Bucket, and WinGet packages are published automatically on tagged releases once the maintainer enables each distribution secret (see [`packaging/README.md`](packaging/README.md)). Prebuilt archives are always available on GitHub Releases.
+
+- **Homebrew (macOS / Linux — `kfx-conv` CLI):**
+  ```bash
+  brew tap hwanjongyu/tap
+  brew install kfx-converter
+  ```
+- **Scoop (Windows — `kfx-conv` + `kfx-studio`):**
+  ```powershell
+  scoop bucket add kfx https://github.com/hwanjongyu/scoop-bucket
+  scoop install kfx-converter
+  ```
+- **WinGet (Windows — `kfx-conv` + `kfx-studio`):**
+  ```powershell
+  winget install hwanjongyu.KfxConverter
+  ```
+- **Prebuilt Archives (GitHub Releases):**
+  Download the archive and `checksums.txt` for your platform (`x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, or `x86_64-pc-windows-msvc`) from the [Releases page](https://github.com/hwanjongyu/kfx_converter/releases).
 
 ### Prerequisites
 

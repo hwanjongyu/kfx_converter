@@ -52,6 +52,9 @@ jobs:
       - name: Check Clippy lints (cargo clippy)
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
+      - name: Test package manifest generator
+        run: python3 -m unittest discover -s tests -p "test_package_manifests.py" -v
+
   # =========================================================================
   # 2. Multi-Platform Test Matrix: Linux, macOS & Windows (All Features)
   # =========================================================================

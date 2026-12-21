@@ -4,6 +4,28 @@ The `kfx-conv` command-line interface provides high-performance conversion, side
 
 ---
 
+## Installation
+
+Install `kfx-conv` via your platform package manager or download a prebuilt binary from [GitHub Releases](https://github.com/hwanjongyu/kfx_converter/releases) (see [`packaging/README.md`](../packaging/README.md) for maintainer setup and tap/bucket availability):
+
+- **Homebrew (macOS / Linux):**
+  ```bash
+  brew tap hwanjongyu/tap && brew install kfx-converter
+  ```
+- **Scoop (Windows):**
+  ```powershell
+  scoop bucket add kfx https://github.com/hwanjongyu/scoop-bucket
+  scoop install kfx-converter
+  ```
+- **WinGet (Windows):**
+  ```powershell
+  winget install hwanjongyu.KfxConverter
+  ```
+- **GitHub Releases:**
+  Download the matching `kfx-converter-<target>.tar.gz` / `.zip` archive and verify it against `checksums.txt`.
+
+---
+
 ## 1. Synopsis
 
 ```bash

@@ -215,32 +215,147 @@ jobs:
             kfx-converter-${{ matrix.target }}.${{ matrix.archive_ext }}.sha256
           retention-days: 7
 
+  package-manifests:
+    name: Generate & Validate Package Manifests
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-*-*-*
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate and verify combined checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          cd artifacts
+          sha_files=(*.sha256)
+          if [ "${#sha_files[@]}" -eq 0 ]; then
+            echo "::error::No .sha256 files found in downloaded build artifacts"
+            exit 1
+          fi
+          for f in "${sha_files[@]}"; do
+            tr -d '\r' < "$f"
+          done | LC_ALL=C sort -k2 > checksums.txt
+          ! grep -q $'\r' checksums.txt
+          sha256sum -c checksums.txt
+
+      - name: Resolve package version
+        id: version
+        shell: bash
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          FULL_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [[ "$FULL_REF" == refs/tags/v* ]]; then
+            VERSION="${REF_NAME#v}"
+          else
+            VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          fi
+          if [ -z "$VERSION" ]; then
+            echo "::error::Failed to resolve package version"
+            exit 1
+          fi
+          printf 'version=%s\n' "$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Generate and validate package manifests
+        shell: bash
+        env:
+          PKG_VERSION: ${{ steps.version.outputs.version }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 scripts/generate_package_manifests.py \
+            --version "$PKG_VERSION" \
+            --repo "$REPO_SLUG" \
+            --checksums artifacts/checksums.txt \
+            --out-dir dist/package-manifests \
+            --validate
+          if command -v ruby >/dev/null 2>&1; then
+            ruby -c dist/package-manifests/homebrew/Formula/kfx-converter.rb
+          fi
+
+      - name: Pack package manifests archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar -czf dist/kfx-converter-package-manifests.tar.gz -C dist/package-manifests .
+
+      - name: Upload package manifests directory
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: package-manifests
+          path: dist/package-manifests/
+          retention-days: 7
+
+      - name: Upload combined checksums
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-checksums
+          path: artifacts/checksums.txt
+          retention-days: 7
+
+      - name: Upload package manifests tarball
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: package-manifests-archive
+          path: dist/kfx-converter-package-manifests.tar.gz
+          retention-days: 7
+
   release:
     name: Publish GitHub Release
-    needs: build
+    needs: package-manifests
     if: startsWith(github.ref, 'refs/tags/v')
     timeout-minutes: 10
     permissions:
       contents: write
     runs-on: ubuntu-24.04
     steps:
-      - name: Download all release artifacts
+      - name: Download build artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
+          pattern: release-*-*-*
           path: artifacts
           merge-multiple: true
 
-      - name: Generate combined checksums
+      - name: Remove per-archive checksum files
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f artifacts/*.sha256
+
+      - name: Download combined checksums
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-checksums
+          path: artifacts
+
+      - name: Download package manifests archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: package-manifests-archive
+          path: artifacts
+
+      - name: Verify release archives against checksums
         shell: bash
         run: |
           set -euo pipefail
           cd artifacts
-          for f in *.sha256; do
-            tr -d '\r' < "$f"
-          done | LC_ALL=C sort -k2 > checksums.txt
           ! grep -q $'\r' checksums.txt
           sha256sum -c checksums.txt
-          rm -f *.sha256
           ls -lh
 
       - name: Create GitHub Release
@@ -249,3 +364,273 @@ jobs:
           generate_release_notes: true
           files: |
             artifacts/*
+
+  publish-homebrew:
+    name: Publish Homebrew Tap
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check Homebrew tap credentials
+        id: gate
+        shell: bash
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TAP_TOKEN:-}" ]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN not configured; skipping Homebrew tap update."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download package manifests
+        if: steps.gate.outputs.enabled == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: package-manifests
+          path: manifests
+
+      - name: Update Homebrew tap repository
+        if: steps.gate.outputs.enabled == 'true'
+        shell: bash
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'hwanjongyu/homebrew-tap' }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAP_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || [[ "$TAP_REPO" == *".."* ]]; then
+            echo "::error::Invalid TAP_REPO slug format"
+            exit 1
+          fi
+          IFS='/' read -r REPO_OWNER REPO_NAME <<< "$TAP_REPO"
+          if [ "$REPO_OWNER" = "." ] || [ "$REPO_NAME" = "." ]; then
+            echo "::error::Invalid TAP_REPO slug segment"
+            exit 1
+          fi
+          VERSION="${REF_NAME#v}"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Invalid version derived from REF_NAME"
+            exit 1
+          fi
+
+          ASKPASS="$(mktemp)"
+          trap 'rm -f "$ASKPASS"' EXIT
+          chmod 700 "$ASKPASS"
+          cat <<'EOF' > "$ASKPASS"
+          #!/usr/bin/env bash
+          case "$1" in
+            *Username*) printf '%s\n' "x-access-token" ;;
+            *Password*) printf '%s\n' "${GIT_PUSH_TOKEN}" ;;
+          esac
+          EOF
+          export GIT_ASKPASS="$ASKPASS" GIT_TERMINAL_PROMPT=0 GIT_PUSH_TOKEN="$TAP_TOKEN"
+
+          git clone --depth 1 -- "https://github.com/${TAP_REPO}.git" tap
+          mkdir -p tap/Formula
+          cp manifests/homebrew/Formula/kfx-converter.rb tap/Formula/kfx-converter.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/kfx-converter.rb
+          if git diff --cached --quiet; then
+            echo "::notice::Homebrew formula is already up to date for ${REF_NAME}."
+            exit 0
+          fi
+          git commit -m "kfx-converter ${REF_NAME}"
+          git push origin HEAD
+
+  publish-scoop:
+    name: Publish Scoop Bucket
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check Scoop bucket credentials
+        id: gate
+        shell: bash
+        env:
+          BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${BUCKET_TOKEN:-}" ]; then
+            echo "::notice::SCOOP_BUCKET_TOKEN not configured; skipping Scoop bucket update."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download package manifests
+        if: steps.gate.outputs.enabled == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: package-manifests
+          path: manifests
+
+      - name: Update Scoop bucket repository
+        if: steps.gate.outputs.enabled == 'true'
+        shell: bash
+        env:
+          BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+          BUCKET_REPO: ${{ vars.SCOOP_BUCKET_REPO || 'hwanjongyu/scoop-bucket' }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$BUCKET_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || [[ "$BUCKET_REPO" == *".."* ]]; then
+            echo "::error::Invalid BUCKET_REPO slug format"
+            exit 1
+          fi
+          IFS='/' read -r REPO_OWNER REPO_NAME <<< "$BUCKET_REPO"
+          if [ "$REPO_OWNER" = "." ] || [ "$REPO_NAME" = "." ]; then
+            echo "::error::Invalid BUCKET_REPO slug segment"
+            exit 1
+          fi
+          VERSION="${REF_NAME#v}"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Invalid version derived from REF_NAME"
+            exit 1
+          fi
+
+          ASKPASS="$(mktemp)"
+          trap 'rm -f "$ASKPASS"' EXIT
+          chmod 700 "$ASKPASS"
+          cat <<'EOF' > "$ASKPASS"
+          #!/usr/bin/env bash
+          case "$1" in
+            *Username*) printf '%s\n' "x-access-token" ;;
+            *Password*) printf '%s\n' "${GIT_PUSH_TOKEN}" ;;
+          esac
+          EOF
+          export GIT_ASKPASS="$ASKPASS" GIT_TERMINAL_PROMPT=0 GIT_PUSH_TOKEN="$BUCKET_TOKEN"
+
+          git clone --depth 1 -- "https://github.com/${BUCKET_REPO}.git" bucket
+          mkdir -p bucket/bucket
+          cp manifests/scoop/bucket/kfx-converter.json bucket/bucket/kfx-converter.json
+          cd bucket
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bucket/kfx-converter.json
+          if git diff --cached --quiet; then
+            echo "::notice::Scoop manifest is already up to date for ${REF_NAME}."
+            exit 0
+          fi
+          git commit -m "kfx-converter ${REF_NAME}"
+          git push origin HEAD
+
+  publish-winget:
+    name: Submit WinGet Manifest PR
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check WinGet credentials
+        id: gate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::notice::WINGET_TOKEN not configured; skipping WinGet PR submission."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download package manifests
+        if: steps.gate.outputs.enabled == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: package-manifests
+          path: manifests
+
+      - name: Fork, sync, and submit PR to microsoft/winget-pkgs
+        if: steps.gate.outputs.enabled == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$REPO_SLUG" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || [[ "$REPO_SLUG" == *".."* ]]; then
+            echo "::error::Invalid REPO_SLUG format"
+            exit 1
+          fi
+          IFS='/' read -r REPO_OWNER REPO_NAME <<< "$REPO_SLUG"
+          if [ "$REPO_OWNER" = "." ] || [ "$REPO_NAME" = "." ]; then
+            echo "::error::Invalid REPO_SLUG segment"
+            exit 1
+          fi
+          VERSION="${REF_NAME#v}"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Invalid version derived from REF_NAME"
+            exit 1
+          fi
+          PACKAGE_ID="$(python3 -c '
+          import os, re
+          owner, repo_name = os.environ["REPO_SLUG"].split("/", 1)
+          pkg = "".join(p[:1].upper() + p[1:] for p in re.split(r"[-_.]+", repo_name) if p)
+          print(f"{owner}.{pkg}")
+          ')"
+          BRANCH="kfx-converter-${VERSION}"
+
+          FORK_OWNER="$(gh api user --jq .login)"
+          if [[ ! "$FORK_OWNER" =~ ^[A-Za-z0-9-]+$ ]]; then
+            echo "::error::Unexpected GitHub login format"
+            exit 1
+          fi
+
+          gh repo fork microsoft/winget-pkgs --clone=false || true
+          gh repo sync "${FORK_OWNER}/winget-pkgs" --force
+
+          EXISTING_PR="$(gh pr list --repo microsoft/winget-pkgs --head "${FORK_OWNER}:${BRANCH}" --state open --json number --jq 'length')"
+          if [ "$EXISTING_PR" -gt 0 ]; then
+            echo "::notice::Open WinGet PR already exists for ${FORK_OWNER}:${BRANCH}; skipping."
+            exit 0
+          fi
+
+          ASKPASS="$(mktemp)"
+          trap 'rm -f "$ASKPASS"' EXIT
+          chmod 700 "$ASKPASS"
+          cat <<'EOF' > "$ASKPASS"
+          #!/usr/bin/env bash
+          case "$1" in
+            *Username*) printf '%s\n' "x-access-token" ;;
+            *Password*) printf '%s\n' "${GIT_PUSH_TOKEN}" ;;
+          esac
+          EOF
+          export GIT_ASKPASS="$ASKPASS" GIT_TERMINAL_PROMPT=0 GIT_PUSH_TOKEN="$GH_TOKEN"
+
+          git clone --depth 1 -- "https://github.com/${FORK_OWNER}/winget-pkgs.git" winget-pkgs
+          cd winget-pkgs
+          git checkout -B "$BRANCH"
+          mkdir -p manifests
+          cp -r ../manifests/winget/manifests/. manifests/
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add manifests/
+          if git diff --cached --quiet; then
+            echo "::notice::WinGet manifests are already up to date for ${VERSION}."
+            exit 0
+          fi
+          git commit -m "New version: ${PACKAGE_ID} version ${VERSION}"
+          EXPECTED_OID="$(git ls-remote --heads origin "refs/heads/${BRANCH}" | awk '{print $1}')"
+          git push --force-with-lease="refs/heads/${BRANCH}:${EXPECTED_OID}" origin "HEAD:${BRANCH}"
+          gh pr create \
+            --repo microsoft/winget-pkgs \
+            --head "${FORK_OWNER}:${BRANCH}" \
+            --base master \
+            --title "New version: ${PACKAGE_ID} version ${VERSION}" \
+            --body "Automated submission for ${PACKAGE_ID} ${VERSION} from https://github.com/${REPO_SLUG}/releases/tag/${REF_NAME}."
