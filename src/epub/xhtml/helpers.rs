@@ -539,3 +539,77 @@ pub(super) fn merge_blockquote_and_center_tokens(
         push_unique_tokens(tokens, vec!["align_center".to_string()]);
     }
 }
+
+/// Returns `true` when a `<nav>` element represents non-body EPUB navigation metadata
+/// (such as `landmarks` / "Guide" or `page-list`), or is explicitly hidden without being a TOC.
+///
+/// Scoped strictly to `<nav>` so hidden footnote wrappers (`<div hidden><aside epub:type="footnote">`)
+/// and hidden print pagebreak anchors (`<span id="p_1" epub:type="pagebreak" style="display: none">`)
+/// remain untouched.
+pub(super) fn is_non_body_nav(local_bytes: &[u8], e: &quick_xml::events::BytesStart<'_>) -> bool {
+    if local_bytes != b"nav" {
+        return false;
+    }
+
+    let mut is_toc = false;
+    let mut is_non_body_type = false;
+    let mut is_hidden_attr = false;
+    let mut is_display_none = false;
+
+    for attr in e.attributes().flatten() {
+        let key_lc = attr.key.as_ref().to_ascii_lowercase();
+        let val_lc = crate::epub::unescape_attr_value(&attr).to_ascii_lowercase();
+        match key_lc.as_str() {
+            "role" | "epub:type" => {
+                for tok in val_lc.split_whitespace() {
+                    match tok {
+                        "landmarks" | "page-list" | "pagelist" | "doc-pagelist" => {
+                            is_non_body_type = true;
+                        }
+                        "toc" | "doc-toc" => {
+                            is_toc = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            k if k.ends_with(":type") => {
+                for tok in val_lc.split_whitespace() {
+                    match tok {
+                        "landmarks" | "page-list" | "pagelist" | "doc-pagelist" => {
+                            is_non_body_type = true;
+                        }
+                        "toc" | "doc-toc" => {
+                            is_toc = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "hidden" => {
+                let trimmed = val_lc.trim();
+                if trimmed != "false" && trimmed != "until-found" {
+                    is_hidden_attr = true;
+                }
+            }
+            "style" => {
+                for decl in val_lc.split(';') {
+                    if let Some((prop, val)) = decl.split_once(':') {
+                        let prop = prop.trim();
+                        let val = val
+                            .trim()
+                            .strip_suffix("!important")
+                            .map(str::trim)
+                            .unwrap_or_else(|| val.trim());
+                        if prop == "display" && val == "none" {
+                            is_display_none = true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    is_non_body_type || ((is_hidden_attr || is_display_none) && !is_toc)
+}

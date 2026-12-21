@@ -6,7 +6,7 @@ use std::path::Path;
 use super::helpers::{
     AnchorScope, BoundedTagStack, FootnoteElementRole, StyleFrameKind, TableFrame,
     cell_has_trailing_non_whitespace, classify_footnote_element, is_anchor_target_tag,
-    is_html_void_tag, merge_blockquote_and_center_tokens, push_unique_tokens,
+    is_html_void_tag, is_non_body_nav, merge_blockquote_and_center_tokens, push_unique_tokens,
     resolve_active_span_attrs, trim_cell_spans,
 };
 use super::{
@@ -1335,7 +1335,10 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
         let tag_lc = e.local_name().as_ref().to_ascii_lowercase();
         let local_bytes = tag_lc.as_bytes();
 
-        if !self.ignore_stack.is_empty() || matches!(local_bytes, b"script" | b"style" | b"head") {
+        if !self.ignore_stack.is_empty()
+            || matches!(local_bytes, b"script" | b"style" | b"head")
+            || is_non_body_nav(local_bytes, e)
+        {
             self.ignore_stack.push(local_bytes.to_vec());
             return;
         }

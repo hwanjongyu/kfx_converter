@@ -2115,3 +2115,217 @@ fn test_unclosed_ruby_flushes_before_list_overflow_cell_and_img_boundaries() {
     assert_eq!(img_p[0].ruby.as_deref(), Some("え"));
     assert!(matches!(blocks_img[1], Block::Image { .. }));
 }
+
+fn collect_all_block_text(blocks: &[Block]) -> String {
+    let mut out = String::new();
+    for block in blocks {
+        match block {
+            Block::Heading { spans, .. } | Block::Paragraph { spans, .. } => {
+                for span in spans {
+                    out.push_str(&span.text);
+                    out.push(' ');
+                }
+            }
+            Block::List { items, .. } => {
+                for item in items {
+                    out.push_str(&collect_all_block_text(item));
+                }
+            }
+            Block::Table { rows, .. } => {
+                for row in rows {
+                    for cell in row {
+                        out.push_str(cell);
+                        out.push(' ');
+                    }
+                }
+            }
+            Block::Image { alt, .. } => {
+                if let Some(alt) = alt {
+                    out.push_str(alt);
+                    out.push(' ');
+                }
+            }
+            Block::HorizontalRule => {}
+        }
+    }
+    out
+}
+
+fn collect_all_anchor_ids(blocks: &[Block]) -> Vec<String> {
+    let mut ids = Vec::new();
+    for block in blocks {
+        match block {
+            Block::Heading { id, spans, .. } | Block::Paragraph { id, spans, .. } => {
+                ids.push(id.clone());
+                for span in spans {
+                    if let Some(aid) = &span.anchor_id {
+                        ids.push(aid.clone());
+                    }
+                }
+            }
+            Block::List { id, items, .. } => {
+                ids.push(id.clone());
+                for item in items {
+                    ids.extend(collect_all_anchor_ids(item));
+                }
+            }
+            Block::Image { id, .. } | Block::Table { id, .. } => {
+                ids.push(id.clone());
+            }
+            Block::HorizontalRule => {}
+        }
+    }
+    ids
+}
+
+#[test]
+fn test_spine_nav_xhtml_skips_landmarks_and_page_list_while_keeping_toc() {
+    let page_items: String = (1..=121)
+        .map(|n| format!(r#"<li><a href="ch1.xhtml#p_{n}">{n}</a></li>"#))
+        .collect();
+    let xhtml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<head><title>Contents</title></head>
+<body>
+  <nav epub:type="toc" id="toc">
+    <h1>CONTENTS</h1>
+    <ol>
+      <li><a href="intro.xhtml">INTRODUCTION</a></li>
+      <li><a href="ch1.xhtml">Chapter One</a></li>
+    </ol>
+  </nav>
+  <nav epub:type="landmarks" id="landmarks" hidden="">
+    <h2>Guide</h2>
+    <ol>
+      <li><a epub:type="cover" href="cover.xhtml">Cover</a></li>
+      <li><a epub:type="bodymatter" href="intro.xhtml">Start Reading</a></li>
+    </ol>
+  </nav>
+  <nav epub:type="page-list" id="page-list" hidden="">
+    <h2>Pages</h2>
+    <ol>{page_items}</ol>
+  </nav>
+</body>
+</html>"#
+    );
+
+    let (blocks, _) = parse_xhtml_with_manifest(&xhtml, &HashMap::new());
+    let text = collect_all_block_text(&blocks);
+
+    assert!(
+        text.contains("CONTENTS"),
+        "Expected TOC heading in {text:?}"
+    );
+    assert!(
+        text.contains("INTRODUCTION"),
+        "Expected TOC chapter link in {text:?}"
+    );
+    assert!(
+        text.contains("Chapter One"),
+        "Expected TOC chapter link in {text:?}"
+    );
+    assert!(
+        !text.contains("Guide"),
+        "Landmarks heading leaked into body: {text:?}"
+    );
+    assert!(
+        !text.contains("Cover"),
+        "Landmarks cover leaked into body: {text:?}"
+    );
+    assert!(
+        !text.contains("Start Reading"),
+        "Landmarks entry leaked into body: {text:?}"
+    );
+    assert!(
+        !text.contains("Pages"),
+        "Page-list heading leaked into body: {text:?}"
+    );
+    assert!(
+        !text.contains("121"),
+        "Page-list numbers leaked into body: {text:?}"
+    );
+}
+
+#[test]
+fn test_non_body_nav_without_hidden_attr_and_role_doc_pagelist_skipped() {
+    let xhtml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<body>
+  <nav epub:type="toc">
+    <h1>Contents</h1>
+    <ol><li><a href="ch1.xhtml">Alpha</a></li></ol>
+  </nav>
+  <nav epub:type="landmarks">
+    <h2>GuideNoHidden</h2>
+    <ol><li><a href="cover.xhtml">CoverNoHidden</a></li></ol>
+  </nav>
+  <nav epub:type="page-list">
+    <ol><li><a href="ch1.xhtml#p1">PageMarker99</a></li></ol>
+  </nav>
+  <nav role="doc-pagelist">
+    <ol><li><a href="ch1.xhtml#p2">RolePageMarker77</a></li></ol>
+  </nav>
+  <nav hidden="">
+    <ol><li><a href="fig1.xhtml">HiddenListOfFigures</a></li></ol>
+  </nav>
+  <nav style="display: none !important">
+    <ol><li><a href="tbl1.xhtml">DisplayNoneListOfTables</a></li></ol>
+  </nav>
+  <nav epub:type="toc" hidden="">
+    <ol><li><a href="ch2.xhtml">VisibleTocDespiteHidden</a></li></ol>
+  </nav>
+  <p>INTRODUCTION BODY</p>
+</body>
+</html>"#;
+
+    let (blocks, _) = parse_xhtml_with_manifest(xhtml, &HashMap::new());
+    let text = collect_all_block_text(&blocks);
+
+    assert!(text.contains("Alpha"));
+    assert!(text.contains("VisibleTocDespiteHidden"));
+    assert!(text.contains("INTRODUCTION BODY"));
+    for forbidden in [
+        "GuideNoHidden",
+        "CoverNoHidden",
+        "PageMarker99",
+        "RolePageMarker77",
+        "HiddenListOfFigures",
+        "DisplayNoneListOfTables",
+    ] {
+        assert!(
+            !text.contains(forbidden),
+            "Non-body nav text {forbidden:?} leaked into body: {text:?}"
+        );
+    }
+}
+
+#[test]
+fn test_hidden_footnote_wrapper_and_pagebreak_anchor_preserved() {
+    let xhtml = r##"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<body>
+  <p><span id="p_1" epub:type="pagebreak" style="display: none"></span>Body text<a epub:type="noteref" href="#fn1">1</a>.</p>
+  <div hidden="">
+    <aside epub:type="footnote" id="fn1">
+      <p>Preserved footnote text.</p>
+    </aside>
+  </div>
+</body>
+</html>"##;
+
+    let (blocks, footnotes) = parse_xhtml_with_manifest(xhtml, &HashMap::new());
+    let text = collect_all_block_text(&blocks);
+    let anchors = collect_all_anchor_ids(&blocks);
+
+    assert!(text.contains("Body text"), "Body text missing: {text:?}");
+    assert!(
+        anchors.iter().any(|id| id == "p_1"),
+        "Hidden pagebreak anchor p_1 must be preserved: {anchors:?}"
+    );
+    assert_eq!(
+        footnotes.get("fn1").map(String::as_str),
+        Some("Preserved footnote text."),
+        "Hidden footnote inside <div hidden> must be extracted"
+    );
+}
