@@ -1817,6 +1817,10 @@ pub fn sanitize_sidecar_stem(raw: &str) -> Option<String> {
     while clean.len() > MAX_STEM_BYTES {
         clean.pop();
     }
+    let trimmed = clean.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if trimmed.len() != clean.len() {
+        clean = trimmed.to_string();
+    }
     if is_dos_reserved(&clean) {
         clean = format!("id_{}", clean);
         if let Some((idx, _)) = clean.char_indices().nth(MAX_STEM_CHARS) {
@@ -2347,6 +2351,11 @@ mod tests {
         assert_eq!(sanitize_sidecar_stem("CON").as_deref(), Some("id_CON"));
         assert_eq!(sanitize_sidecar_stem("nul").as_deref(), Some("id_nul"));
         assert_eq!(sanitize_sidecar_stem("...   "), None);
+
+        let clamped_whitespace = format!("{}\u{a0}𐀀", "a".repeat(63));
+        let sanitized_whitespace = sanitize_sidecar_stem(&clamped_whitespace).unwrap();
+        assert_eq!(sanitized_whitespace, "a".repeat(63));
+        assert_eq!(sanitize_sidecar_stem(&sanitized_whitespace), Some(sanitized_whitespace));
 
         let emojis = "📚".repeat(40); // 40 chars * 4 bytes = 160 bytes
         let sanitized = sanitize_sidecar_stem(&emojis).unwrap();
