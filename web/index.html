@@ -5,6 +5,15 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none';">
   <title>kfx-converter — Zero-Install Browser Demo (WebAssembly)</title>
+  <meta name="description" content="Convert DRM-free EPUB files to native Amazon KFX or inspect KFX containers 100% locally in your browser using pure-Rust WebAssembly. No uploads, no Kindle Previewer required.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="kfx-converter — Zero-Install EPUB to KFX Converter (WASM)">
+  <meta property="og:description" content="Convert DRM-free EPUBs to native Amazon KFX and inspect KFX containers 100% locally in your browser via WebAssembly. Zero uploads, zero Kindle Previewer.">
+  <meta property="og:url" content="https://hwanjongyu.github.io/kfx_converter/">
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="kfx-converter — Zero-Install EPUB to KFX Converter (WASM)">
+  <meta name="twitter:description" content="Convert DRM-free EPUBs to native Amazon KFX 100% locally in your browser via WebAssembly. No uploads, no Kindle Previewer.">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230f62fe'/%3E%3Cpath d='M9 8h10a3 3 0 0 1 3 3v13a1 1 0 0 1-1 1H11a2 2 0 0 1-2-2V8z' fill='none' stroke='%23fff' stroke-width='2.2'/%3E%3Cpath d='M13 13h5M13 17h4' stroke='%23fff' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="./style.css">
 </head>
 <body>
@@ -108,6 +117,13 @@
         </div>
         <input id="epub-input" type="file" accept=".epub,application/epub+zip" hidden>
 
+        <div class="sample-row">
+          <span class="sample-hint">No EPUB handy?</span>
+          <button id="sample-epub-btn" class="btn-link" type="button" disabled>
+            Try with a sample EPUB
+          </button>
+        </div>
+
         <div class="controls-row">
           <div class="content-type-group" role="radiogroup" aria-label="Kindle content type">
             <label class="radio-chip">
@@ -148,6 +164,17 @@
             <h3>Warnings</h3>
             <ul id="warnings-list"></ul>
           </div>
+          <details class="transfer-guide">
+            <summary>How to transfer this .kfx to your Kindle</summary>
+            <ol>
+              <li>Connect your Kindle to your computer with a USB cable.</li>
+              <li>Copy the downloaded <code>.kfx</code> file into the Kindle&rsquo;s <code>documents/</code> folder.</li>
+              <li>Safely eject the device and open the book from your Kindle library.</li>
+            </ol>
+            <p class="transfer-note">
+              For automated USB/MTP sideloading and Word Wise (<code>.kll</code>) sidecars, use the native <code>kfx-conv</code> CLI or <code>kfx-studio</code> GUI.
+            </p>
+          </details>
         </div>
       </section>
 

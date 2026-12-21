@@ -27,6 +27,7 @@ REQUIRED_NON_EMPTY_FILES = (
     "style.css",
     "app.js",
     "kfx-wasm.js",
+    "sample-epub.js",
     "kfx_converter_wasm.wasm",
 )
 OPTIONAL_WEB_FILES = ("README.md",)
@@ -139,7 +140,7 @@ def _stage_output(out_dir: Path, wasm_path: Path, goatcounter_code: str = "") ->
         raise FileNotFoundError(f"Compiled WASM binary not found: {wasm_path}")
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    for name in ("index.html", "style.css", "app.js", "kfx-wasm.js"):
+    for name in ("index.html", "style.css", "app.js", "kfx-wasm.js", "sample-epub.js"):
         src = WEB_DIR / name
         if not src.is_file():
             raise FileNotFoundError(f"Missing required web asset: {src}")

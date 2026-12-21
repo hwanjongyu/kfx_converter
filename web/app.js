@@ -1,4 +1,5 @@
 import { loadKfxWasm } from "./kfx-wasm.js";
+import { SAMPLE_EPUB_FILENAME, buildSampleEpubBytes } from "./sample-epub.js";
 
 const SOFT_FILE_SIZE_LIMIT_BYTES = 100 * 1024 * 1024; // 100 MiB
 
@@ -17,6 +18,7 @@ const els = {
   epubDropzone: document.getElementById("epub-dropzone"),
   epubInput: document.getElementById("epub-input"),
   epubFileInfo: document.getElementById("epub-file-info"),
+  sampleEpubBtn: document.getElementById("sample-epub-btn"),
   convertBtn: document.getElementById("convert-btn"),
   resetConvertBtn: document.getElementById("reset-convert-btn"),
   convertWarning: document.getElementById("convert-warning"),
@@ -465,11 +467,32 @@ function handleResetConvert() {
   hideBanner();
 }
 
+function handleTrySampleEpub() {
+  if (!kfxWasm) {
+    return;
+  }
+  const bytes = buildSampleEpubBytes();
+  const sampleFile =
+    typeof File === "function"
+      ? new File([bytes], SAMPLE_EPUB_FILENAME, { type: "application/epub+zip" })
+      : {
+          name: SAMPLE_EPUB_FILENAME,
+          size: bytes.byteLength,
+          arrayBuffer: async () =>
+            bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+        };
+  handleEpubSelected(sampleFile);
+  void handleConvert();
+}
+
 async function init() {
   initThemeToggle();
   els.tabConvert.addEventListener("click", () => activateTab("convert"));
   els.tabInspect.addEventListener("click", () => activateTab("inspect"));
   els.chunkFilter.addEventListener("input", renderChunkTable);
+  if (els.sampleEpubBtn) {
+    els.sampleEpubBtn.addEventListener("click", handleTrySampleEpub);
+  }
   els.convertBtn.addEventListener("click", handleConvert);
   els.resetConvertBtn.addEventListener("click", handleResetConvert);
   els.inspectOutputBtn.addEventListener("click", handleInspectLastOutput);
@@ -492,6 +515,9 @@ async function init() {
   try {
     kfxWasm = await loadKfxWasm({ wasmUrl: "./kfx_converter_wasm.wasm" });
     els.version.textContent = `v${kfxWasm.getVersion()} WASM`;
+    if (els.sampleEpubBtn) {
+      els.sampleEpubBtn.disabled = false;
+    }
     hideBanner();
   } catch (err) {
     setBanner(

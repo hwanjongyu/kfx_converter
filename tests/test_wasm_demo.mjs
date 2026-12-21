@@ -5,6 +5,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { loadKfxWasm } from "../web/kfx-wasm.js";
+import { buildSampleEpubBytes } from "../web/sample-epub.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -195,4 +196,13 @@ test("WASM demo E2E: version parity, EBOK/PDOC conversion, inspect round-trip, a
   const drmBytes = new Uint8Array(40);
   drmBytes.set([0xea, 0x44, 0x52, 0x4d], 0); // "\xeaDRM"
   assert.throws(() => kfx.inspectKfx(drmBytes), /drm/i);
+
+  // 4. Built-in sample EPUB converts and round-trips through inspectKfx
+  const sampleBytes = buildSampleEpubBytes();
+  const sampleResult = kfx.convertEpub(sampleBytes, "EBOK");
+  assert.deepEqual(Array.from(sampleResult.kfxBytes.slice(0, 4)), [0x43, 0x4f, 0x4e, 0x54]);
+  assert.equal(sampleResult.metadata.title, "KFX Converter Sample Book");
+  assert.ok(sampleResult.metadata.chunk_count > 0);
+  const sampleInspected = kfx.inspectKfx(sampleResult.kfxBytes);
+  assert.equal(sampleInspected.total_chunks, sampleResult.metadata.chunk_count);
 });
