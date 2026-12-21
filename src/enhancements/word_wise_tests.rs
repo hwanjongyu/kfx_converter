@@ -2308,3 +2308,46 @@ fn test_word_wise_normalize_lang_and_get_kll_filename_sanitization() {
         "LanguageLayer.en.UNKNOWN_ASIN.kll"
     );
 }
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        // INV: WW-7, commit 6fae29d (normalize_sqlite_header exact byte scoping & idempotence)
+        #[test]
+        fn prop_normalize_sqlite_header_byte_scoping_and_idempotence(
+            mut bytes in prop::collection::vec(any::<u8>(), 0..=256),
+            stamp_magic in any::<bool>(),
+        ) {
+            const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+            if stamp_magic && bytes.len() >= 100 {
+                bytes[..16].copy_from_slice(SQLITE_MAGIC);
+            }
+            let original = bytes.clone();
+            let res = WordWiseBuilder::normalize_sqlite_header(&mut bytes);
+            if original.len() < 100 || &original[..16] != SQLITE_MAGIC {
+                prop_assert!(res.is_err());
+                prop_assert_eq!(bytes, original);
+            } else {
+                prop_assert!(res.is_ok());
+                for (i, (&orig_b, &new_b)) in original.iter().zip(bytes.iter()).enumerate() {
+                    let allowed_range =
+                        (24..28).contains(&i) || (92..96).contains(&i) || (96..100).contains(&i);
+                    if !allowed_range {
+                        prop_assert_eq!(
+                            new_b, orig_b,
+                            "unexpected mutation outside header ranges at byte {}",
+                            i
+                        );
+                    }
+                }
+                // Idempotent: second normalization is a no-op.
+                let after_first = bytes.clone();
+                prop_assert!(WordWiseBuilder::normalize_sqlite_header(&mut bytes).is_ok());
+                prop_assert_eq!(bytes, after_first);
+            }
+        }
+    }
+}

@@ -6,6 +6,7 @@ use crate::symbols::*;
 use std::io::Cursor;
 
 mod links_and_navigation;
+mod prop_tests;
 mod resources;
 mod styles_and_metadata;
 

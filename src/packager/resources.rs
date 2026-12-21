@@ -266,3 +266,36 @@ impl<'a> KfxPackager<'a> {
         }
     }
 }
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        // INV: KFX-11, commits 34fc9f6, b1b2cd2
+        #[test]
+        fn prop_resolve_raster_payload_always_valid_fallback(
+            bytes in prop::collection::vec(any::<u8>(), 0..=512),
+            is_cover in any::<bool>(),
+            ext_hint in prop_oneof![Just("jpg"), Just("png"), Just("gif"), Just("bin"), Just("")],
+        ) {
+            let mut warnings = Vec::new();
+            let (out, format_sym, mime, _dims) =
+                resolve_raster_payload("img_test", &bytes, is_cover, ext_hint, &mut warnings);
+            prop_assert!(!out.is_empty());
+            prop_assert!(crate::media::has_known_raster_magic(&out));
+            prop_assert!(
+                format_sym == KfxSymbol::Jpg as u32
+                    || format_sym == KfxSymbol::Png as u32
+                    || format_sym == KfxSymbol::Gif as u32
+            );
+            prop_assert!(matches!(
+                mime.as_str(),
+                "image/jpeg" | "image/png" | "image/gif"
+            ));
+        }
+    }
+}

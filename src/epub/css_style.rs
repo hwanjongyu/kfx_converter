@@ -690,3 +690,42 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod prop_tests {
+    use super::parse_dark_mode_safe_rgb;
+    use proptest::prelude::*;
+
+    fn assert_luma_in_range(rgb: (u8, u8, u8)) {
+        let (r, g, b) = rgb;
+        let luma = (0.299 * f64::from(r) + 0.587 * f64::from(g) + 0.114 * f64::from(b)) / 255.0;
+        assert!(
+            (0.05 - 1e-6..=0.90 + 1e-6).contains(&luma),
+            "luma {luma} out of [0.05, 0.90] for rgb={rgb:?}"
+        );
+    }
+
+    proptest! {
+        // INV: WEB-9, commit 67248ee
+        #[test]
+        fn prop_parse_dark_mode_safe_rgb_hex6_luma_range(
+            r in any::<u8>(),
+            g in any::<u8>(),
+            b in any::<u8>(),
+        ) {
+            let hex = format!("#{r:02x}{g:02x}{b:02x}");
+            if let Some(rgb) = parse_dark_mode_safe_rgb(&hex) {
+                prop_assert_eq!(rgb, (r, g, b));
+                assert_luma_in_range(rgb);
+            }
+        }
+
+        // INV: WEB-9, commit 67248ee
+        #[test]
+        fn prop_parse_dark_mode_safe_rgb_arbitrary_never_panics(s in ".{0,48}") {
+            if let Some(rgb) = parse_dark_mode_safe_rgb(&s) {
+                assert_luma_in_range(rgb);
+            }
+        }
+    }
+}

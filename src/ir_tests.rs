@@ -2141,3 +2141,96 @@ fn test_resource_key_index_parity_on_case_and_basename_ties() {
         );
     }
 }
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn arb_block() -> impl Strategy<Value = Block> {
+        prop_oneof![
+            ("[a-z0-9_]{1,8}", ".{0,64}").prop_map(|(id, text)| Block::Paragraph {
+                id,
+                spans: vec![TextSpan {
+                    text,
+                    style: None,
+                    anchor_id: None,
+                    href: None,
+                    ruby: None,
+                }],
+                style: None,
+            }),
+            ("[a-z0-9_]{1,8}", 1u8..=6, ".{0,32}").prop_map(|(id, level, text)| {
+                Block::Heading {
+                    id,
+                    level,
+                    spans: vec![TextSpan {
+                        text,
+                        style: None,
+                        anchor_id: None,
+                        href: None,
+                        ruby: None,
+                    }],
+                    style: None,
+                }
+            }),
+            (
+                "[a-z0-9_]{1,8}",
+                prop_oneof![Just("cover.jpg"), Just("fig.png"), Just("missing.jpg")]
+            )
+                .prop_map(|(id, res)| Block::Image {
+                    id,
+                    resource_id: res.to_string(),
+                    alt: None,
+                    width: None,
+                    height: None,
+                    href: None,
+                }),
+        ]
+    }
+
+    fn section_snapshot(book: &BookIR) -> Vec<(String, String, Vec<String>)> {
+        book.sections
+            .iter()
+            .map(|s| {
+                (
+                    s.id.clone(),
+                    s.title.clone(),
+                    s.blocks.iter().map(Block::plain_text).collect(),
+                )
+            })
+            .collect()
+    }
+
+    proptest! {
+        // INV: commit 67248ee (BookIR::normalize() idempotence)
+        #[test]
+        fn prop_book_ir_normalize_idempotent(
+            sections in prop::collection::vec(
+                ("[a-z0-9_]{1,8}", ".{0,16}", prop::collection::vec(arb_block(), 0..=8)),
+                0..=5
+            ),
+            has_cover_res in any::<bool>(),
+        ) {
+            let mut book = BookIR::default();
+            if has_cover_res {
+                book.resources.insert(
+                    "cover.jpg".to_string(),
+                    ResourceAsset {
+                        id: "cover.jpg".to_string(),
+                        mime_type: "image/jpeg".to_string(),
+                        data: b"\xFF\xD8\xFF\xE0mock".to_vec(),
+                    },
+                );
+            }
+            for (id, title, blocks) in sections {
+                book.sections.push(Section { id, title, blocks });
+            }
+            book.normalize();
+            let once = section_snapshot(&book);
+            book.normalize();
+            let twice = section_snapshot(&book);
+            prop_assert_eq!(once, twice);
+        }
+    }
+}

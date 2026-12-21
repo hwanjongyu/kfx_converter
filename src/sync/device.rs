@@ -2230,3 +2230,114 @@ mod tests {
         assert_eq!(info.documents_dir, docs);
     }
 }
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        // INV: SYS-8, commit b1b2cd2
+        #[test]
+        fn prop_unescape_proc_mounts_field_never_panics(raw in ".{0,128}") {
+            let out = unescape_proc_mounts_field(&raw);
+            prop_assert!(std::str::from_utf8(out.as_bytes()).is_ok());
+            // Sanity check known octal escapes always decode properly when present.
+            let sample = format!(r"{raw}\040\011\012\134");
+            let dec = unescape_proc_mounts_field(&sample);
+            prop_assert!(dec.ends_with(" \t\n\\"));
+        }
+
+        // INV: SYS-8, commit b1b2cd2
+        #[test]
+        fn prop_find_mount_source_in_mounts_never_panics(
+            content in ".{0,160}",
+            target in "/[a-zA-Z0-9_ /-]{1,24}",
+        ) {
+            let _ = find_mount_source_in_mounts(&content, Path::new(&target));
+        }
+
+        // INV: SYS-9, commit b1b2cd2
+        #[test]
+        fn prop_compute_storage_gb_overflow_free(
+            block_size in any::<u64>(),
+            total_blocks in any::<u64>(),
+            avail_blocks in any::<u64>(),
+        ) {
+            let (used_gb, total_gb) = compute_storage_gb(block_size, total_blocks, avail_blocks);
+            prop_assert!(used_gb.is_finite() && used_gb >= 0.0);
+            prop_assert!(total_gb.is_finite() && total_gb >= 0.0);
+            if avail_blocks <= total_blocks {
+                prop_assert!(used_gb <= total_gb + 1e-4, "used={used_gb} > total={total_gb}");
+            }
+        }
+
+        // INV: SYS-10, commit b1b2cd2 (Linux udisksctl /dev/ block path validation)
+        #[test]
+        fn prop_build_linux_udisks_unmount_command_validation(dev in ".{0,64}") {
+            let res = build_linux_udisks_unmount_command(&dev);
+            let must_reject = dev.is_empty()
+                || dev.contains('\0')
+                || !dev.starts_with("/dev/")
+                || Path::new(&dev).components().any(|c| matches!(c, std::path::Component::ParentDir))
+                || Path::new(&dev)
+                    .strip_prefix("/dev")
+                    .ok()
+                    .is_none_or(|rel| !rel.components().any(|c| matches!(c, std::path::Component::Normal(_))));
+            if must_reject {
+                prop_assert!(res.is_err(), "expected rejection for {dev:?}");
+            } else {
+                prop_assert!(res.is_ok(), "expected accept for {dev:?}");
+            }
+        }
+
+        // INV: SYS-10, commit 40af9c8 (macOS diskutil unmount path validation)
+        #[test]
+        fn prop_build_macos_eject_command_validation(raw in ".{0,64}") {
+            let path = Path::new(&raw);
+            let res = build_macos_eject_command(path);
+            let must_reject = raw.is_empty()
+                || raw.contains('\0')
+                || !raw.starts_with('/')
+                || path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+                || !path.components().any(|c| matches!(c, std::path::Component::Normal(_)));
+            if must_reject {
+                prop_assert!(res.is_err(), "expected rejection for {raw:?}");
+            } else {
+                prop_assert!(res.is_ok(), "expected accept for {raw:?}");
+            }
+        }
+
+        // INV: SYS-10, commit 5d79461 (Windows drive root and volume device path helpers)
+        #[test]
+        fn prop_windows_drive_helpers_never_panic(raw in ".{0,64}") {
+            let root = windows_drive_root_for_api(Path::new(&raw));
+            if !raw.is_empty() {
+                prop_assert!(root.ends_with('\\'), "expected trailing backslash for {raw:?} -> {root:?}");
+            }
+            if let Some(vol) = windows_volume_device_path(Path::new(&raw)) {
+                prop_assert!(vol.starts_with(r"\\.\") && vol.ends_with(':'));
+                prop_assert_eq!(vol.len(), 6);
+            }
+        }
+
+        // INV: SYS-10, commit 5d79461 (explicit drive letters always produce X:\)
+        #[test]
+        fn prop_windows_drive_root_canonical_letter(
+            letter in b'a'..=b'z',
+            upper in any::<bool>(),
+            rest in prop_oneof![
+                Just(""),
+                Just("\\"),
+                Just("/"),
+                Just("\\Books\\a.kfx"),
+                Just("/foo"),
+            ],
+        ) {
+            let ch = if upper { letter.to_ascii_uppercase() as char } else { letter as char };
+            let input = format!("{ch}:{rest}");
+            let expected = format!("{}:\\", ch.to_ascii_uppercase());
+            prop_assert_eq!(windows_drive_root_for_api(Path::new(&input)), expected);
+        }
+    }
+}

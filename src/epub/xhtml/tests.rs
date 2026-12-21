@@ -2329,3 +2329,89 @@ fn test_hidden_footnote_wrapper_and_pagebreak_anchor_preserved() {
         "Hidden footnote inside <div hidden> must be extracted"
     );
 }
+
+// INV: WEB-1, commit 0f5617c (exhaustive combinatorial matrix for is_non_body_nav)
+#[test]
+fn test_is_non_body_nav_exhaustive_matrix() {
+    use quick_xml::events::BytesStart;
+
+    let tags = [b"nav".as_slice(), b"div", b"section", b"aside"];
+    let types = [
+        ("", false, false),
+        ("landmarks", true, false),
+        ("LANDMARKS", true, false),
+        ("page-list", true, false),
+        ("pagelist", true, false),
+        ("doc-pagelist", true, false),
+        ("toc", false, true),
+        ("DOC-TOC", false, true),
+        ("toc landmarks", true, true),
+        ("footnote", false, false),
+        ("doc-pagebreak", false, false),
+    ];
+    let attr_keys = ["epub:type", "role"];
+    let styles = [
+        ("", false),
+        ("display:none", true),
+        ("display: none;", true),
+        ("color:red", false),
+    ];
+
+    for tag in tags {
+        for (val, is_non_body_type, is_toc) in types {
+            for attr_key in attr_keys {
+                for hidden in [false, true] {
+                    for (style, is_display_none) in styles {
+                        let mut elem = BytesStart::new(std::str::from_utf8(tag).unwrap());
+                        if !val.is_empty() {
+                            elem.push_attribute((attr_key, val));
+                        }
+                        if hidden {
+                            elem.push_attribute(("hidden", ""));
+                        }
+                        if !style.is_empty() {
+                            elem.push_attribute(("style", style));
+                        }
+                        let expected = tag == b"nav"
+                            && (is_non_body_type || ((hidden || is_display_none) && !is_toc));
+                        assert_eq!(
+                            super::helpers::is_non_body_nav(tag, &elem),
+                            expected,
+                            "mismatch for tag={:?} {attr_key}={val:?} hidden={hidden} style={style:?}",
+                            std::str::from_utf8(tag)
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+// INV: WEB-2, commits be7ab6b, 6c12ee3, 17d4bf7 (ruby/list/table truncation properties)
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn prop_ruby_flushing_across_block_boundaries_preserves_text(
+            base in "[a-zA-Z漢]{1,8}",
+            rt in "[a-zA-Zあ]{1,8}",
+            close_ruby in any::<bool>(),
+            boundary in prop_oneof![Just("</p><p>"), Just("</li><li>"), Just("</td><td>"), Just("")],
+        ) {
+            let xhtml = format!(
+                "<html><body><p>pre<ruby>{base}<rt>{rt}</rt>{}{boundary}post</p></body></html>",
+                if close_ruby { "</ruby>" } else { "" }
+            );
+            let blocks = parse_xhtml_blocks(&xhtml);
+            let text = collect_all_block_text(&blocks);
+            prop_assert!(text.contains("pre"), "missing 'pre' in {text:?}");
+            prop_assert!(text.contains(&base), "missing base {base:?} in {text:?}");
+            prop_assert!(text.contains("post"), "missing 'post' in {text:?}");
+        }
+    }
+}

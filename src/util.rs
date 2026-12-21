@@ -496,3 +496,89 @@ mod tests {
         assert_eq!(label_2h, "2h ago");
     }
 }
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+    use quick_xml::Reader as XmlReader;
+    use quick_xml::events::Event;
+
+    proptest! {
+        // INV: WEB-3, commit 55507b4
+        #[test]
+        fn prop_decode_percent_never_panics_and_unreserved_fixed_point(s in ".{0,128}") {
+            let decoded = decode_percent(&s);
+            prop_assert!(std::str::from_utf8(decoded.as_bytes()).is_ok());
+            if !s.contains('%') {
+                prop_assert_eq!(decoded, s);
+            }
+        }
+
+        // INV: WEB-4, commit 55507b4
+        #[test]
+        fn prop_collapse_and_resolve_zip_path_confinement(
+            base in "[a-zA-Z0-9_/.-]{0,32}",
+            rel in "[a-zA-Z0-9_/\\\\.-]{0,48}",
+        ) {
+            for out in [collapse_zip_path(&rel), resolve_zip_path(&base, &rel)] {
+                prop_assert!(!out.starts_with('/'), "leading slash in {out:?}");
+                prop_assert!(!out.contains("//"), "empty segment in {out:?}");
+                for seg in out.split('/') {
+                    prop_assert_ne!(seg, ".", "dot segment in {:?}", out);
+                    prop_assert_ne!(seg, "..", "parent segment in {:?}", out);
+                }
+            }
+        }
+
+        // INV: WEB-5, commit 55507b4
+        #[test]
+        fn prop_decode_html_entities_never_panics_and_no_nul_from_numeric(s in ".{0,128}") {
+            let out = decode_html_entities(&s);
+            prop_assert!(std::str::from_utf8(out.as_bytes()).is_ok());
+            if !s.contains('\0') {
+                prop_assert!(!out.contains('\0'), "NUL injected from {s:?} -> {out:?}");
+            }
+        }
+
+        // INV: WEB-GAP-1 (probe: resolve_zip_path does not percent-decode or normalize base_dir backslashes)
+        #[test]
+        fn probe_web_gap_1_resolve_zip_path_precondition(
+            tail in "[a-z]{1,8}",
+        ) {
+            let resolved = resolve_zip_path("OEBPS", &format!("%2e%2e/{tail}"));
+            let after_decode = decode_percent(&resolved);
+            // Current behavior: percent-encoded traversal survives collapse_zip_path when decoded AFTER resolve.
+            prop_assert!(after_decode.contains("../"), "expected traversal after late decode: {after_decode:?}");
+
+            // Backslash in base_dir is NOT normalized (only relative_path replaces '\\').
+            let bs_resolved = resolve_zip_path(r"OEBPS\sub", &tail);
+            prop_assert!(bs_resolved.contains('\\'), "base_dir backslash kept: {bs_resolved:?}");
+        }
+    }
+
+    // INV: WEB-5, WEB-GAP-2 (probe NUL handling in decode_html_entities vs decode_general_ref)
+    #[test]
+    fn probe_web_gap_2_nul_char_ref_asymmetry() {
+        // decode_html_entities explicitly filters out cp == 0.
+        assert_eq!(decode_html_entities("a&#0;b"), "a&#0;b");
+        assert_eq!(decode_html_entities("a&#x0;b"), "a&#x0;b");
+        assert!(!decode_html_entities("a&#0;b&#x0;c").contains('\0'));
+
+        // Probe quick-xml 0.42 `decode_general_ref` directly via XmlReader on "&#0;" and "&#x0;".
+        // quick-xml 0.42 rejects code point 0 with `ParseCharRefError::IllegalCharacter(0)`, so
+        // `decode_general_ref` preserves the literal entity verbatim (matching `decode_html_entities`).
+        for (xml, expected) in [("<p>&#0;</p>", "&#0;"), ("<p>&#x0;</p>", "&#x0;")] {
+            let mut reader = XmlReader::from_str(xml);
+            let mut out = String::new();
+            while let Ok(ev) = reader.read_event() {
+                match ev {
+                    Event::GeneralRef(e) => out.push_str(&decode_general_ref(&e)),
+                    Event::Eof => break,
+                    _ => {}
+                }
+            }
+            assert_eq!(out, expected);
+        }
+    }
+}

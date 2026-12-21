@@ -1701,3 +1701,25 @@ mod tests {
         assert!(dict.lookup("abstruse", 3).is_some());
     }
 }
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        // INV: WW-3, commits 674f011, 6b0d36c
+        #[test]
+        fn prop_ends_in_single_vowel_consonant_sound(s in ".{0,24}") {
+            let res = ends_in_single_vowel_consonant(&s);
+            let bytes = s.as_bytes();
+            let expected = bytes.len() >= 2
+                && bytes[bytes.len() - 1].is_ascii_alphabetic()
+                && !is_ascii_vowel(bytes[bytes.len() - 1])
+                && !matches!(bytes[bytes.len() - 1], b'w' | b'x' | b'y')
+                && is_ascii_vowel(bytes[bytes.len() - 2])
+                && (bytes.len() == 2 || !is_ascii_vowel(bytes[bytes.len() - 3]));
+            prop_assert_eq!(res, expected);
+        }
+    }
+}

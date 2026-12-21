@@ -2479,3 +2479,123 @@ mod tests {
         assert_eq!(parse_gio_list_line("only_two\t(regular)"), None);
     }
 }
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+    use std::ffi::OsStr;
+
+    proptest! {
+        // INV: SYS-5, commits 025a7d0, 55507b4
+        #[test]
+        fn prop_is_gvfs_mtp_path_with_component_anchoring(
+            uid in 0u32..=65535,
+            host in "[a-zA-Z0-9_=-]{1,24}",
+            prefix in "[a-zA-Z0-9_]{1,12}",
+        ) {
+            // Valid anchored GVFS MTP path under /run/user/{uid}/gvfs/mtp:{host}
+            let valid = PathBuf::from(format!("/run/user/{uid}/gvfs/mtp:{host}/Internal Storage"));
+            prop_assert!(is_gvfs_mtp_path_with(&valid, uid, None));
+
+            // Arbitrary substring spoofing must NOT match.
+            let spoofed = PathBuf::from(format!("/{prefix}/gvfs/mtp:{host}/documents"));
+            prop_assert!(!is_gvfs_mtp_path_with(&spoofed, uid, None));
+
+            // Parent traversal escape must NOT match.
+            let traversal = PathBuf::from(format!("/run/user/{uid}/gvfs/mtp:{host}/../other"));
+            prop_assert!(!is_gvfs_mtp_path_with(&traversal, uid, None));
+
+            // Empty mtp: mount name must NOT match.
+            let empty_mount = PathBuf::from(format!("/run/user/{uid}/gvfs/mtp:/docs"));
+            prop_assert!(!is_gvfs_mtp_path_with(&empty_mount, uid, None));
+
+            // Validated XDG_RUNTIME_DIR anchor works.
+            let xdg = format!("/tmp/rt_{prefix}");
+            let xdg_valid = PathBuf::from(format!("{xdg}/gvfs/mtp:{host}/docs"));
+            prop_assert!(is_gvfs_mtp_path_with(&xdg_valid, uid, Some(OsStr::new(&xdg))));
+
+            // Relative XDG_RUNTIME_DIR is ignored.
+            let rel_xdg = format!("relative/{prefix}");
+            let rel_path = PathBuf::from(format!("{rel_xdg}/gvfs/mtp:{host}/docs"));
+            prop_assert!(!is_gvfs_mtp_path_with(&rel_path, uid, Some(OsStr::new(&rel_xdg))));
+        }
+
+        // INV: SYS-6, commits 5d79461, 55507b4
+        #[test]
+        fn prop_gio_uri_segment_encoding_and_validation(seg in ".{0,64}") {
+            let res = encode_gio_uri_segment(&seg);
+            let must_reject = seg.is_empty()
+                || seg == "."
+                || seg == ".."
+                || seg.contains('/')
+                || seg.contains('\\')
+                || seg.contains('\0');
+            if must_reject {
+                prop_assert!(res.is_err());
+            } else {
+                let encoded = res.expect("valid segment must encode");
+                prop_assert!(
+                    encoded.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'%')),
+                    "unexpected char in encoded GIO segment: {encoded:?}"
+                );
+                prop_assert_eq!(crate::util::decode_percent(&encoded), seg);
+                prop_assert!(validate_gio_uri_segment_raw(&encoded).is_ok());
+            }
+        }
+
+        // INV: SYS-6, commit 55507b4
+        #[test]
+        fn prop_validate_gio_uri_prefix_and_join(
+            scheme in prop_oneof![Just("mtp://"), Just("gio://"), Just("http://"), Just("file://"), Just("")],
+            authority in "[a-zA-Z0-9_=-]{0,16}",
+            seg in "[a-zA-Z0-9 _#?-]{1,20}",
+        ) {
+            let uri = format!("{scheme}{authority}");
+            let ok = validate_gio_uri_prefix(&uri, false);
+            if matches!(scheme, "mtp://" | "gio://") && !authority.is_empty() {
+                prop_assert!(ok.is_ok());
+                let joined = join_path_or_gio_uri(Path::new(&uri), &seg).expect("join valid segment");
+                let joined_str = joined.to_string_lossy();
+                prop_assert!(joined_str.starts_with(scheme));
+                prop_assert!(!joined_str.contains(' '));
+                prop_assert!(!joined_str.contains('#'));
+                prop_assert!(!joined_str.contains('?'));
+            } else {
+                prop_assert!(ok.is_err());
+            }
+        }
+
+        // INV: SYS-7, commit 164f441 (actual contract: parse_gio_list_line never panics;
+        // defaults non-numeric size to 0 and unknown kind to GioEntryKind::Other)
+        #[test]
+        fn prop_parse_gio_list_line_total_safety(line in ".{0,128}") {
+            if let Some((name, _bytes, _kind)) = parse_gio_list_line(&line) {
+                prop_assert!(!name.is_empty());
+            }
+        }
+
+        // INV: SYS-GAP-1 (probe is_dos_reserved ASCII whitespace & clamp_and_trim_filename UTF-8 boundary)
+        #[test]
+        fn probe_sys_gap_1_clamp_and_dos_reserved_unicode_ws(
+            mut s in ".{0,200}",
+            max_bytes in 0usize..=160,
+        ) {
+            clamp_and_trim_filename(&mut s, max_bytes);
+            prop_assert!(s.len() <= max_bytes);
+            prop_assert!(std::str::from_utf8(s.as_bytes()).is_ok());
+            prop_assert!(!s.ends_with('.') && !s.ends_with('_') && !s.ends_with(' '));
+        }
+    }
+
+    // INV: SYS-GAP-1 (explicit check of Unicode whitespace gap in is_dos_reserved)
+    #[test]
+    fn probe_sys_gap_1_is_dos_reserved_ascii_vs_unicode_ws() {
+        assert!(is_dos_reserved("CON "));
+        assert!(is_dos_reserved("CON\t.txt"));
+        // Current behavior: is_dos_reserved checks is_ascii_whitespace() only.
+        assert!(!is_dos_reserved("CON\u{00A0}.txt"));
+        assert!(!is_dos_reserved("CON\u{200B}"));
+        assert_eq!(sanitize_filename("CON\u{00A0}.txt"), "CON\u{00A0}.txt");
+    }
+}

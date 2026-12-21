@@ -349,3 +349,49 @@ impl CoverOptimizer {
         rgb
     }
 }
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        // INV: KFX-11, commits 34fc9f6, 6c12ee3
+        #[test]
+        fn prop_inspect_jpeg_sof_arbitrary_bytes_never_panic(
+            bytes in prop::collection::vec(any::<u8>(), 0..=256)
+        ) {
+            let _ = inspect_jpeg_sof(&bytes);
+        }
+
+        // INV: KFX-11, commit 6c12ee3 (all non-0xC0 SOF markers flagged non_baseline)
+        #[test]
+        fn prop_inspect_jpeg_sof_marker_classification(
+            marker in prop_oneof![
+                0xC0u8..=0xC3u8,
+                0xC5u8..=0xC7u8,
+                0xC9u8..=0xCBu8,
+                0xCDu8..=0xCFu8,
+            ],
+            channels in prop_oneof![Just(1u8), Just(3u8), Just(4u8)],
+        ) {
+            // SOI + SOF<n> (seg_len = 8 + 3*channels) + minimal body + EOI.
+            let seg_len: u16 = 11;
+            let mut jpeg = vec![0xFF, 0xD8, 0xFF, marker];
+            jpeg.extend_from_slice(&seg_len.to_be_bytes());
+            jpeg.extend_from_slice(&[8, 0, 1, 0, 1, channels, 1, 0x11, 0]);
+            jpeg.extend_from_slice(&[0xFF, 0xD9]);
+            let (progressive, non_baseline) = inspect_jpeg_sof(&jpeg);
+            let expect_progressive = matches!(marker, 0xC2 | 0xC6 | 0xCA | 0xCE);
+            prop_assert_eq!(progressive, expect_progressive);
+            if marker != 0xC0 || channels == 4 {
+                prop_assert!(
+                    non_baseline,
+                    "marker=0x{marker:02X}, channels={channels} must set non_baseline=true"
+                );
+            } else {
+                prop_assert!(!non_baseline);
+            }
+        }
+    }
+}

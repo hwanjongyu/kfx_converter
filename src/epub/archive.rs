@@ -874,3 +874,100 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+    use std::io::{Cursor, Write};
+    use zip::ZipWriter;
+    use zip::write::SimpleFileOptions;
+
+    proptest! {
+        // INV: WEB-6, commit be7ab6b
+        #[test]
+        fn prop_decompression_budget_charge_no_overflow_and_bounds(
+            max_total in 0u64..=(2 * MIN_AGGREGATE_RATIO_CHECK_BYTES),
+            ops in prop::collection::vec((any::<bool>(), any::<u64>()), 0..=32),
+        ) {
+            let mut budget = DecompressionBudget::new(max_total);
+            for (is_comp, bytes) in ops {
+                if is_comp {
+                    let prev = budget.total_compressed;
+                    budget.charge_compressed(bytes);
+                    prop_assert!(budget.total_compressed >= prev);
+                } else {
+                    let prev = budget.total_decompressed;
+                    if budget.charge(bytes).is_ok() {
+                        prop_assert!(budget.total_decompressed <= max_total);
+                        prop_assert_eq!(budget.total_decompressed, prev.checked_add(bytes).unwrap());
+                        if budget.total_decompressed > MIN_AGGREGATE_RATIO_CHECK_BYTES {
+                            prop_assert!(budget.total_compressed > 0);
+                            let ratio = (budget.total_decompressed as f64)
+                                / (budget.total_compressed as f64);
+                            prop_assert!(ratio <= MAX_COMPRESSION_RATIO);
+                        }
+                    } else {
+                        // Rejected charge leaves total_decompressed unchanged.
+                        prop_assert_eq!(budget.total_decompressed, prev);
+                    }
+                }
+            }
+        }
+
+        // INV: WEB-7, commit 5d79461 (ZipEntryIndex::resolve parity & bounds)
+        #[test]
+        fn prop_zip_entry_index_exact_before_fallback_and_in_bounds(
+            raw_keys in prop::collection::btree_set("[a-zA-Z]{2,8}/[a-zA-Z]{2,8}\\.xhtml", 1..=8),
+            reverse in any::<bool>(),
+        ) {
+            let mut keys: Vec<String> = raw_keys.into_iter().collect();
+            if reverse {
+                keys.reverse();
+            }
+            let mut buf = Cursor::new(Vec::new());
+            {
+                let mut zip = ZipWriter::new(&mut buf);
+                let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+                for k in &keys {
+                    zip.start_file(k, opts).unwrap();
+                    zip.write_all(b"x").unwrap();
+                }
+                zip.finish().unwrap();
+            }
+            let archive = ZipArchive::new(Cursor::new(buf.into_inner())).unwrap();
+            let index = ZipEntryIndex::build(&archive);
+            for k in &keys {
+                let resolved = index.resolve(k);
+                prop_assert!(resolved.is_some());
+                let idx = resolved.unwrap();
+                prop_assert!(idx < archive.len());
+                prop_assert_eq!(resolved, archive.index_for_name(k));
+            }
+            prop_assert_eq!(index.resolve(""), None);
+        }
+
+        // INV: WEB-6, commit 55507b4 (CountingReader exact byte count ignoring Seek)
+        #[test]
+        fn prop_counting_reader_tracks_exact_bytes_read(
+            data in prop::collection::vec(any::<u8>(), 0..=512),
+            chunk_sz in 1usize..=64,
+        ) {
+            let counter = Arc::new(AtomicU64::new(0));
+            let mut r = CountingReader::new(Cursor::new(data.clone()), Arc::clone(&counter));
+            let mut buf = vec![0u8; chunk_sz];
+            let mut total = 0u64;
+            loop {
+                let n = r.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                total += n as u64;
+            }
+            // Seek must not affect counted bytes.
+            r.seek(SeekFrom::Start(0)).unwrap();
+            prop_assert_eq!(counter.load(Ordering::Relaxed), data.len() as u64);
+            prop_assert_eq!(total, data.len() as u64);
+        }
+    }
+}
