@@ -9,18 +9,22 @@ pub mod ion;
 pub mod ir;
 pub(crate) mod media;
 pub mod packager;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod pipeline;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod sdr_fs;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod storage;
 pub mod symbols;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod sync;
 pub(crate) mod util;
 pub mod validator;
 
 pub use container::{ChunkEntry, ContainerError, ContainerHeader, KfxContainer, KfxEntity};
-pub use enhancements::{
-    CoverError, CoverOptimizer, WordWiseBuilder, WordWiseGloss, WordWisePacingConfig,
-};
+pub use enhancements::{CoverError, CoverOptimizer};
+#[cfg(not(target_arch = "wasm32"))]
+pub use enhancements::{WordWiseBuilder, WordWiseGloss, WordWisePacingConfig};
 pub use epub::{EpubError, EpubReadOutcome, EpubReader};
 pub use ion::{IonError, IonReader, IonValue, IonWriter, encode_varuint, wrap_enty_header};
 pub use ir::{
@@ -28,12 +32,16 @@ pub use ir::{
     TextFormatFlags,
 };
 pub use packager::{KfxPackager, PackagerError};
+#[cfg(not(target_arch = "wasm32"))]
 pub use pipeline::{
     ConversionOptions, ConversionPipeline, ConversionReport, PipelineError, conversion_log_path,
 };
 pub use symbols::{KFX_SYMBOL_TABLE, KfxSymbol, symbol_id, symbol_name};
+#[cfg(not(target_arch = "wasm32"))]
 pub use sync::{KindleBookFile, KindleSync, SyncError};
-pub use util::{format_file_size, format_relative_time};
+pub use util::format_file_size;
+#[cfg(not(target_arch = "wasm32"))]
+pub use util::format_relative_time;
 pub use validator::{KfxPreflightValidator, ValidationError, ValidationReport};
 
 #[cfg(test)]

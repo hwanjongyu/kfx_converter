@@ -4,15 +4,20 @@
 //! and transformation of EPUB 2/3 documents into `BookIR`.
 
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs::File;
-use std::io::{BufReader, Read};
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::BufReader;
+use std::io::{Cursor, Read, Seek};
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
 use thiserror::Error;
 use zip::ZipArchive;
 
 use crate::css::CssStylesheet;
-use crate::ir::{Block, BookIR, BookMetadata, PageEntry, ResourceAsset, Section, TocItem};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::ir::BookMetadata;
+use crate::ir::{Block, BookIR, PageEntry, ResourceAsset, Section, TocItem};
 
 pub mod archive;
 pub(crate) mod css_style;
@@ -57,6 +62,7 @@ pub struct EpubReader;
 
 impl EpubReader {
     /// Fast-path to extract only metadata (title, author, identifier, language) without parsing chapters or assets.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn read_metadata_from_file<P: AsRef<Path>>(path: P) -> Result<BookMetadata, EpubError> {
         let file = File::open(path)?;
         let reader = BufReader::new(file);
@@ -93,11 +99,13 @@ impl EpubReader {
 
     /// Opens and parses an EPUB file into an unnormalized `BookIR`.
     /// Callers should invoke [`BookIR::normalize`] before packaging or Word Wise generation.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn read_from_file<P: AsRef<Path>>(path: P) -> Result<BookIR, EpubError> {
         Self::read_from_file_with_warnings(path).map(|o| o.book)
     }
 
     /// Opens and parses an EPUB file into an unnormalized `BookIR` alongside any non-fatal warnings.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn read_from_file_with_warnings<P: AsRef<Path>>(
         path: P,
     ) -> Result<EpubReadOutcome, EpubError> {
@@ -105,7 +113,7 @@ impl EpubReader {
     }
 
     /// Opens and parses an EPUB file enforcing a caller-specified cumulative uncompressed budget.
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn read_from_file_with_total_limit<P: AsRef<Path>>(
         path: P,
         max_total_bytes: u64,
@@ -113,12 +121,28 @@ impl EpubReader {
         Self::read_from_file_with_total_limit_and_warnings(path, max_total_bytes).map(|o| o.book)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn read_from_file_with_total_limit_and_warnings<P: AsRef<Path>>(
         path: P,
         max_total_bytes: u64,
     ) -> Result<EpubReadOutcome, EpubError> {
         let file = File::open(path)?;
         let reader = BufReader::new(file);
+        Self::read_from_reader_with_total_limit_and_warnings(reader, max_total_bytes)
+    }
+
+    /// Parses an EPUB archive from any seekable reader alongside any non-fatal warnings.
+    pub fn read_from_reader_with_warnings<R: Read + Seek>(
+        reader: R,
+    ) -> Result<EpubReadOutcome, EpubError> {
+        Self::read_from_reader_with_total_limit_and_warnings(reader, MAX_EPUB_UNCOMPRESSED_TOTAL)
+    }
+
+    /// Parses an EPUB archive from any seekable reader under an explicit cumulative budget.
+    pub(crate) fn read_from_reader_with_total_limit_and_warnings<R: Read + Seek>(
+        reader: R,
+        max_total_bytes: u64,
+    ) -> Result<EpubReadOutcome, EpubError> {
         let (mut archive, stream_counter) = archive::open_counted_zip_archive(reader)?;
         let mut warnings = Vec::new();
         let book = Self::read_from_archive_inner(
@@ -129,6 +153,11 @@ impl EpubReader {
             Some(&mut warnings),
         )?;
         Ok(EpubReadOutcome { book, warnings })
+    }
+
+    /// Parses an EPUB archive directly from an in-memory byte slice alongside any non-fatal warnings.
+    pub fn read_from_bytes_with_warnings(bytes: &[u8]) -> Result<EpubReadOutcome, EpubError> {
+        Self::read_from_reader_with_warnings(Cursor::new(bytes))
     }
 
     /// Parses a counted EPUB `ZipArchive` under an explicit cumulative decompression budget.

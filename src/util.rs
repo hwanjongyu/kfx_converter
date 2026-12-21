@@ -423,6 +423,7 @@ pub fn format_file_size(bytes: u64) -> String {
 }
 
 /// Formats a `SystemTime` into `(unix_timestamp_secs, compact_relative_label)`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn format_relative_time(time: std::time::SystemTime) -> (u64, String) {
     let ts = time
         .duration_since(std::time::UNIX_EPOCH)
@@ -475,12 +476,16 @@ mod tests {
     }
 
     #[test]
-    fn test_format_file_size_and_relative_time() {
+    fn test_format_file_size() {
         assert_eq!(format_file_size(0), "0 KB");
         assert_eq!(format_file_size(2048), "2 KB");
         assert_eq!(format_file_size(1024 * 1024), "1.0 MB");
         assert_eq!(format_file_size(2 * 1024 * 1024 + 512 * 1024), "2.5 MB");
+    }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn test_format_relative_time() {
         let now = std::time::SystemTime::now();
         let (ts, label) = format_relative_time(now);
         assert!(ts > 0);

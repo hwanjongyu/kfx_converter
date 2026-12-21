@@ -210,3 +210,40 @@ jobs:
 
       - name: Audit Cargo.lock for security advisories
         run: cargo audit
+
+  # =========================================================================
+  # 6. Browser Demo Verification: WASM Build & Node.js v22 E2E Test
+  # =========================================================================
+  wasm-demo:
+    name: WASM Browser Demo (wasm32 + Node 22)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust toolchain (wasm32-unknown-unknown)
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+
+      - name: Build and validate WASM browser demo
+        run: python3 scripts/build_wasm_demo.py --out-dir dist/web --validate
+
+      - name: Run Node.js WASM E2E test
+        env:
+          WASM_PATH: dist/web/kfx_converter_wasm.wasm
+        run: node --test tests/test_wasm_demo.mjs

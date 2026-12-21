@@ -2,8 +2,10 @@
 //! Implements binary packing/unpacking of the KFX container format compliant with Amazon Kindle OS.
 
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 use thiserror::Error;
 
@@ -14,6 +16,7 @@ pub const KFX_MAGIC: &[u8; 4] = b"CONT";
 pub const KFX_ENTITY_MAGIC: &[u8; 4] = b"ENTY";
 pub const MAX_CONTAINER_INFO_BYTES: u32 = 64 * 1024;
 pub const MAX_ENTY_HEADER_LEN: usize = 64 * 1024;
+pub const MAX_MEMORY_CONTAINER_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Error, Debug)]
 pub enum ContainerError {
@@ -56,17 +59,80 @@ pub struct KfxEntity {
 }
 
 #[derive(Debug)]
+enum ContainerSource {
+    #[cfg(not(target_arch = "wasm32"))]
+    File(File),
+    Memory(Cursor<Vec<u8>>),
+}
+
+impl ContainerSource {
+    fn len(&self) -> io::Result<u64> {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::File(file) => Ok(file.metadata()?.len()),
+            Self::Memory(cursor) => Ok(cursor.get_ref().len() as u64),
+        }
+    }
+}
+
+impl Read for ContainerSource {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::File(file) => file.read(buf),
+            Self::Memory(cursor) => cursor.read(buf),
+        }
+    }
+}
+
+impl Seek for ContainerSource {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::File(file) => file.seek(pos),
+            Self::Memory(cursor) => cursor.seek(pos),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct KfxContainer {
     pub header: ContainerHeader,
     pub chunks: Vec<ChunkEntry>,
-    reader: File,
+    reader: ContainerSource,
 }
 
 impl KfxContainer {
     /// Opens and validates a KFX container from disk.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, ContainerError> {
-        let mut file = File::open(path)?;
-        let file_len = file.metadata()?.len();
+        let file = File::open(path)?;
+        Self::parse_from_source(ContainerSource::File(file))
+    }
+
+    /// Parses and validates a KFX container directly from an in-memory byte slice.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ContainerError> {
+        if bytes.len() as u64 > MAX_MEMORY_CONTAINER_BYTES {
+            return Err(ContainerError::CorruptedHeader(format!(
+                "Container size ({} bytes) exceeds {} byte safety limit",
+                bytes.len(),
+                MAX_MEMORY_CONTAINER_BYTES
+            )));
+        }
+        Self::parse_from_source(ContainerSource::Memory(Cursor::new(bytes.to_vec())))
+    }
+
+    /// Parses and validates a KFX container from any seekable reader (bounded to 256 MiB).
+    pub fn from_reader<R: Read + Seek>(reader: R) -> Result<Self, ContainerError> {
+        let mut buf = Vec::new();
+        reader
+            .take(MAX_MEMORY_CONTAINER_BYTES + 1)
+            .read_to_end(&mut buf)?;
+        Self::from_bytes(&buf)
+    }
+
+    fn parse_from_source(mut file: ContainerSource) -> Result<Self, ContainerError> {
+        let file_len = file.len()?;
         if file_len < 18 {
             return Err(ContainerError::CorruptedHeader(format!(
                 "File too small to be a KFX container ({} bytes)",
@@ -342,7 +408,7 @@ impl KfxContainer {
 
     /// Reads the raw payload bytes for a specific chunk entry, stripping any ENTY envelope if present.
     pub fn read_chunk(&mut self, chunk: &ChunkEntry) -> Result<Vec<u8>, ContainerError> {
-        let file_len = self.reader.metadata()?.len();
+        let file_len = self.reader.len()?;
         if chunk
             .offset
             .checked_add(chunk.length)

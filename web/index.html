@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none';">
+  <title>kfx-converter — Zero-Install Browser Demo (WebAssembly)</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <div class="container">
+    <header class="site-header">
+      <div class="header-top">
+        <h1>kfx-converter <span id="wasm-version" class="version-pill">WASM</span></h1>
+        <span class="privacy-badge" aria-label="Privacy guarantee">
+          100% Local in Your Browser — No Files Uploaded
+        </span>
+      </div>
+      <p class="subtitle">
+        Convert DRM-free EPUB files to native Amazon KFX or inspect KFX containers directly in client memory using WebAssembly.
+      </p>
+    </header>
+
+    <div id="status-banner" class="banner banner-info" role="status" aria-live="polite">
+      Loading WebAssembly engine…
+    </div>
+
+    <div class="tablist" role="tablist" aria-label="Tool mode">
+      <button
+        id="tab-convert"
+        class="tab-btn"
+        type="button"
+        role="tab"
+        aria-selected="true"
+        aria-controls="panel-convert"
+      >
+        Convert EPUB → KFX
+      </button>
+      <button
+        id="tab-inspect"
+        class="tab-btn"
+        type="button"
+        role="tab"
+        aria-selected="false"
+        aria-controls="panel-inspect"
+        tabindex="-1"
+      >
+        Inspect .kfx Container
+      </button>
+    </div>
+
+    <main>
+      <section id="panel-convert" class="panel" role="tabpanel" aria-labelledby="tab-convert">
+        <div id="epub-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Drop an EPUB file or click to choose one">
+          <p class="dropzone-title">Drop an <code>.epub</code> file here</p>
+          <p class="dropzone-hint">or click to browse — files never leave your device</p>
+          <p id="epub-file-info" class="file-info" hidden></p>
+        </div>
+        <input id="epub-input" type="file" accept=".epub,application/epub+zip" hidden>
+
+        <div class="controls-row">
+          <label class="field-label" for="content-type">
+            Content type:
+            <select id="content-type">
+              <option value="EBOK" selected>EBOK (Book / lockscreen cover)</option>
+              <option value="PDOC">PDOC (Personal document)</option>
+            </select>
+          </label>
+          <button id="convert-btn" class="btn btn-primary" type="button" disabled>
+            Convert to KFX
+          </button>
+          <button id="reset-convert-btn" class="btn btn-secondary" type="button" hidden>
+            Reset
+          </button>
+        </div>
+
+        <div id="convert-warning" class="banner banner-warning" role="alert" hidden></div>
+
+        <div id="convert-result" class="card" hidden>
+          <div class="card-header">
+            <h2>Conversion Complete</h2>
+            <div class="action-group">
+              <button id="download-btn" class="btn btn-primary" type="button">
+                Download .kfx
+              </button>
+              <button id="inspect-output-btn" class="btn btn-secondary" type="button">
+                Inspect Output
+              </button>
+            </div>
+          </div>
+          <dl id="metadata-list" class="meta-grid"></dl>
+          <div id="warnings-box" class="warnings-box" hidden>
+            <h3>Warnings</h3>
+            <ul id="warnings-list"></ul>
+          </div>
+        </div>
+      </section>
+
+      <section id="panel-inspect" class="panel" role="tabpanel" aria-labelledby="tab-inspect" hidden>
+        <div id="kfx-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Drop a KFX file or click to choose one">
+          <p class="dropzone-title">Drop a <code>.kfx</code> file here</p>
+          <p class="dropzone-hint">or click to browse — parses header and bcIndexTab locally</p>
+          <p id="kfx-file-info" class="file-info" hidden></p>
+        </div>
+        <input id="kfx-input" type="file" accept=".kfx" hidden>
+
+        <div id="inspect-result" class="card" hidden>
+          <div class="card-header">
+            <h2>Container Summary</h2>
+            <input
+              id="chunk-filter"
+              class="filter-input"
+              type="search"
+              placeholder="Filter by type name or entity ID…"
+              aria-label="Filter chunks by type name or entity ID"
+            >
+          </div>
+          <div id="header-cards" class="summary-cards"></div>
+          <div class="table-wrap">
+            <table class="chunk-table">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>Entity ID</th>
+                  <th>Type Name</th>
+                  <th>Symbol ID</th>
+                  <th>Offset</th>
+                  <th>Length</th>
+                </tr>
+              </thead>
+              <tbody id="chunk-tbody"></tbody>
+            </table>
+          </div>
+          <p id="chunk-count-note" class="muted-note"></p>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <p>
+        <strong>Note:</strong> Word Wise (<code>.kll</code>) sidecar generation and USB/MTP Kindle sync require the native <code>kfx-conv</code> CLI, <code>kfx-studio</code> GUI, or Calibre plugin.
+      </p>
+      <p>
+        <strong>Disclaimer:</strong> <code>kfx-converter</code> is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Amazon.com, Inc. “Amazon”, “Kindle”, and “KFX” are trademarks of Amazon.com, Inc. or its affiliates. Intended strictly for personal use with DRM-free e-books (not for KDP commercial publishing).
+      </p>
+    </footer>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

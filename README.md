@@ -80,7 +80,8 @@ kfx_converter/
 ├── Cargo.toml                           # Package configuration and feature flags
 ├── build.rs                             # OUT_DIR Linux native library locator & Windows PE resources
 ├── .github/workflows/
-│   ├── ci.yml                           # Multi-platform (Linux, macOS, Windows) CI lint/test/coverage/docs pipeline
+│   ├── ci.yml                           # Multi-platform (Linux, macOS, Windows) CI lint/test/coverage/docs/wasm pipeline
+│   ├── pages.yml                        # GitHub Pages deployment workflow for WASM browser demo
 │   └── release.yml                      # Test-gated cross-platform release & package-manager publishing workflow
 ├── calibre-plugin/
 │   ├── __init__.py                      # Calibre OutputFormatPlugin (`KfxConverterOutput`)
@@ -92,10 +93,21 @@ kfx_converter/
 │   └── README.md                        # Maintainer guide for Homebrew, Scoop, and WinGet distribution
 ├── scripts/
 │   ├── build_calibre_plugin.py          # Deterministic, bytecode-free Calibre plugin ZIP builder
+│   ├── build_wasm_demo.py               # Pure-stdlib WASM browser demo builder & validator
 │   └── generate_package_manifests.py    # Pure-stdlib generator & validator for Homebrew, Scoop, and WinGet manifests
+├── wasm/
+│   ├── Cargo.toml                       # Raw C-ABI wasm32 cdylib bridge crate (`kfx-converter-wasm`)
+│   └── src/lib.rs                       # In-memory EPUB→KFX / inspect C-ABI exports
+├── web/
+│   ├── index.html                       # Zero-dependency browser demo UI (strict CSP, no CDN)
+│   ├── style.css                        # Responsive light/dark styling
+│   ├── kfx-wasm.js                      # Dual browser + Node 22 ES module wrapper (raw C-ABI)
+│   ├── app.js                           # textContent-only DOM controller
+│   └── README.md                        # Local build, preview, and privacy architecture notes
 ├── tests/
 │   ├── test_calibre_plugin.py           # Unit tests & optional live Calibre E2E test for plugin
-│   └── test_package_manifests.py        # Unit tests and release.yml matrix cross-check for manifest generator
+│   ├── test_package_manifests.py        # Unit tests and release.yml matrix cross-check for manifest generator
+│   └── test_wasm_demo.mjs               # Node.js v22 E2E test against compiled WASM module
 ├── src/
 │   ├── lib.rs                           # Core library definitions and re-exports
 │   ├── main.rs                          # CLI entry point (`kfx-conv`)
@@ -203,6 +215,15 @@ kfx_converter/
   ```
 - **Prebuilt Archives (GitHub Releases):**
   Download the archive and `checksums.txt` for your platform (`x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, or `x86_64-pc-windows-msvc`) from the [Releases page](https://github.com/hwanjongyu/kfx_converter/releases).
+
+### Zero-Install Browser Demo (WebAssembly)
+
+Convert DRM-free EPUB files to KFX or inspect `.kfx` containers **100% locally in your browser** via WebAssembly (no uploads, no external CDN scripts, no installation required — see [`web/README.md`](web/README.md)). Note that Word Wise (`.kll` SQLite sidecars) and USB/MTP Kindle sync require the native CLI, GUI, or Calibre plugin:
+
+```bash
+python3 scripts/build_wasm_demo.py --out-dir dist/web --validate
+python3 -m http.server -d dist/web 8080
+```
 
 ### Calibre Plugin (One-Click GUI & CLI)
 

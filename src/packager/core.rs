@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::{Seek, Write};
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
 use super::error::PackagerError;
@@ -135,6 +136,7 @@ impl<'a> KfxPackager<'a> {
     }
 
     /// Assembles all entities and writes the `.kfx` file atomically using a temporary file.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn package_to_file<P: AsRef<Path>>(&mut self, path: P) -> Result<u64, PackagerError> {
         let path = path.as_ref();
         let parent = path

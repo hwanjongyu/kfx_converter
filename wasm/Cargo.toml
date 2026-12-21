@@ -1,0 +1,13 @@
+[package]
+name = "kfx-converter-wasm"
+version = "0.1.4"
+edition = "2024"
+description = "WebAssembly bridge for kfx-converter browser demo"
+authors = ["hwanjongyu"]
+
+[lib]
+name = "kfx_converter_wasm"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+kfx-converter = { path = "..", default-features = false }

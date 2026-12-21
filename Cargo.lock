@@ -2996,6 +2996,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kfx-converter-wasm"
+version = "0.1.4"
+dependencies = [
+ "kfx-converter",
+]
+
+[[package]]
 name = "khronos-egl"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
