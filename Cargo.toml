@@ -54,3 +54,10 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+

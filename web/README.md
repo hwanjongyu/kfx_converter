@@ -9,7 +9,8 @@ by default (optional build-time GoatCounter analytics can be enabled via `GOATCO
 
 - **Convert EPUB → KFX** (`EBOK` or `PDOC`) with instant local download and metadata/warnings display.
 - **Inspect `.kfx` Container** header summary and filterable `bcIndexTab` chunk table.
-- **Strict CSP** (`default-src 'self'; script-src 'self' 'wasm-unsafe-eval'`) and `textContent`-only DOM rendering.
+- **Off-thread execution:** Conversions and container inspections run in a dedicated Web Worker (`kfx-worker.js`) so the UI stays responsive, with automatic fallback to main-thread execution if Workers are unavailable or fail to initialize.
+- **Strict CSP** (`default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'`) and `textContent`-only DOM rendering.
 - **No Word Wise / device sync in browser:** Word Wise (`.kll` SQLite sidecars) and USB/MTP Kindle sync require the native `kfx-conv` CLI, `kfx-studio` GUI, or Calibre plugin.
 
 ## Build & Local Preview
@@ -18,10 +19,15 @@ Prerequisites:
 - Rust with `wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unknown`)
 - Python 3.8+ (stdlib only)
 - Node.js 22+ (for the E2E test)
+- Optional: `wasm-opt` (from Binaryen) for an additional `-Oz` size-optimization pass
 
 ```bash
-# Build WASM and stage static site into dist/web
+# Build WASM (`[profile.wasm-release]`: opt-level = "z", lto = "fat", codegen-units = 1, strip = "symbols")
+# with optional `wasm-opt -Oz` pass, and stage static site into dist/web
 python3 scripts/build_wasm_demo.py --out-dir dist/web --validate
+
+# Skip optional wasm-opt pass
+python3 scripts/build_wasm_demo.py --out-dir dist/web --validate --no-wasm-opt
 
 # Run Node.js v22 E2E test against the real compiled .wasm
 WASM_PATH=dist/web/kfx_converter_wasm.wasm node --test tests/test_wasm_demo.mjs

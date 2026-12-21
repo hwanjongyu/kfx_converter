@@ -39,12 +39,137 @@ const els = {
   chunkCountNote: document.getElementById("chunk-count-note"),
 };
 
-let kfxWasm = null;
+let kfxClient = null;
+let isConverting = false;
 let selectedEpubFile = null;
 let lastOutputBytes = null;
 let lastDownloadUrl = null;
 let lastDownloadName = "converted.kfx";
 let currentInspectData = null;
+
+function toStandaloneCopy(input) {
+  if (input instanceof Uint8Array) {
+    return input.slice();
+  }
+  if (input instanceof ArrayBuffer) {
+    return new Uint8Array(input.slice(0));
+  }
+  throw new TypeError("Expected Uint8Array or ArrayBuffer input.");
+}
+
+async function createKfxClient(wasmUrl) {
+  const resolvedWasmUrl = new URL(wasmUrl, import.meta.url).href;
+
+  if (typeof Worker === "function") {
+    let worker = null;
+    try {
+      worker = new Worker(new URL("./kfx-worker.js", import.meta.url), { type: "module" });
+      let nextId = 1;
+      let workerError = null;
+      const pending = new Map();
+
+      const failWorker = (err) => {
+        if (workerError) {
+          return;
+        }
+        workerError = err instanceof Error ? err : new Error(String(err));
+        const activeWorker = worker;
+        worker = null;
+        if (activeWorker) {
+          activeWorker.onmessage = null;
+          activeWorker.onerror = null;
+          activeWorker.onmessageerror = null;
+          activeWorker.terminate();
+        }
+        for (const entry of pending.values()) {
+          entry.reject(workerError);
+        }
+        pending.clear();
+      };
+
+      worker.onmessage = (event) => {
+        const msg = event.data;
+        if (!msg || typeof msg !== "object") {
+          return;
+        }
+        const entry = pending.get(msg.id);
+        if (!entry) {
+          return;
+        }
+        pending.delete(msg.id);
+        if (msg.ok) {
+          entry.resolve(msg.data);
+        } else {
+          entry.reject(new Error(msg.error || "WebAssembly worker request failed."));
+        }
+      };
+
+      worker.onerror = (event) => {
+        failWorker(new Error(event?.message || "WebAssembly worker failed."));
+      };
+
+      worker.onmessageerror = () => {
+        failWorker(new Error("WebAssembly worker returned an unreadable message."));
+      };
+
+      const send = (type, payload, transfer = []) => {
+        if (!worker || workerError) {
+          return Promise.reject(
+            workerError || new Error("WebAssembly worker is not available."),
+          );
+        }
+        const id = nextId++;
+        return new Promise((resolve, reject) => {
+          pending.set(id, { resolve, reject });
+          try {
+            worker.postMessage({ id, type, payload }, transfer);
+          } catch (err) {
+            pending.delete(id);
+            reject(err);
+          }
+        });
+      };
+
+      const initData = await send("init", { wasmUrl: resolvedWasmUrl });
+      const version = String(initData?.version ?? "");
+
+      return {
+        getVersion() {
+          return version;
+        },
+        async convertEpub(bytes, contentType) {
+          const copy = toStandaloneCopy(bytes);
+          return send("convert", { epubBytes: copy, contentType }, [copy.buffer]);
+        },
+        async inspectKfx(bytes) {
+          const copy = toStandaloneCopy(bytes);
+          return send("inspect", { kfxBytes: copy }, [copy.buffer]);
+        },
+      };
+    } catch {
+      if (worker) {
+        worker.onmessage = null;
+        worker.onerror = null;
+        worker.onmessageerror = null;
+        worker.terminate();
+        worker = null;
+      }
+    }
+  }
+
+  const engine = await loadKfxWasm({ wasmUrl: resolvedWasmUrl });
+  return {
+    getVersion() {
+      return engine.getVersion();
+    },
+    async convertEpub(bytes, contentType) {
+      return engine.convertEpub(bytes, contentType);
+    },
+    async inspectKfx(bytes) {
+      return engine.inspectKfx(bytes);
+    },
+  };
+}
 
 function setBanner(kind, message) {
   els.status.className = `banner banner-${kind}`;
@@ -365,7 +490,7 @@ function handleEpubSelected(file) {
   selectedEpubFile = file;
   els.epubFileInfo.textContent = `${file.name} (${formatBytes(file.size)})`;
   els.epubFileInfo.hidden = false;
-  els.convertBtn.disabled = !kfxWasm;
+  els.convertBtn.disabled = !kfxClient || isConverting;
   els.resetConvertBtn.hidden = false;
   els.convertResult.hidden = true;
 
@@ -380,21 +505,27 @@ function handleEpubSelected(file) {
 }
 
 async function handleConvert() {
-  if (!kfxWasm || !selectedEpubFile) {
+  if (!kfxClient || !selectedEpubFile || isConverting) {
     return;
   }
+  const inputFile = selectedEpubFile;
+  isConverting = true;
   els.convertBtn.disabled = true;
+  els.convertBtn.textContent = "Converting…";
+  if (els.sampleEpubBtn) {
+    els.sampleEpubBtn.disabled = true;
+  }
   revokeDownloadUrl();
-  setBanner("info", `Converting ${selectedEpubFile.name} locally…`);
+  setBanner("info", `Converting ${inputFile.name} locally…`);
 
   try {
-    const buffer = new Uint8Array(await selectedEpubFile.arrayBuffer());
+    const buffer = new Uint8Array(await inputFile.arrayBuffer());
     const contentType = getSelectedContentType();
-    const { kfxBytes, metadata } = kfxWasm.convertEpub(buffer, contentType);
+    const { kfxBytes, metadata } = await kfxClient.convertEpub(buffer, contentType);
     trackAnonymousEvent("/event/convert-epub", "Convert EPUB to KFX");
 
     lastOutputBytes = kfxBytes;
-    lastDownloadName = sanitizeOutputFilename(selectedEpubFile.name);
+    lastDownloadName = sanitizeOutputFilename(inputFile.name);
     const blob = new Blob([kfxBytes], { type: "application/octet-stream" });
     lastDownloadUrl = URL.createObjectURL(blob);
 
@@ -406,12 +537,17 @@ async function handleConvert() {
     lastOutputBytes = null;
     setBanner("error", `Conversion failed: ${err && err.message ? err.message : String(err)}`);
   } finally {
-    els.convertBtn.disabled = !selectedEpubFile || !kfxWasm;
+    isConverting = false;
+    els.convertBtn.textContent = "Convert to KFX";
+    els.convertBtn.disabled = !selectedEpubFile || !kfxClient;
+    if (els.sampleEpubBtn) {
+      els.sampleEpubBtn.disabled = !kfxClient;
+    }
   }
 }
 
 async function handleInspectFile(file) {
-  if (!kfxWasm) {
+  if (!kfxClient) {
     setBanner("error", "WebAssembly engine is not ready yet.");
     return;
   }
@@ -424,7 +560,7 @@ async function handleInspectFile(file) {
       setBanner("warning", `Inspecting large file (${formatBytes(file.size)})…`);
     }
     const bytes = new Uint8Array(await file.arrayBuffer());
-    const data = kfxWasm.inspectKfx(bytes);
+    const data = await kfxClient.inspectKfx(bytes);
     trackAnonymousEvent("/event/inspect-kfx", "Inspect KFX Container");
     renderInspectResult(data);
     setBanner("ok", `Inspected ${file.name}: ${data.total_chunks} chunks (version ${data.version}).`);
@@ -434,19 +570,21 @@ async function handleInspectFile(file) {
   }
 }
 
-function handleInspectLastOutput() {
-  if (!kfxWasm || !lastOutputBytes) {
+async function handleInspectLastOutput() {
+  if (!kfxClient || !lastOutputBytes) {
     return;
   }
+  const outputBytes = lastOutputBytes;
+  const outputName = lastDownloadName;
   try {
-    const data = kfxWasm.inspectKfx(lastOutputBytes);
+    const data = await kfxClient.inspectKfx(outputBytes);
     trackAnonymousEvent("/event/inspect-kfx", "Inspect KFX Container");
-    els.kfxFileInfo.textContent = `${lastDownloadName} (${formatBytes(lastOutputBytes.length)})`;
+    els.kfxFileInfo.textContent = `${outputName} (${formatBytes(outputBytes.length)})`;
     els.kfxFileInfo.hidden = false;
     els.chunkFilter.value = "";
     renderInspectResult(data);
     activateTab("inspect");
-    setBanner("ok", `Inspecting converted output ${lastDownloadName} (${data.total_chunks} chunks).`);
+    setBanner("ok", `Inspecting converted output ${outputName} (${data.total_chunks} chunks).`);
   } catch (err) {
     setBanner("error", `Inspection failed: ${err && err.message ? err.message : String(err)}`);
   }
@@ -468,7 +606,7 @@ function handleResetConvert() {
 }
 
 function handleTrySampleEpub() {
-  if (!kfxWasm) {
+  if (!kfxClient || isConverting) {
     return;
   }
   const bytes = buildSampleEpubBytes();
@@ -513,8 +651,8 @@ async function init() {
   window.addEventListener("beforeunload", revokeDownloadUrl);
 
   try {
-    kfxWasm = await loadKfxWasm({ wasmUrl: "./kfx_converter_wasm.wasm" });
-    els.version.textContent = `v${kfxWasm.getVersion()} WASM`;
+    kfxClient = await createKfxClient("./kfx_converter_wasm.wasm");
+    els.version.textContent = `v${kfxClient.getVersion()} WASM`;
     if (els.sampleEpubBtn) {
       els.sampleEpubBtn.disabled = false;
     }

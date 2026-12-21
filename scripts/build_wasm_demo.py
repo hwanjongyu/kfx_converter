@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -18,7 +19,7 @@ DEFAULT_WASM_PATH = (
     REPO_ROOT
     / "target"
     / "wasm32-unknown-unknown"
-    / "release"
+    / "wasm-release"
     / "kfx_converter_wasm.wasm"
 )
 WASM_MAGIC = b"\x00asm\x01\x00\x00\x00"
@@ -27,6 +28,7 @@ REQUIRED_NON_EMPTY_FILES = (
     "style.css",
     "app.js",
     "kfx-wasm.js",
+    "kfx-worker.js",
     "sample-epub.js",
     "kfx_converter_wasm.wasm",
 )
@@ -122,7 +124,8 @@ def _build_wasm() -> None:
         "cargo",
         "build",
         "--locked",
-        "--release",
+        "--profile",
+        "wasm-release",
         "--target",
         "wasm32-unknown-unknown",
         "-p",
@@ -134,13 +137,90 @@ def _build_wasm() -> None:
         raise RuntimeError(f"cargo build failed with exit code {result.returncode}")
 
 
+def _try_wasm_opt(wasm_out: Path) -> None:
+    wasm_opt = shutil.which("wasm-opt")
+    if wasm_opt is None:
+        print("Note: wasm-opt not found on PATH; keeping wasm-release binary untouched.")
+        return
+
+    fd, tmp_name = tempfile.mkstemp(
+        dir=wasm_out.parent, prefix=".kfx_opt_", suffix=".wasm"
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        orig_size = wasm_out.stat().st_size
+        cmd = [
+            wasm_opt,
+            "-Oz",
+            "--enable-bulk-memory",
+            "--enable-nontrapping-float-to-int",
+            "--enable-sign-ext",
+            "--enable-mutable-globals",
+            "--enable-reference-types",
+            "--enable-multivalue",
+            str(wasm_out),
+            "-o",
+            str(tmp_path),
+        ]
+        print(f"Running: {' '.join(cmd)}")
+        result = subprocess.run(cmd, check=False, capture_output=True, text=True)
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout).strip()
+            suffix = f" ({detail})" if detail else ""
+            print(
+                f"Note: wasm-opt failed with exit code {result.returncode}{suffix}; "
+                "keeping wasm-release binary untouched."
+            )
+            return
+
+        with tmp_path.open("rb") as fh:
+            header = fh.read(len(WASM_MAGIC))
+        if header != WASM_MAGIC:
+            print(
+                f"Note: wasm-opt output has invalid WASM magic header ({header!r}); "
+                "keeping wasm-release binary untouched."
+            )
+            return
+
+        opt_size = tmp_path.stat().st_size
+        if opt_size >= orig_size:
+            print(
+                f"Note: wasm-opt output ({opt_size:,} bytes) is not smaller than "
+                f"wasm-release ({orig_size:,} bytes); keeping wasm-release binary untouched."
+            )
+            return
+
+        os.replace(tmp_path, wasm_out)
+        saved = orig_size - opt_size
+        pct = (saved / orig_size) * 100.0 if orig_size else 0.0
+        print(
+            f"wasm-opt OK: {orig_size:,} -> {opt_size:,} bytes "
+            f"(saved {saved:,} bytes / {pct:.1f}%)"
+        )
+    except OSError as exc:
+        print(
+            f"Note: wasm-opt execution failed ({exc}); "
+            "keeping wasm-release binary untouched."
+        )
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
 def _stage_output(out_dir: Path, wasm_path: Path, goatcounter_code: str = "") -> None:
     code = _validate_goatcounter_code(goatcounter_code)
     if not wasm_path.is_file():
         raise FileNotFoundError(f"Compiled WASM binary not found: {wasm_path}")
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    for name in ("index.html", "style.css", "app.js", "kfx-wasm.js", "sample-epub.js"):
+    for name in (
+        "index.html",
+        "style.css",
+        "app.js",
+        "kfx-wasm.js",
+        "kfx-worker.js",
+        "sample-epub.js",
+    ):
         src = WEB_DIR / name
         if not src.is_file():
             raise FileNotFoundError(f"Missing required web asset: {src}")
@@ -224,6 +304,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Skip cargo build and reuse --wasm-path.",
     )
     parser.add_argument(
+        "--no-wasm-opt",
+        action="store_true",
+        help="Skip optional wasm-opt -Oz post-processing even if wasm-opt is installed.",
+    )
+    parser.add_argument(
         "--wasm-path",
         type=Path,
         default=DEFAULT_WASM_PATH,
@@ -246,6 +331,8 @@ def main(argv: list[str] | None = None) -> int:
         if not args.skip_cargo:
             _build_wasm()
         _stage_output(args.out_dir, args.wasm_path, goatcounter_code=goatcounter_code)
+        if not args.no_wasm_opt:
+            _try_wasm_opt(args.out_dir / "kfx_converter_wasm.wasm")
         if args.validate:
             _validate_output(args.out_dir, goatcounter_code=goatcounter_code)
         else:
