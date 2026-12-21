@@ -12,6 +12,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -542,10 +543,13 @@ class TestBuildCalibrePlugin(unittest.TestCase):
         src_copy = self.tmp_dir / "src_bad_ver"
         shutil.copytree(PLUGIN_DIR, src_copy)
         init_py = src_copy / "__init__.py"
-        init_py.write_text(
-            init_py.read_text(encoding="utf-8").replace('PLUGIN_VERSION_STR = "0.1.4"', 'PLUGIN_VERSION_STR = "0.1.9"'),
-            encoding="utf-8",
+        patched, count = re.subn(
+            r'PLUGIN_VERSION_STR\s*=\s*"[^"]+"',
+            'PLUGIN_VERSION_STR = "99.9.9"',
+            init_py.read_text(encoding="utf-8"),
         )
+        self.assertEqual(count, 1)
+        init_py.write_text(patched, encoding="utf-8")
         with self.assertRaises(build_mod.PluginBuildError):
             build_mod.build_plugin_zip(source_dir=src_copy, out_path=out, validate=True)
 

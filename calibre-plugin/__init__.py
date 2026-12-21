@@ -10,8 +10,8 @@ import tempfile
 from pathlib import Path
 from typing import Any, Optional
 
-PLUGIN_VERSION = (0, 1, 4)
-PLUGIN_VERSION_STR = "0.1.4"
+PLUGIN_VERSION = (0, 1, 5)
+PLUGIN_VERSION_STR = "0.1.5"
 _SUBPROCESS_TIMEOUT_SECONDS = 600
 _COPY_CHUNK_SIZE = 64 * 1024
 
