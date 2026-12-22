@@ -1,0 +1,87 @@
+{
+  "schema_version": 1,
+  "description": "Pinned external EPUB 3.3 conformance corpora for kfx-converter (ADR-001: zero EPUB binaries in Git).",
+  "corpora": [
+    {
+      "id": "w3c-epub-tests",
+      "name": "W3C EPUB 3.3 Conformance Test Suite",
+      "type": "tarball",
+      "opt_in": false,
+      "url": "https://codeload.github.com/w3c/epub-tests/tar.gz/eb2a2eb0ba49c3dc9885c825739bd6315b49587f",
+      "repo_url": "https://github.com/w3c/epub-tests",
+      "commit": "eb2a2eb0ba49c3dc9885c825739bd6315b49587f",
+      "sha256": "b6d51a13dffcfb1655bda6d097641ba1e658ca9dd5b3a2ea43e453a0f6437467",
+      "source_subdir": "tests",
+      "license": "W3C Software and Document License",
+      "license_url": "https://www.w3.org/Consortium/Legal/copyright-software",
+      "notes": "Upstream stores unpacked EPUB directories under tests/. Harness packs each directory deterministically with mimetype first (ZIP_STORED). Non-EPUB helper entries (generateEpubs.sh, ocf-zip-mult.z01) are ignored automatically.",
+      "tier_overrides": {}
+    },
+    {
+      "id": "idpf-epub3-samples",
+      "name": "IDPF / W3C EPUB 3 Samples",
+      "type": "tarball",
+      "opt_in": false,
+      "url": "https://codeload.github.com/IDPF/epub3-samples/tar.gz/7651e2002b631e6577fadf7e9e0692fa6efb8746",
+      "repo_url": "https://github.com/IDPF/epub3-samples",
+      "commit": "7651e2002b631e6577fadf7e9e0692fa6efb8746",
+      "sha256": "59a3e60d86e36f2573f85fbf5665958619775093441c8b23b22446c80263faa9",
+      "source_subdir": "30",
+      "license": "CC-BY-SA 3.0 (default per upstream README.md; individual samples may declare specific CC or public-domain terms)",
+      "license_url": "https://creativecommons.org/licenses/by-sa/3.0/",
+      "notes": "Upstream stores unpacked EPUB directories under 30/. Harness packs each directory deterministically with mimetype first (ZIP_STORED). Per-sample licenses follow upstream README.md and samples.html.",
+      "tier_overrides": {}
+    },
+    {
+      "id": "standard-ebooks",
+      "name": "Standard Ebooks Curated Public-Domain Subset (Opt-In)",
+      "type": "epub_list",
+      "opt_in": true,
+      "license": "CC0 1.0 (Standard Ebooks editions of public-domain works)",
+      "license_url": "https://standardebooks.org/about#license",
+      "notes": "Strictly opt-in (--include-standard-ebooks). Pin verified SHA-256 checksums before enabling downloads; Standard Ebooks periodically rebuilds EPUB files.",
+      "items": [
+        {
+          "id": "jane-austen_pride-and-prejudice",
+          "title": "Pride and Prejudice — Jane Austen",
+          "url": "https://standardebooks.org/ebooks/jane-austen/pride-and-prejudice/downloads/jane-austen_pride-and-prejudice.epub",
+          "sha256": null,
+          "expected_tier": 1,
+          "license": "CC0 1.0"
+        },
+        {
+          "id": "mary-shelley_frankenstein",
+          "title": "Frankenstein — Mary Shelley",
+          "url": "https://standardebooks.org/ebooks/mary-shelley/frankenstein/downloads/mary-shelley_frankenstein.epub",
+          "sha256": null,
+          "expected_tier": 1,
+          "license": "CC0 1.0"
+        },
+        {
+          "id": "herman-melville_moby-dick",
+          "title": "Moby Dick — Herman Melville",
+          "url": "https://standardebooks.org/ebooks/herman-melville/moby-dick/downloads/herman-melville_moby-dick.epub",
+          "sha256": null,
+          "expected_tier": 1,
+          "license": "CC0 1.0"
+        },
+        {
+          "id": "bram-stoker_dracula",
+          "title": "Dracula — Bram Stoker",
+          "url": "https://standardebooks.org/ebooks/bram-stoker/dracula/downloads/bram-stoker_dracula.epub",
+          "sha256": null,
+          "expected_tier": 1,
+          "license": "CC0 1.0"
+        },
+        {
+          "id": "arthur-conan-doyle_the-adventures-of-sherlock-holmes",
+          "title": "The Adventures of Sherlock Holmes — Arthur Conan Doyle",
+          "url": "https://standardebooks.org/ebooks/arthur-conan-doyle/the-adventures-of-sherlock-holmes/downloads/arthur-conan-doyle_the-adventures-of-sherlock-holmes.epub",
+          "sha256": null,
+          "expected_tier": 1,
+          "license": "CC0 1.0"
+        }
+      ]
+    }
+  ]
+}

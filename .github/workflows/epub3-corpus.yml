@@ -1,0 +1,105 @@
+name: EPUB 3 Corpus Conformance
+
+on:
+  workflow_dispatch:
+    inputs:
+      include_standard_ebooks:
+        description: 'Include optional curated Standard Ebooks subset (5 titles)'
+        required: false
+        type: boolean
+        default: false
+  schedule:
+    - cron: '0 7 * * 1'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  epub3-corpus:
+    name: EPUB 3.3 Corpus Harness & Regression Diff
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Cache EPUB 3 corpus archives
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cache/epub3-corpus
+          key: epub3-corpus-${{ runner.os }}-${{ hashFiles('tests/fixtures/epub3_corpus_manifest.json') }}-${{ inputs.include_standard_ebooks || 'false' }}
+          restore-keys: |
+            epub3-corpus-${{ runner.os }}-${{ hashFiles('tests/fixtures/epub3_corpus_manifest.json') }}-
+
+      - name: Run corpus harness unit tests
+        run: python3 -m unittest discover -s tests -p "test_run_epub3_corpus.py" -v
+
+      - name: Build release kfx-conv CLI
+        run: cargo build --locked --release --no-default-features --features cli --bin kfx-conv
+
+      - name: Fetch pinned EPUB 3 corpora
+        shell: bash
+        env:
+          INCLUDE_STANDARD_EBOOKS: ${{ inputs.include_standard_ebooks || 'false' }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [ "${INCLUDE_STANDARD_EBOOKS}" = "true" ]; then
+            EXTRA_ARGS+=(--include-standard-ebooks)
+          fi
+          python3 scripts/run_epub3_corpus.py fetch "${EXTRA_ARGS[@]}"
+
+      - name: Run EPUB 3 corpus conversion and generate scorecard
+        shell: bash
+        env:
+          INCLUDE_STANDARD_EBOOKS: ${{ inputs.include_standard_ebooks || 'false' }}
+        run: |
+          set -euo pipefail
+          mkdir -p logs
+          EXTRA_ARGS=()
+          if [ "${INCLUDE_STANDARD_EBOOKS}" = "true" ]; then
+            EXTRA_ARGS+=(--include-standard-ebooks)
+          fi
+          python3 scripts/run_epub3_corpus.py run \
+            --kfx-conv target/release/kfx-conv \
+            --report logs/corpus-report.json \
+            --scorecard logs/corpus-scorecard.md \
+            --no-fail-on-baseline \
+            "${EXTRA_ARGS[@]}"
+          cat logs/corpus-scorecard.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Compare corpus report against committed baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/run_epub3_corpus.py diff \
+            --report logs/corpus-report.json \
+            --baseline tests/fixtures/epub3_corpus_baseline.json
+
+      - name: Upload corpus report and scorecard artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: epub3-corpus-report
+          path: |
+            logs/corpus-report.json
+            logs/corpus-scorecard.md
+          if-no-files-found: warn
+          retention-days: 30
