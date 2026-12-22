@@ -13,8 +13,10 @@ use crate::epub::archive::{
     DecompressionBudget, MAX_EPUB_UNCOMPRESSED_TOTAL, MAX_METADATA_BYTES, ZipEntryIndex,
     open_zip_entry, open_zip_entry_indexed, read_entry_string_counted,
 };
-use crate::epub::opf::ManifestItem;
-use crate::ir::{PageEntry, Section, TocItem, UriKind, classify_uri, sanitize_href_whitespace};
+use crate::epub::opf::{GuideReference, ManifestItem};
+use crate::ir::{
+    LandmarkItem, PageEntry, Section, TocItem, UriKind, classify_uri, sanitize_href_whitespace,
+};
 use crate::util::{decode_percent, resolve_zip_path};
 
 /// Extracts navigation structure (TOC hierarchy and page-list) under a shared decompression budget
@@ -97,8 +99,39 @@ pub(crate) fn extract_navigation_with_budget_counted<R: Read + std::io::Seek>(
     budget: &mut DecompressionBudget,
     stream_counter: Option<&AtomicU64>,
 ) -> Result<(Vec<TocItem>, Vec<PageEntry>), EpubError> {
+    let (toc, page_list, _landmarks) = extract_navigation_full_with_budget_counted(
+        archive,
+        zip_index,
+        opf_dir,
+        manifest,
+        href_to_section,
+        href_lc_to_section,
+        sections,
+        &[],
+        budget,
+        stream_counter,
+    )?;
+    Ok((toc, page_list))
+}
+
+pub(crate) type ExtractedNavigation = (Vec<TocItem>, Vec<PageEntry>, Vec<LandmarkItem>);
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn extract_navigation_full_with_budget_counted<R: Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
+    zip_index: Option<&ZipEntryIndex>,
+    opf_dir: &str,
+    manifest: &HashMap<String, ManifestItem>,
+    href_to_section: &HashMap<String, String>,
+    href_lc_to_section: Option<&HashMap<String, String>>,
+    sections: &[Section],
+    guide: &[GuideReference],
+    budget: &mut DecompressionBudget,
+    stream_counter: Option<&AtomicU64>,
+) -> Result<ExtractedNavigation, EpubError> {
     let mut nav_toc = Vec::new();
     let mut nav_page_list = Vec::new();
+    let mut nav_landmarks = Vec::new();
     let mut manifest_items: Vec<&ManifestItem> = manifest.values().collect();
     manifest_items.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.href.cmp(&b.href)));
 
@@ -128,21 +161,27 @@ pub(crate) fn extract_navigation_with_budget_counted<R: Read + std::io::Seek>(
                     stream_counter,
                 ) {
                     Ok(s) => {
-                        let (toc, page_list) = parse_nav_xhtml_with_context(
+                        let (toc, page_list, landmarks) = parse_nav_xhtml_full_with_context(
                             &s,
                             &nav_dir,
                             href_to_section,
                             href_lc_to_section,
                         );
-                        if !toc.is_empty() || !page_list.is_empty() {
+                        if !toc.is_empty() || !page_list.is_empty() || !landmarks.is_empty() {
                             if nav_toc.is_empty() {
                                 nav_toc = toc;
                             }
                             if nav_page_list.is_empty() {
                                 nav_page_list = page_list;
                             }
-                            if !nav_toc.is_empty() && !nav_page_list.is_empty() {
-                                return Ok((nav_toc, nav_page_list));
+                            if nav_landmarks.is_empty() {
+                                nav_landmarks = landmarks;
+                            }
+                            if !nav_toc.is_empty()
+                                && !nav_page_list.is_empty()
+                                && !nav_landmarks.is_empty()
+                            {
+                                return Ok((nav_toc, nav_page_list, nav_landmarks));
                             }
                         }
                     }
@@ -150,6 +189,35 @@ pub(crate) fn extract_navigation_with_budget_counted<R: Read + std::io::Seek>(
                     Err(_) => {}
                 }
             }
+        }
+    }
+
+    // Merge EPUB 2 <guide> references when nav.xhtml landmarks are absent
+    if nav_landmarks.is_empty() && !guide.is_empty() {
+        for gref in guide {
+            if is_blocked_or_external_nav_href(&gref.href) {
+                continue;
+            }
+            let (target_section_id, target_anchor) = resolve_href_target_with_context(
+                &gref.href,
+                opf_dir,
+                href_to_section,
+                href_lc_to_section,
+            );
+            if target_section_id.is_empty() {
+                continue;
+            }
+            let title = if gref.title.trim().is_empty() {
+                gref.ref_type.clone()
+            } else {
+                gref.title.trim().to_string()
+            };
+            nav_landmarks.push(LandmarkItem {
+                landmark_type: gref.ref_type.to_ascii_lowercase(),
+                title,
+                target_section_id,
+                target_anchor,
+            });
         }
     }
 
@@ -190,7 +258,7 @@ pub(crate) fn extract_navigation_with_budget_counted<R: Read + std::io::Seek>(
                                 nav_page_list = ncx_page_list;
                             }
                             if !nav_toc.is_empty() {
-                                return Ok((nav_toc, nav_page_list));
+                                return Ok((nav_toc, nav_page_list, nav_landmarks));
                             }
                         }
                         Err(e @ EpubError::Security(_)) => return Err(e),
@@ -202,10 +270,10 @@ pub(crate) fn extract_navigation_with_budget_counted<R: Read + std::io::Seek>(
     }
 
     if !nav_toc.is_empty() {
-        return Ok((nav_toc, nav_page_list));
+        return Ok((nav_toc, nav_page_list, nav_landmarks));
     }
 
-    // 3. Fallback: Build TOC from Sections (preserving any discovered page_list)
+    // 3. Fallback: Build TOC from Sections (preserving any discovered page_list and landmarks)
     let mut fallback_toc = Vec::new();
     for sec in sections {
         if sec.blocks.is_empty() {
@@ -223,7 +291,7 @@ pub(crate) fn extract_navigation_with_budget_counted<R: Read + std::io::Seek>(
             children: Vec::new(),
         });
     }
-    Ok((fallback_toc, nav_page_list))
+    Ok((fallback_toc, nav_page_list, nav_landmarks))
 }
 
 /// Extracts navigation structure (TOC hierarchy and page-list) by inspecting
@@ -537,6 +605,20 @@ pub fn parse_nav_xhtml(
     parse_nav_xhtml_with_context(nav_xml, "", href_to_section, None)
 }
 
+fn element_is_hidden(e: &quick_xml::events::BytesStart<'_>) -> bool {
+    for attr in e.attributes().flatten() {
+        if attr.key.as_ref().eq_ignore_ascii_case("hidden") {
+            let val = crate::epub::unescape_attr_value(&attr)
+                .trim()
+                .to_ascii_lowercase();
+            if val != "false" && val != "until-found" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Parses EPUB 3 Navigation Document (`nav.xhtml`) resolving relative `<a href>` targets
 /// against `nav_dir` with optional case-insensitive section lookup via `href_lc_to_section`.
 pub(crate) fn parse_nav_xhtml_with_context(
@@ -545,6 +627,19 @@ pub(crate) fn parse_nav_xhtml_with_context(
     href_to_section: &HashMap<String, String>,
     href_lc_to_section: Option<&HashMap<String, String>>,
 ) -> (Vec<TocItem>, Vec<PageEntry>) {
+    let (toc, pages, _landmarks) =
+        parse_nav_xhtml_full_with_context(nav_xml, nav_dir, href_to_section, href_lc_to_section);
+    (toc, pages)
+}
+
+/// Parses EPUB 3 Navigation Document (`nav.xhtml`) returning TOC, page-list, and landmarks
+/// while honoring the HTML `hidden` attribute on `<nav>`, `<ol>`, `<ul>`, and `<li>`.
+pub(crate) fn parse_nav_xhtml_full_with_context(
+    nav_xml: &str,
+    nav_dir: &str,
+    href_to_section: &HashMap<String, String>,
+    href_lc_to_section: Option<&HashMap<String, String>>,
+) -> ExtractedNavigation {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum NavContext {
         Toc,
@@ -555,16 +650,20 @@ pub(crate) fn parse_nav_xhtml_with_context(
 
     let mut toc_items = Vec::new();
     let mut page_items = Vec::new();
+    let mut landmark_items = Vec::new();
     let mut xml_reader = XmlReader::from_str(nav_xml);
     xml_reader.config_mut().check_end_names = false;
     let mut buf = Vec::new();
 
     let mut nav_stack: Vec<NavContext> = Vec::new();
+    let mut hidden_stack: Vec<(String, bool)> = Vec::new();
+    let mut hidden_depth = 0usize;
     let mut li_stack: Vec<NavLiBuilder> = Vec::new();
     let mut has_seen_toc = false;
     let mut in_a = false;
     let mut span_depth = 0usize;
     let mut current_href = String::new();
+    let mut current_landmark_type: Option<String> = None;
     let mut current_text = String::new();
 
     loop {
@@ -572,6 +671,9 @@ pub(crate) fn parse_nav_xhtml_with_context(
             Ok(Event::Start(ref e)) => {
                 let local = e.local_name();
                 let local_name = local.as_ref();
+                let raw_is_hidden =
+                    matches!(local_name, "nav" | "ol" | "ul" | "li") && element_is_hidden(e);
+                let mut is_hidden_elem = raw_is_hidden;
                 if local_name == "nav" {
                     let mut detected_ctx = None;
                     for attr in e.attributes().flatten() {
@@ -598,53 +700,95 @@ pub(crate) fn parse_nav_xhtml_with_context(
                             } else if val.split_whitespace().any(|t| t == "doc-toc") {
                                 detected_ctx = Some(NavContext::Toc);
                                 break;
+                            } else if val.split_whitespace().any(|t| t == "doc-landmarks") {
+                                detected_ctx = Some(NavContext::Landmarks);
+                                break;
                             }
                         } else if key == "id" {
                             if val == "page-list" || val == "pagelist" {
                                 detected_ctx = Some(NavContext::PageList);
                             } else if val == "toc" {
                                 detected_ctx = Some(NavContext::Toc);
+                            } else if val == "landmarks" {
+                                detected_ctx = Some(NavContext::Landmarks);
                             }
                         }
                     }
 
+                    // Per EPUB 3.3, `hidden` on `<nav epub:type="page-list">` or
+                    // `<nav epub:type="landmarks">` hides it from rendered body flow
+                    // (handled by `is_non_body_nav`), NOT from navigation extraction.
+                    if matches!(
+                        detected_ctx,
+                        Some(NavContext::PageList) | Some(NavContext::Landmarks)
+                    ) {
+                        is_hidden_elem = false;
+                    }
+
                     let ctx = detected_ctx.unwrap_or({
-                        if !has_seen_toc {
+                        if !has_seen_toc && !is_hidden_elem {
                             NavContext::Toc
                         } else {
                             NavContext::Other
                         }
                     });
 
-                    if ctx == NavContext::Toc {
+                    if ctx == NavContext::Toc && !is_hidden_elem {
                         has_seen_toc = true;
+                    }
+                    hidden_stack.push((local_name.to_string(), is_hidden_elem));
+                    if is_hidden_elem {
+                        hidden_depth += 1;
                     }
                     nav_stack.push(ctx);
                 } else {
-                    let current_ctx = nav_stack.last().copied().unwrap_or(NavContext::Other);
-                    if local_name == "li" && current_ctx == NavContext::Toc {
-                        li_stack.push(NavLiBuilder {
-                            item: None,
-                            span_title: String::new(),
-                            children: Vec::new(),
-                        });
-                    } else if local_name == "span" && current_ctx == NavContext::Toc && !in_a {
-                        span_depth += 1;
-                    } else if local_name == "a"
-                        && (current_ctx == NavContext::Toc || current_ctx == NavContext::PageList)
-                    {
-                        in_a = true;
-                        current_href.clear();
-                        current_text.clear();
-                        for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == "href" {
-                                current_href = crate::epub::unescape_attr_value(&attr);
+                    if matches!(local_name, "ol" | "ul" | "li") {
+                        hidden_stack.push((local_name.to_string(), is_hidden_elem));
+                        if is_hidden_elem {
+                            hidden_depth += 1;
+                        }
+                    }
+                    if hidden_depth == 0 {
+                        let current_ctx = nav_stack.last().copied().unwrap_or(NavContext::Other);
+                        if local_name == "li" && current_ctx == NavContext::Toc {
+                            li_stack.push(NavLiBuilder {
+                                item: None,
+                                span_title: String::new(),
+                                children: Vec::new(),
+                            });
+                        } else if local_name == "span" && current_ctx == NavContext::Toc && !in_a {
+                            span_depth += 1;
+                        } else if local_name == "a"
+                            && matches!(
+                                current_ctx,
+                                NavContext::Toc | NavContext::PageList | NavContext::Landmarks
+                            )
+                        {
+                            in_a = true;
+                            current_href.clear();
+                            current_landmark_type = None;
+                            current_text.clear();
+                            for attr in e.attributes().flatten() {
+                                let key = attr.key.as_ref().to_lowercase();
+                                if key == "href" {
+                                    current_href = crate::epub::unescape_attr_value(&attr);
+                                } else if key == "epub:type"
+                                    || key.ends_with(":type")
+                                    || key == "type"
+                                {
+                                    let val = crate::epub::unescape_attr_value(&attr)
+                                        .trim()
+                                        .to_lowercase();
+                                    if let Some(tok) = val.split_whitespace().next() {
+                                        current_landmark_type = Some(tok.to_string());
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
-            Ok(Event::Text(ref e)) => {
+            Ok(Event::Text(ref e)) if hidden_depth == 0 => {
                 let txt = crate::epub::unescape_xml_or_html(e);
                 if in_a {
                     current_text.push_str(&txt);
@@ -655,7 +799,7 @@ pub(crate) fn parse_nav_xhtml_with_context(
                     top_li.span_title.push_str(&txt);
                 }
             }
-            Ok(Event::GeneralRef(ref e)) => {
+            Ok(Event::GeneralRef(ref e)) if hidden_depth == 0 => {
                 let txt = crate::epub::decode_general_ref(e);
                 if in_a {
                     current_text.push_str(&txt);
@@ -666,7 +810,7 @@ pub(crate) fn parse_nav_xhtml_with_context(
                     top_li.span_title.push_str(&txt);
                 }
             }
-            Ok(Event::CData(ref e)) => {
+            Ok(Event::CData(ref e)) if hidden_depth == 0 => {
                 let txt = e.html_content();
                 if in_a {
                     current_text.push_str(&txt);
@@ -680,6 +824,17 @@ pub(crate) fn parse_nav_xhtml_with_context(
             Ok(Event::End(ref e)) => {
                 let local = e.local_name();
                 let local_name = local.as_ref();
+                let was_hidden_before_pop = hidden_depth > 0;
+                if matches!(local_name, "nav" | "ol" | "ul" | "li")
+                    && let Some(pos) = hidden_stack.iter().rposition(|(tag, _)| tag == local_name)
+                {
+                    let drained = hidden_stack.split_off(pos);
+                    for (_, was_hid) in drained {
+                        if was_hid {
+                            hidden_depth = hidden_depth.saturating_sub(1);
+                        }
+                    }
+                }
                 if local_name == "nav" {
                     if let Some(NavContext::Toc) = nav_stack.pop() {
                         while let Some(li) = li_stack.pop() {
@@ -688,18 +843,26 @@ pub(crate) fn parse_nav_xhtml_with_context(
                     }
                     in_a = false;
                     span_depth = 0;
+                    current_landmark_type = None;
                 } else if local_name == "li" {
-                    let current_ctx = nav_stack.last().copied().unwrap_or(NavContext::Other);
-                    if current_ctx == NavContext::Toc
-                        && let Some(li) = li_stack.pop()
-                    {
-                        finish_nav_li(li, &mut li_stack, &mut toc_items);
+                    if !was_hidden_before_pop {
+                        let current_ctx = nav_stack.last().copied().unwrap_or(NavContext::Other);
+                        if current_ctx == NavContext::Toc
+                            && let Some(li) = li_stack.pop()
+                        {
+                            finish_nav_li(li, &mut li_stack, &mut toc_items);
+                        }
                     }
-                } else if local_name == "span" && !in_a && span_depth > 0 {
+                } else if local_name == "span" && !was_hidden_before_pop && !in_a && span_depth > 0
+                {
                     span_depth -= 1;
                 } else if local_name == "a" && in_a {
                     in_a = false;
-                    if !current_href.is_empty() && !is_blocked_or_external_nav_href(&current_href) {
+                    let lm_type = current_landmark_type.take();
+                    if !was_hidden_before_pop
+                        && !current_href.is_empty()
+                        && !is_blocked_or_external_nav_href(&current_href)
+                    {
                         let clean_text = current_text
                             .split_whitespace()
                             .collect::<Vec<_>>()
@@ -746,6 +909,23 @@ pub(crate) fn parse_nav_xhtml_with_context(
                                     target_anchor,
                                 });
                             }
+                            NavContext::Landmarks => {
+                                if let Some(ltype) = lm_type
+                                    && !target_sec.is_empty()
+                                {
+                                    let title = if clean_text.is_empty() {
+                                        ltype.clone()
+                                    } else {
+                                        clean_text
+                                    };
+                                    landmark_items.push(LandmarkItem {
+                                        landmark_type: ltype,
+                                        title,
+                                        target_section_id: target_sec,
+                                        target_anchor,
+                                    });
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -762,7 +942,7 @@ pub(crate) fn parse_nav_xhtml_with_context(
         buf.clear();
     }
 
-    (toc_items, page_items)
+    (toc_items, page_items, landmark_items)
 }
 
 /// Returns `true` if `raw_href` (or its percent-decoded / backslash-normalized form)
@@ -986,6 +1166,8 @@ mod tests {
                 href: "nav.xhtml".to_string(),
                 media_type: "application/xhtml+xml".to_string(),
                 properties: Some("nav".to_string()),
+                fallback: None,
+                media_overlay: None,
             },
         );
         manifest.insert(
@@ -995,6 +1177,8 @@ mod tests {
                 href: "toc.ncx".to_string(),
                 media_type: "application/x-dtbncx+xml".to_string(),
                 properties: None,
+                fallback: None,
+                media_overlay: None,
             },
         );
 
@@ -1076,6 +1260,8 @@ mod tests {
                 href: "nav.xhtml".to_string(),
                 media_type: "application/xhtml+xml".to_string(),
                 properties: Some("nav".to_string()),
+                fallback: None,
+                media_overlay: None,
             },
         );
         manifest.insert(
@@ -1085,6 +1271,8 @@ mod tests {
                 href: "toc.ncx".to_string(),
                 media_type: "application/x-dtbncx+xml".to_string(),
                 properties: None,
+                fallback: None,
+                media_overlay: None,
             },
         );
         let mut href_to_sec = HashMap::new();
@@ -1210,6 +1398,8 @@ mod tests {
                 href: "Text/nav.xhtml".to_string(),
                 media_type: "application/xhtml+xml".to_string(),
                 properties: Some("nav".to_string()),
+                fallback: None,
+                media_overlay: None,
             },
         );
         manifest.insert(
@@ -1219,6 +1409,8 @@ mod tests {
                 href: "Text/toc.ncx".to_string(),
                 media_type: "application/x-dtbncx+xml".to_string(),
                 properties: None,
+                fallback: None,
+                media_overlay: None,
             },
         );
 
@@ -1350,5 +1542,55 @@ mod tests {
         assert_eq!(toc[0].title, "Real Chapter");
         assert_eq!(toc[0].target_section, "sec2");
         assert!(pages.is_empty());
+    }
+
+    #[test]
+    fn test_parse_nav_xhtml_hidden_and_landmarks() {
+        let mut map = HashMap::new();
+        map.insert("cover.xhtml".to_string(), "sec1".to_string());
+        map.insert("ch1.xhtml".to_string(), "sec2".to_string());
+        map.insert("secret.xhtml".to_string(), "sec3".to_string());
+
+        let nav_xhtml = r#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+  <body>
+    <nav epub:type="toc" hidden="">
+      <ol><li><a href="secret.xhtml">Hidden Nav TOC</a></li></ol>
+    </nav>
+    <nav epub:type="toc">
+      <ol>
+        <li hidden="hidden"><a href="secret.xhtml">Hidden LI</a></li>
+        <li><a href="ch1.xhtml#start">Visible Chapter</a>
+          <ol hidden=""><li><a href="secret.xhtml">Hidden Nested OL</a></li></ol>
+        </li>
+      </ol>
+    </nav>
+    <nav epub:type="page-list">
+      <ol>
+        <li hidden=""><a href="secret.xhtml#p0">0</a></li>
+        <li><a href="ch1.xhtml#p1">1</a></li>
+      </ol>
+    </nav>
+    <nav epub:type="landmarks">
+      <ol>
+        <li><a epub:type="cover" href="cover.xhtml">Cover</a></li>
+        <li hidden=""><a epub:type="toc" href="secret.xhtml">Hidden Landmark</a></li>
+        <li><a epub:type="bodymatter" href="ch1.xhtml#start">Start Reading</a></li>
+      </ol>
+    </nav>
+  </body>
+</html>"#;
+
+        let (toc, pages, landmarks) = parse_nav_xhtml_full_with_context(nav_xhtml, "", &map, None);
+        assert_eq!(toc.len(), 1);
+        assert_eq!(toc[0].title, "Visible Chapter");
+        assert!(toc[0].children.is_empty());
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].page_number, "1");
+        assert_eq!(landmarks.len(), 2);
+        assert_eq!(landmarks[0].landmark_type, "cover");
+        assert_eq!(landmarks[0].target_section_id, "sec1");
+        assert_eq!(landmarks[1].landmark_type, "bodymatter");
+        assert_eq!(landmarks[1].target_section_id, "sec2");
+        assert_eq!(landmarks[1].target_anchor.as_deref(), Some("start"));
     }
 }

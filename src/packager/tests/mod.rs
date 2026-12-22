@@ -57,6 +57,7 @@ fn test_package_roundtrip() {
             }],
             style: None,
         }],
+        linear: true,
     });
 
     let mut packager = KfxPackager::new(&book, "EBOK");
@@ -101,6 +102,7 @@ fn test_position_and_location_maps_emitted() {
             }],
             style: None,
         }],
+        linear: true,
     });
 
     let mut packager = KfxPackager::new(&book, "EBOK");
@@ -136,6 +138,7 @@ fn test_yj_spec_no_symbol_collision() {
             }],
             style: None,
         }],
+        linear: true,
     });
     book.resources.insert(
         "test_img".to_string(),
@@ -186,6 +189,7 @@ fn test_yj_auxiliary_data_and_cem_and_location_pid_map_emitted() {
             height: None,
             href: None,
         }],
+        linear: true,
     });
     book.sections.push(Section {
         id: "sec1".to_string(),
@@ -201,6 +205,7 @@ fn test_yj_auxiliary_data_and_cem_and_location_pid_map_emitted() {
             }],
             style: None,
         }],
+        linear: true,
     });
 
     let mut packager = KfxPackager::new(&book, "EBOK");
@@ -327,6 +332,7 @@ fn test_packager_handles_ten_byte_multibyte_identifier_without_panic() {
                 }],
                 style: None,
             }],
+            linear: true,
         });
 
         let mut packager = KfxPackager::new(&book, "EBOK");

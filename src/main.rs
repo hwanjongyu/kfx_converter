@@ -42,7 +42,7 @@ struct Args {
     #[arg(short, long)]
     sync: bool,
 
-    /// Generate Word Wise sidecar (.kll) [default: true]
+    /// Generate Word Wise sidecar (.kll)
     #[arg(
         short = 'w',
         long = "word-wise",
@@ -70,7 +70,7 @@ struct Args {
     )]
     import_klld: Option<PathBuf>,
 
-    /// Kindle content definition environment type (EBOK for books/lockscreen, PDOC for personal documents) [default: EBOK]
+    /// Kindle content definition environment type (EBOK for books/lockscreen, PDOC for personal documents)
     #[arg(
         short = 'c',
         long = "content-type",
@@ -79,6 +79,73 @@ struct Args {
         default_value_t = CliContentType::Ebok
     )]
     content_type: CliContentType,
+
+    /// Emit a single deterministic JSON result object to stdout on conversion
+    #[arg(long)]
+    json: bool,
+}
+
+fn escape_json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_json_report(
+    status: &str,
+    input_bytes: u64,
+    output_bytes: u64,
+    duration_ms: u64,
+    warnings: &[String],
+    preflight_ok: bool,
+    error: Option<&str>,
+) -> String {
+    let mut out = String::with_capacity(160 + warnings.len() * 32);
+    out.push_str("{\"status\":\"");
+    out.push_str(&escape_json_string(status));
+    out.push_str("\",\"input_bytes\":");
+    out.push_str(&input_bytes.to_string());
+    out.push_str(",\"output_bytes\":");
+    out.push_str(&output_bytes.to_string());
+    out.push_str(",\"duration_ms\":");
+    out.push_str(&duration_ms.to_string());
+    out.push_str(",\"warnings\":[");
+    for (idx, warning) in warnings.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        out.push_str(&escape_json_string(warning));
+        out.push('"');
+    }
+    out.push_str("],\"warning_count\":");
+    out.push_str(&warnings.len().to_string());
+    out.push_str(",\"preflight_ok\":");
+    out.push_str(if preflight_ok { "true" } else { "false" });
+    out.push_str(",\"error\":");
+    match error {
+        Some(err) => {
+            out.push('"');
+            out.push_str(&escape_json_string(err));
+            out.push('"');
+        }
+        None => out.push_str("null"),
+    }
+    out.push('}');
+    out
 }
 
 /// Normalizes `-w true|false`, `--word-wise true|false`, `=`-joined case variants
@@ -263,7 +330,10 @@ fn main() {
         Err(e) => e.exit(),
     };
 
-    println!("=== Rust KFX Converter v{} ===", env!("CARGO_PKG_VERSION"));
+    let json_mode = args.json && !args.inspect && args.import_klld.is_none();
+    if !json_mode {
+        println!("=== Rust KFX Converter v{} ===", env!("CARGO_PKG_VERSION"));
+    }
 
     if let Some(klld_path) = &args.import_klld {
         let cache_path = kfx_converter::enhancements::LemmaDictionary::default_cache_path();
@@ -287,7 +357,9 @@ fn main() {
         .input
         .as_deref()
         .expect("input is required unless --import-klld is provided");
-    println!("Target: {:?}", input);
+    if !json_mode {
+        println!("Target: {:?}", input);
+    }
 
     if args.inspect {
         match kfx_converter::KfxContainer::open(input) {
@@ -322,7 +394,11 @@ fn main() {
             }
         }
     } else {
-        println!("-> Converting EPUB to KFX...");
+        if !json_mode {
+            println!("-> Converting EPUB to KFX...");
+        }
+        let input_bytes = std::fs::metadata(input).map(|m| m.len()).unwrap_or(0);
+        let started_at = std::time::Instant::now();
 
         let options = kfx_converter::ConversionOptions {
             content_type: args.content_type.as_str().to_string(),
@@ -332,15 +408,72 @@ fn main() {
             device_root: None,
         };
 
-        match kfx_converter::ConversionPipeline::run(
-            input,
-            args.output.as_deref(),
-            &options,
-            Some(|pct: f32, msg: &str| {
-                println!("  [{:.0}%] {}", pct * 100.0, msg);
-            }),
-        ) {
+        let result = if json_mode {
+            kfx_converter::ConversionPipeline::run::<_, fn(f32, &str)>(
+                input,
+                args.output.as_deref(),
+                &options,
+                None,
+            )
+        } else {
+            kfx_converter::ConversionPipeline::run(
+                input,
+                args.output.as_deref(),
+                &options,
+                Some(|pct: f32, msg: &str| {
+                    println!("  [{:.0}%] {}", pct * 100.0, msg);
+                }),
+            )
+        };
+
+        match result {
             Ok(report) => {
+                if json_mode {
+                    let mut warnings = report.warnings.clone();
+                    if let Some(err) = &report.word_wise_error {
+                        warnings.push(format!("Word Wise generation failed: {err}"));
+                    }
+                    if let Some(err) = &report.sdr_error {
+                        warnings.push(format!("Companion .sdr sidecar deployment failed: {err}"));
+                    }
+                    let sync_failed_err = if args.sync && !report.synced_to_device {
+                        Some(if let Some(err) = &report.sync_error {
+                            format!("Failed to transfer to device: {err}")
+                        } else if let Some(usb) =
+                            kfx_converter::KindleSync::probe_unmounted_usb_kindle()
+                        {
+                            format!(
+                                "Amazon Kindle USB hardware (1949:{}, '{}') detected, but no active filesystem mount was found.",
+                                usb.product_id, usb.product_name
+                            )
+                        } else {
+                            "No Kindle device detected (USB / MTP).".to_string()
+                        })
+                    } else {
+                        None
+                    };
+                    let status = if sync_failed_err.is_some() {
+                        "error"
+                    } else {
+                        "ok"
+                    };
+                    println!(
+                        "{}",
+                        format_json_report(
+                            status,
+                            input_bytes,
+                            report.total_bytes,
+                            report.duration.as_millis() as u64,
+                            &warnings,
+                            true,
+                            sync_failed_err.as_deref(),
+                        )
+                    );
+                    if sync_failed_err.is_some() {
+                        std::process::exit(1);
+                    }
+                    return;
+                }
                 println!(
                     "  [EPUB] Title: '{}', Author(s): '{}', Sections: {}, Resources: {}",
                     report.book_title,
@@ -402,7 +535,23 @@ fn main() {
                 }
             }
             Err(e) => {
-                eprintln!("[ERROR] Conversion failed: {}", e);
+                if json_mode {
+                    let err_msg = e.to_string();
+                    println!(
+                        "{}",
+                        format_json_report(
+                            "error",
+                            input_bytes,
+                            0,
+                            started_at.elapsed().as_millis() as u64,
+                            &[],
+                            false,
+                            Some(&err_msg),
+                        )
+                    );
+                } else {
+                    eprintln!("[ERROR] Conversion failed: {}", e);
+                }
                 std::process::exit(1);
             }
         }
@@ -612,5 +761,35 @@ mod tests {
                 "Expected Clap conflict exit code 2 for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_json_escape_and_report_formatting() {
+        assert_eq!(
+            escape_json_string("a\\b\"c\nd\re\tf\x00\x08\x1f"),
+            "a\\\\b\\\"c\\nd\\re\\tf\\u0000\\u0008\\u001f"
+        );
+        let ok = format_json_report(
+            "ok",
+            123,
+            456,
+            7,
+            &["warn \"one\"\nline2".to_string()],
+            true,
+            None,
+        );
+        assert_eq!(
+            ok,
+            "{\"status\":\"ok\",\"input_bytes\":123,\"output_bytes\":456,\"duration_ms\":7,\"warnings\":[\"warn \\\"one\\\"\\nline2\"],\"warning_count\":1,\"preflight_ok\":true,\"error\":null}"
+        );
+        let err = format_json_report("error", 99, 0, 2, &[], false, Some("bad\t\\input\x07"));
+        assert_eq!(
+            err,
+            "{\"status\":\"error\",\"input_bytes\":99,\"output_bytes\":0,\"duration_ms\":2,\"warnings\":[],\"warning_count\":0,\"preflight_ok\":false,\"error\":\"bad\\t\\\\input\\u0007\"}"
+        );
+        let parsed = parse_cli_args(["kfx-conv", "book.epub", "--json", "--word-wise=false"])
+            .expect("--json should parse cleanly");
+        assert!(parsed.json);
+        assert!(!parsed.word_wise);
     }
 }

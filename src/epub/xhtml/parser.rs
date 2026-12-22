@@ -5,13 +5,13 @@ use std::path::Path;
 
 use super::helpers::{
     AnchorScope, BoundedTagStack, FootnoteElementRole, StyleFrameKind, TableFrame,
-    cell_has_trailing_non_whitespace, classify_footnote_element, is_anchor_target_tag,
-    is_html_void_tag, is_non_body_nav, merge_blockquote_and_center_tokens, push_unique_tokens,
-    resolve_active_span_attrs, trim_cell_spans,
+    cell_has_trailing_non_whitespace, classify_footnote_element, detect_pagebreak_marker,
+    is_anchor_target_tag, is_html_void_tag, is_non_body_nav, merge_blockquote_and_center_tokens,
+    push_unique_tokens, resolve_active_span_attrs, trim_cell_spans,
 };
 use super::{
-    MAX_LIST_DEPTH, MAX_TABLE_DEPTH, MAX_TAG_STACK_DEPTH, XhtmlLinkContext, finish_paragraph_spans,
-    normalize_span_href, sanitize_css_style,
+    MAX_LIST_DEPTH, MAX_TABLE_DEPTH, MAX_TAG_STACK_DEPTH, XhtmlBlocksAndPagebreaks,
+    XhtmlLinkContext, finish_paragraph_spans, normalize_span_href, sanitize_css_style,
 };
 use crate::css::{CssCascade, ElementStyleCache};
 use crate::epub::archive::decode_percent;
@@ -61,6 +61,7 @@ pub(super) struct XhtmlParser<'a, 'w> {
     heading_level: u8,
     heading_style: Option<String>,
     pending_page_break: bool,
+    pagebreak_markers: Vec<(String, String)>,
     first_paragraph_seen: bool,
 
     // Depth-bounded table stack
@@ -116,6 +117,7 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
             heading_level: 1,
             heading_style: None,
             pending_page_break: false,
+            pagebreak_markers: Vec::new(),
             first_paragraph_seen: false,
             table_stack: Vec::new(),
             table_overflow_depth: 0,
@@ -137,7 +139,14 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
         )
     }
 
-    pub(super) fn parse(mut self, xhtml: &str) -> (Vec<Block>, HashMap<String, String>) {
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(super) fn parse(self, xhtml: &str) -> (Vec<Block>, HashMap<String, String>) {
+        let (blocks, footnotes, _) = self.parse_with_pagebreaks(xhtml);
+        (blocks, footnotes)
+    }
+
+    pub(super) fn parse_with_pagebreaks(mut self, xhtml: &str) -> XhtmlBlocksAndPagebreaks {
         let mut xml_reader = XmlReader::from_str(xhtml);
         xml_reader.config_mut().check_end_names = false;
         let mut buf = Vec::new();
@@ -192,7 +201,7 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
             buf.clear();
         }
 
-        (self.blocks, self.footnotes)
+        (self.blocks, self.footnotes, self.pagebreak_markers)
     }
 
     /// Lowercases an XHTML tag name without heap allocation on lowercase or <=32-byte tags.
@@ -999,10 +1008,18 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
             b"hr" | b"div" | b"section" => {
                 if !inside_cell || self.table_overflow_depth == 0 {
                     if is_anchor_target_tag(local_bytes) {
-                        Self::push_pending_anchor_into(
-                            &mut self.pending_anchors,
-                            Self::extract_id_attr(e),
-                        );
+                        let own_id = Self::extract_id_attr(e);
+                        if let Some(ref anchor) = own_id
+                            && let Some(label_attr) = detect_pagebreak_marker(e)
+                        {
+                            let label = if label_attr.is_empty() {
+                                anchor.clone()
+                            } else {
+                                label_attr
+                            };
+                            self.pagebreak_markers.push((label, anchor.clone()));
+                        }
+                        Self::push_pending_anchor_into(&mut self.pending_anchors, own_id);
                     }
                     if inside_cell {
                         if local_bytes == b"hr"
@@ -1140,10 +1157,18 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                 if (!inside_cell || self.table_overflow_depth == 0)
                     && is_anchor_target_tag(local_bytes)
                 {
-                    Self::push_pending_anchor_into(
-                        &mut self.pending_anchors,
-                        Self::extract_id_attr(e),
-                    );
+                    let own_id = Self::extract_id_attr(e);
+                    if let Some(ref anchor) = own_id
+                        && let Some(label_attr) = detect_pagebreak_marker(e)
+                    {
+                        let label = if label_attr.is_empty() {
+                            anchor.clone()
+                        } else {
+                            label_attr
+                        };
+                        self.pagebreak_markers.push((label, anchor.clone()));
+                    }
+                    Self::push_pending_anchor_into(&mut self.pending_anchors, own_id);
                 }
             }
         }
@@ -1413,6 +1438,16 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
         } else {
             None
         };
+        if let Some(ref anchor) = element_anchor_id
+            && let Some(label_attr) = detect_pagebreak_marker(e)
+        {
+            let label = if label_attr.is_empty() {
+                anchor.clone()
+            } else {
+                label_attr
+            };
+            self.pagebreak_markers.push((label, anchor.clone()));
+        }
         let inside_cell = self.in_table_cell();
 
         match local_bytes {

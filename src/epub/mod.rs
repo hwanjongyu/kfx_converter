@@ -3,7 +3,7 @@
 //! Provides safe inspection, zip bomb guards, OPF/NCX parsing,
 //! and transformation of EPUB 2/3 documents into `BookIR`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::fs::File;
 #[cfg(not(target_arch = "wasm32"))]
@@ -18,6 +18,87 @@ use crate::css::CssStylesheet;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::ir::BookMetadata;
 use crate::ir::{Block, BookIR, PageEntry, ResourceAsset, Section, TocItem};
+
+fn normalized_base_mime(mime_type: &str) -> String {
+    mime_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn is_xhtml_manifest_item(item: &opf::ManifestItem) -> bool {
+    let mime = normalized_base_mime(&item.media_type);
+    if matches!(mime.as_str(), "application/xhtml+xml" | "text/html") {
+        return true;
+    }
+    let href_lc = item.href.to_ascii_lowercase();
+    (mime.is_empty() || mime == "application/xml" || mime == "text/xml")
+        && (href_lc.ends_with(".xhtml") || href_lc.ends_with(".html") || href_lc.ends_with(".htm"))
+}
+
+fn is_supported_spine_raster_mime(mime_type: &str) -> bool {
+    matches!(
+        normalized_base_mime(mime_type).as_str(),
+        "image/jpeg" | "image/jpg" | "image/png" | "image/gif"
+    )
+}
+
+fn is_unsupported_raster_mime(mime_type: &str) -> bool {
+    matches!(
+        normalized_base_mime(mime_type).as_str(),
+        "image/avif" | "image/jxl" | "image/webp" | "image/tiff" | "image/tif"
+    )
+}
+
+fn resolve_spine_fallback<'a>(
+    start_id: &'a str,
+    manifest: &'a HashMap<String, opf::ManifestItem>,
+    warnings: &mut Option<&mut Vec<String>>,
+) -> Option<&'a opf::ManifestItem> {
+    let mut visited: HashSet<&'a str> = HashSet::new();
+    let mut current_id = start_id;
+
+    loop {
+        if !visited.insert(current_id) {
+            if let Some(w) = warnings.as_deref_mut() {
+                w.push(format!(
+                    "FALLBACK_CYCLE: cyclic manifest fallback chain detected involving '{}'",
+                    current_id
+                ));
+            }
+            return None;
+        }
+        let item = manifest.get(current_id)?;
+        if is_xhtml_manifest_item(item) || is_supported_spine_raster_mime(&item.media_type) {
+            return Some(item);
+        }
+        match item.fallback.as_deref() {
+            Some(fb_id) => {
+                if !manifest.contains_key(fb_id) {
+                    if let Some(w) = warnings.as_deref_mut() {
+                        w.push(format!(
+                            "FALLBACK_MISSING: manifest item '{}' references missing fallback '{}'",
+                            item.id, fb_id
+                        ));
+                    }
+                    return None;
+                }
+                current_id = fb_id;
+            }
+            None => {
+                if let Some(w) = warnings.as_deref_mut() {
+                    w.push(format!(
+                        "FOREIGN_SPINE_SKIPPED: spine item '{}' ({}) has no supported fallback and was skipped",
+                        item.id, item.media_type
+                    ));
+                }
+                return None;
+            }
+        }
+    }
+}
 
 pub mod archive;
 pub(crate) mod css_style;
@@ -195,6 +276,9 @@ impl EpubReader {
         mut warnings: Option<&mut Vec<String>>,
     ) -> Result<BookIR, EpubError> {
         // 1. Zip bomb & security guardrails
+        let mut deferred_ratio_errors: HashMap<usize, String> = HashMap::new();
+        let mut entry_sizes: Vec<(u64, u64)> = Vec::new();
+        let mut deferred_aggregate_ratio_error: Option<String> = None;
         if !skip_prescan {
             let num_files = archive.len();
             if num_files > MAX_EPUB_FILES {
@@ -204,6 +288,7 @@ impl EpubReader {
                 )));
             }
 
+            entry_sizes.reserve(num_files);
             let mut total_uncompressed: u64 = 0;
             let mut total_compressed: u64 = 0;
             for i in 0..num_files {
@@ -213,6 +298,7 @@ impl EpubReader {
                     .unwrap_or(std::borrow::Cow::Borrowed("<invalid-name>"));
                 let size = entry.size();
                 let compressed = entry.compressed_size();
+                entry_sizes.push((size, compressed));
 
                 if size > MAX_EPUB_FILE_SIZE {
                     return Err(EpubError::Security(format!(
@@ -230,10 +316,13 @@ impl EpubReader {
                     }
                     let ratio = (size as f64) / (compressed as f64);
                     if ratio > MAX_COMPRESSION_RATIO {
-                        return Err(EpubError::Security(format!(
-                            "Member '{}' has compression ratio {:.1}:1 exceeding limit",
-                            entry_name, ratio
-                        )));
+                        deferred_ratio_errors.insert(
+                            i,
+                            format!(
+                                "Member '{}' has compression ratio {:.1}:1 exceeding limit",
+                                entry_name, ratio
+                            ),
+                        );
                     }
                 }
 
@@ -255,11 +344,13 @@ impl EpubReader {
                         )));
                     }
                     let total_ratio = (total_uncompressed as f64) / (total_compressed as f64);
-                    if total_ratio > MAX_COMPRESSION_RATIO {
-                        return Err(EpubError::Security(format!(
+                    if total_ratio > MAX_COMPRESSION_RATIO
+                        && deferred_aggregate_ratio_error.is_none()
+                    {
+                        deferred_aggregate_ratio_error = Some(format!(
                             "Aggregate archive compression ratio {:.1}:1 exceeds {:.1}:1 limit",
                             total_ratio, MAX_COMPRESSION_RATIO
-                        )));
+                        ));
                     }
                 }
             }
@@ -269,13 +360,37 @@ impl EpubReader {
         let mut budget = DecompressionBudget::new(max_total_bytes);
         let zip_index = archive::ZipEntryIndex::build(archive);
 
-        let opf_path =
-            archive::find_opf_path_with_budget_counted(archive, &mut budget, stream_counter)?;
+        if let Some(container_idx) = zip_index.resolve("META-INF/container.xml")
+            && let Some(msg) = deferred_ratio_errors.get(&container_idx)
+        {
+            return Err(EpubError::Security(msg.clone()));
+        }
+
+        let opf_path = match archive::find_opf_path_with_budget_counted_and_warnings(
+            archive,
+            &mut budget,
+            stream_counter,
+            warnings.as_deref_mut(),
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                if let Some((_, msg)) = deferred_ratio_errors.iter().min_by_key(|(k, _)| **k) {
+                    return Err(EpubError::Security(msg.clone()));
+                }
+                return Err(e);
+            }
+        };
         let opf_norm = opf_path.replace('\\', "/");
         let opf_dir = Path::new(&opf_norm)
             .parent()
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_default();
+
+        if let Some(opf_idx) = zip_index.resolve(&opf_path)
+            && let Some(msg) = deferred_ratio_errors.get(&opf_idx)
+        {
+            return Err(EpubError::Security(msg.clone()));
+        }
 
         // 3. Read and parse OPF file
         let opf_content = {
@@ -289,9 +404,145 @@ impl EpubReader {
             )?
         };
 
-        let (metadata, manifest, spine) = Self::parse_opf(&opf_content)?;
+        let opf::OpfPackage {
+            metadata,
+            manifest,
+            spine,
+            guide,
+        } = opf::parse_opf_full(&opf_content)?;
         let mut manifest_items: Vec<&opf::ManifestItem> = manifest.values().collect();
         manifest_items.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.href.cmp(&b.href)));
+
+        // Emit structured warnings for Tier 3 / unsupported OPF features.
+        if metadata.rendition_layout.as_deref() == Some("pre-paginated")
+            && let Some(w) = warnings.as_deref_mut()
+        {
+            w.push(
+                "FXL_NOT_SUPPORTED: rendition:layout=\"pre-paginated\" is not natively supported in reflowable KFX"
+                    .to_string(),
+            );
+        }
+        let mut warned_scripted = false;
+        let mut warned_media_overlay = false;
+        let mut warned_remote_resources = false;
+        for item in &manifest_items {
+            let props = item.properties.as_deref().unwrap_or("");
+            if !warned_scripted && props.split_whitespace().any(|p| p == "scripted") {
+                warned_scripted = true;
+                if let Some(w) = warnings.as_deref_mut() {
+                    w.push(format!(
+                        "SCRIPTING_UNSUPPORTED: manifest item '{}' declares 'scripted'",
+                        item.id
+                    ));
+                }
+            }
+            if !warned_media_overlay
+                && (item.media_overlay.is_some()
+                    || normalized_base_mime(&item.media_type) == "application/smil+xml")
+            {
+                warned_media_overlay = true;
+                if let Some(w) = warnings.as_deref_mut() {
+                    w.push(format!(
+                        "MEDIA_OVERLAY_UNSUPPORTED: manifest item '{}' uses media overlays / SMIL",
+                        item.id
+                    ));
+                }
+            }
+            if !warned_remote_resources && props.split_whitespace().any(|p| p == "remote-resources")
+            {
+                warned_remote_resources = true;
+                if let Some(w) = warnings.as_deref_mut() {
+                    w.push(format!(
+                        "REMOTE_RESOURCES_SKIPPED: manifest item '{}' declares 'remote-resources'",
+                        item.id
+                    ));
+                }
+            }
+            if is_unsupported_raster_mime(&item.media_type)
+                && let Some(w) = warnings.as_deref_mut()
+            {
+                w.push(format!(
+                    "UNSUPPORTED_IMAGE_FORMAT: manifest item '{}' uses unsupported image format '{}'",
+                    item.id, item.media_type
+                ));
+            }
+        }
+
+        // Resolve spine fallback chains before checking deferred prescan ratio errors so
+        // unreferenced/foreign binary members (e.g. .dmg/.psd) are never decompressed or
+        // falsely rejected as zip bombs, while every actually extracted member remains
+        // strictly protected by both header prescan and CountingReader streaming checks.
+        let mut resolved_spine: Vec<(usize, &opf::SpineItem, &opf::ManifestItem)> =
+            Vec::with_capacity(spine.len());
+        for (idx, sp) in spine.iter().enumerate() {
+            if let Some(resolved_item) = resolve_spine_fallback(&sp.idref, &manifest, &mut warnings)
+            {
+                resolved_spine.push((idx, sp, resolved_item));
+            }
+        }
+
+        if !deferred_ratio_errors.is_empty() || deferred_aggregate_ratio_error.is_some() {
+            let mut extracted_indices: HashSet<usize> = HashSet::new();
+            if let Some(idx) = zip_index.resolve("META-INF/container.xml") {
+                extracted_indices.insert(idx);
+            }
+            if let Some(idx) = zip_index.resolve(&opf_path) {
+                extracted_indices.insert(idx);
+            }
+            for item in &manifest_items {
+                let is_css = item.media_type == "text/css"
+                    || item.href.to_ascii_lowercase().ends_with(".css");
+                let is_nav = item
+                    .properties
+                    .as_deref()
+                    .is_some_and(|p| p.split_whitespace().any(|t| t == "nav"))
+                    || item.id == "nav"
+                    || item.href.to_ascii_lowercase().ends_with("nav.xhtml");
+                let is_ncx = item.media_type == "application/x-dtbncx+xml"
+                    || item.id == "ncx"
+                    || item.href.to_ascii_lowercase().ends_with(".ncx");
+                let is_raster =
+                    crate::ir::ResourceAsset::is_supported_raster_mime(&item.media_type);
+                if is_css || is_nav || is_ncx || is_raster {
+                    let full_path =
+                        Self::resolve_zip_path(&opf_dir, &Self::decode_percent(&item.href));
+                    if let Some(idx) = zip_index.resolve(&full_path) {
+                        extracted_indices.insert(idx);
+                    }
+                }
+            }
+            for (_, _, resolved_item) in &resolved_spine {
+                let full_path =
+                    Self::resolve_zip_path(&opf_dir, &Self::decode_percent(&resolved_item.href));
+                if let Some(idx) = zip_index.resolve(&full_path) {
+                    extracted_indices.insert(idx);
+                }
+            }
+
+            if let Some((_, msg)) = deferred_ratio_errors
+                .iter()
+                .filter(|(idx, _)| extracted_indices.contains(idx))
+                .min_by_key(|(k, _)| **k)
+            {
+                return Err(EpubError::Security(msg.clone()));
+            }
+            if let Some(ref agg_msg) = deferred_aggregate_ratio_error {
+                let mut ext_uncomp: u64 = 0;
+                let mut ext_comp: u64 = 0;
+                for &idx in &extracted_indices {
+                    if let Some(&(s, c)) = entry_sizes.get(idx) {
+                        ext_uncomp = ext_uncomp.saturating_add(s);
+                        ext_comp = ext_comp.saturating_add(c);
+                    }
+                }
+                if ext_uncomp > archive::MIN_AGGREGATE_RATIO_CHECK_BYTES
+                    && (ext_comp == 0
+                        || (ext_uncomp as f64) / (ext_comp as f64) > MAX_COMPRESSION_RATIO)
+                {
+                    return Err(EpubError::Security(agg_msg.clone()));
+                }
+            }
+        }
 
         // 3b. Load manifest CSS files once in deterministic order and compile the fallback stylesheet
         let mut css_raw_by_path: HashMap<String, String> = HashMap::new();
@@ -414,44 +665,56 @@ impl EpubReader {
 
         // 5a. Build complete spine section & href maps BEFORE parsing XHTML so forward and relative
         // chapter links resolve deterministically without colliding filenames overwriting full paths.
-        let mut spine_entries = Vec::with_capacity(spine.len());
+        let mut spine_entries = Vec::with_capacity(resolved_spine.len());
         let mut href_to_section = HashMap::new();
         let mut href_lc_to_section = HashMap::new();
 
-        for (idx, item_id) in spine.iter().enumerate() {
-            if let Some(item) = manifest.get(item_id) {
-                let sec_id = format!("section_{}", idx + 1);
-                let decoded_href = Self::decode_percent(&item.href);
-                let full_path = Self::resolve_zip_path(&opf_dir, &decoded_href);
-                let clean_href = item.href.trim_start_matches("./").to_string();
-                let decoded_clean_href = Self::decode_percent(&clean_href);
-                let decoded_full_path = Self::decode_percent(&full_path);
+        for (idx, sp, item) in resolved_spine {
+            let sec_id = format!("section_{}", idx + 1);
+            let decoded_href = Self::decode_percent(&item.href);
+            let full_path = Self::resolve_zip_path(&opf_dir, &decoded_href);
+            let clean_href = item.href.trim_start_matches("./").to_string();
+            let decoded_clean_href = Self::decode_percent(&clean_href);
+            let decoded_full_path = Self::decode_percent(&full_path);
 
-                for key in [
-                    item.href.clone(),
-                    clean_href,
-                    decoded_href,
-                    decoded_clean_href,
-                    full_path.clone(),
-                    decoded_full_path,
-                ] {
+            for key in [
+                item.href.clone(),
+                clean_href,
+                decoded_href,
+                decoded_clean_href,
+                full_path.clone(),
+                decoded_full_path,
+            ] {
+                if !key.is_empty() {
+                    href_lc_to_section.insert(key.to_lowercase(), sec_id.clone());
+                    href_to_section.insert(key, sec_id.clone());
+                }
+            }
+            if let Some(orig_item) = manifest.get(&sp.idref)
+                && orig_item.id != item.id
+            {
+                let orig_decoded = Self::decode_percent(&orig_item.href);
+                let orig_full = Self::resolve_zip_path(&opf_dir, &orig_decoded);
+                for key in [orig_item.href.clone(), orig_decoded, orig_full] {
                     if !key.is_empty() {
-                        href_lc_to_section.insert(key.to_lowercase(), sec_id.clone());
-                        href_to_section.insert(key, sec_id.clone());
+                        href_lc_to_section
+                            .entry(key.to_lowercase())
+                            .or_insert_with(|| sec_id.clone());
+                        href_to_section.entry(key).or_insert_with(|| sec_id.clone());
                     }
                 }
-
-                let file_name = Path::new(&item.href)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default();
-
-                spine_entries.push((idx, sec_id, full_path, item, file_name));
             }
+
+            let file_name = Path::new(&item.href)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+
+            spine_entries.push((idx, sec_id, full_path, item, file_name, sp.linear));
         }
 
         // Insert bare filenames only as fallbacks so colliding filenames never overwrite exact paths.
-        for (_, sec_id, _, _, file_name) in &spine_entries {
+        for (_, sec_id, _, _, file_name, _) in &spine_entries {
             if !file_name.is_empty() {
                 let decoded_file_name = Self::decode_percent(file_name);
                 href_to_section
@@ -469,11 +732,36 @@ impl EpubReader {
             }
         }
 
-        // 5b. Parse spine chapters with complete XhtmlLinkContext
+        // 5b. Parse spine chapters with complete XhtmlLinkContext (or wrap bitmap spine items)
         let mut sections = Vec::with_capacity(spine_entries.len());
         let mut all_footnotes = HashMap::new();
+        let mut inline_pagebreaks: Vec<PageEntry> = Vec::new();
 
-        for (idx, sec_id, full_path, item, file_name) in spine_entries {
+        for (idx, sec_id, full_path, item, file_name, linear) in spine_entries {
+            if is_supported_spine_raster_mime(&item.media_type) {
+                if !resources.contains_key(&item.id) {
+                    continue;
+                }
+                let title = Path::new(&file_name)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("Page {}", idx + 1));
+                sections.push(Section {
+                    id: sec_id.clone(),
+                    title: title.clone(),
+                    blocks: vec![Block::Image {
+                        id: format!("{}_img", sec_id),
+                        resource_id: item.id.clone(),
+                        alt: Some(title),
+                        width: None,
+                        height: None,
+                        href: None,
+                    }],
+                    linear,
+                });
+                continue;
+            }
             if let Ok(mut entry) = archive::open_zip_entry_indexed(archive, &zip_index, &full_path)
             {
                 let xhtml = match archive::read_entry_string_lossy_fallback_counted(
@@ -522,7 +810,7 @@ impl EpubReader {
                         resolved_css_paths.push(canon_path);
                     }
                 }
-                let (blocks, sec_footnotes) = if !resolved_css_paths.is_empty() {
+                let (blocks, sec_footnotes, sec_pagebreaks) = if !resolved_css_paths.is_empty() {
                     let (chapter_sheet, chapter_cache) = linked_css_cache
                         .entry(resolved_css_paths.clone())
                         .or_insert_with(|| {
@@ -534,7 +822,7 @@ impl EpubReader {
                             }
                             (sheet, crate::css::ElementStyleCache::new())
                         });
-                    xhtml::parse_xhtml_with_css_context_cache_and_warnings(
+                    xhtml::parse_xhtml_with_css_context_cache_warnings_and_pagebreaks(
                         &xhtml,
                         &href_to_id,
                         Some(&href_lc_to_id),
@@ -544,7 +832,7 @@ impl EpubReader {
                         warnings.as_deref_mut(),
                     )
                 } else {
-                    xhtml::parse_xhtml_with_css_context_cache_and_warnings(
+                    xhtml::parse_xhtml_with_css_context_cache_warnings_and_pagebreaks(
                         &xhtml,
                         &href_to_id,
                         Some(&href_lc_to_id),
@@ -554,6 +842,13 @@ impl EpubReader {
                         warnings.as_deref_mut(),
                     )
                 };
+                for (label, anchor_id) in sec_pagebreaks {
+                    inline_pagebreaks.push(PageEntry {
+                        page_number: label,
+                        target_section: sec_id.clone(),
+                        target_anchor: Some(anchor_id),
+                    });
+                }
                 let mut sorted_footnotes: Vec<(String, String)> =
                     sec_footnotes.into_iter().collect();
                 sorted_footnotes.sort_by(|a, b| a.0.cmp(&b.0));
@@ -587,12 +882,13 @@ impl EpubReader {
                     id: sec_id,
                     title: detected_title,
                     blocks,
+                    linear,
                 });
             }
         }
 
-        // 6. Extract Table of Contents and Page List (NCX, NAV, or Section Headings Fallback)
-        let (toc, page_list) = nav::extract_navigation_with_budget_counted(
+        // 6. Extract Table of Contents, Page List, and Landmarks (NCX, NAV, Guide, or Fallback)
+        let (toc, mut page_list, landmarks) = nav::extract_navigation_full_with_budget_counted(
             archive,
             Some(&zip_index),
             &opf_dir,
@@ -600,9 +896,18 @@ impl EpubReader {
             &href_to_section,
             Some(&href_lc_to_section),
             &sections,
+            &guide,
             &mut budget,
             stream_counter,
         )?;
+        if page_list.is_empty() && !inline_pagebreaks.is_empty() {
+            let mut seen = HashSet::new();
+            for entry in inline_pagebreaks {
+                if seen.insert((entry.target_section.clone(), entry.target_anchor.clone())) {
+                    page_list.push(entry);
+                }
+            }
+        }
 
         Ok(BookIR {
             metadata,
@@ -610,6 +915,7 @@ impl EpubReader {
             resources,
             toc,
             page_list,
+            landmarks,
             footnotes: all_footnotes,
         })
     }

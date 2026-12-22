@@ -13,15 +13,49 @@ pub struct ManifestItem {
     pub href: String,
     pub media_type: String,
     pub properties: Option<String>,
+    pub fallback: Option<String>,
+    pub media_overlay: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SpineItem {
+    pub idref: String,
+    pub linear: bool,
+    pub properties: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuideReference {
+    pub ref_type: String,
+    pub title: String,
+    pub href: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct OpfPackage {
+    pub metadata: BookMetadata,
+    pub manifest: HashMap<String, ManifestItem>,
+    pub spine: Vec<SpineItem>,
+    pub guide: Vec<GuideReference>,
 }
 
 pub type ParsedOpf = (BookMetadata, HashMap<String, ManifestItem>, Vec<String>);
 
 /// Parses package OPF XML content into metadata, manifest item dictionary, and spine IDs.
 pub fn parse_opf(opf_xml: &str) -> Result<ParsedOpf, EpubError> {
+    let pkg = parse_opf_full(opf_xml)?;
+    let spine_ids = pkg.spine.into_iter().map(|s| s.idref).collect();
+    Ok((pkg.metadata, pkg.manifest, spine_ids))
+}
+
+/// Parses package OPF XML content into full EPUB 3.3 package details including
+/// spine item attributes (`linear`, `properties`), manifest `fallback`/`media-overlay`,
+/// `dcterms:modified`, `rendition:layout`, `page-progression-direction`, and EPUB 2 `<guide>`.
+pub fn parse_opf_full(opf_xml: &str) -> Result<OpfPackage, EpubError> {
     let mut metadata = BookMetadata::default();
     let mut manifest = HashMap::new();
     let mut spine = Vec::new();
+    let mut guide = Vec::new();
 
     let mut titles: Vec<(Option<String>, Option<String>, String)> = Vec::new();
     let mut title_types: HashMap<String, String> = HashMap::new();
@@ -36,6 +70,7 @@ pub fn parse_opf(opf_xml: &str) -> Result<ParsedOpf, EpubError> {
     let mut current_title_type: Option<String> = None;
     let mut current_identifier_id: Option<String> = None;
     let mut current_meta_refines: Option<String> = None;
+    let mut current_meta_property: Option<String> = None;
 
     fn attr_local_key(key: &str) -> &str {
         key.split_once(':').map_or(key, |(_, local)| local)
@@ -81,6 +116,8 @@ pub fn parse_opf(opf_xml: &str) -> Result<ParsedOpf, EpubError> {
                     let mut href = String::new();
                     let mut media_type = String::new();
                     let mut properties = None;
+                    let mut fallback = None;
+                    let mut media_overlay = None;
 
                     for attr in e.attributes().flatten() {
                         match attr.key.as_ref() {
@@ -88,7 +125,22 @@ pub fn parse_opf(opf_xml: &str) -> Result<ParsedOpf, EpubError> {
                             "href" => href = crate::epub::unescape_attr_value(&attr),
                             "media-type" => media_type = crate::epub::unescape_attr_value(&attr),
                             "properties" => {
-                                properties = Some(crate::epub::unescape_attr_value(&attr))
+                                let v = crate::epub::unescape_attr_value(&attr);
+                                if !v.trim().is_empty() {
+                                    properties = Some(v);
+                                }
+                            }
+                            "fallback" => {
+                                let v = crate::epub::unescape_attr_value(&attr);
+                                if !v.trim().is_empty() {
+                                    fallback = Some(v.trim().to_string());
+                                }
+                            }
+                            "media-overlay" => {
+                                let v = crate::epub::unescape_attr_value(&attr);
+                                if !v.trim().is_empty() {
+                                    media_overlay = Some(v.trim().to_string());
+                                }
                             }
                             _ => {}
                         }
@@ -96,7 +148,7 @@ pub fn parse_opf(opf_xml: &str) -> Result<ParsedOpf, EpubError> {
 
                     if !id.is_empty() && !href.is_empty() {
                         if let Some(ref props) = properties
-                            && props.contains("cover-image")
+                            && props.split_whitespace().any(|p| p == "cover-image")
                             && metadata.cover_image_id.is_none()
                         {
                             metadata.cover_image_id = Some(id.clone());
@@ -108,15 +160,70 @@ pub fn parse_opf(opf_xml: &str) -> Result<ParsedOpf, EpubError> {
                                 href,
                                 media_type,
                                 properties,
+                                fallback,
+                                media_overlay,
                             },
                         );
                     }
                 }
-                "itemref" => {
+                "spine" => {
                     for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == "idref" {
-                            spine.push(crate::epub::unescape_attr_value(&attr));
+                        if attr.key.as_ref() == "page-progression-direction" {
+                            let v = crate::epub::unescape_attr_value(&attr)
+                                .trim()
+                                .to_ascii_lowercase();
+                            if matches!(v.as_str(), "ltr" | "rtl" | "default") {
+                                metadata.page_progression_direction = Some(v);
+                            }
                         }
+                    }
+                }
+                "itemref" => {
+                    let mut idref = String::new();
+                    let mut linear = true;
+                    let mut properties = None;
+                    for attr in e.attributes().flatten() {
+                        match attr.key.as_ref() {
+                            "idref" => idref = crate::epub::unescape_attr_value(&attr),
+                            "linear" => {
+                                let v = crate::epub::unescape_attr_value(&attr);
+                                linear = !v.trim().eq_ignore_ascii_case("no");
+                            }
+                            "properties" => {
+                                let v = crate::epub::unescape_attr_value(&attr);
+                                if !v.trim().is_empty() {
+                                    properties = Some(v);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !idref.is_empty() {
+                        spine.push(SpineItem {
+                            idref,
+                            linear,
+                            properties,
+                        });
+                    }
+                }
+                "reference" if tag_stack.iter().any(|t| t == "guide") => {
+                    let mut ref_type = String::new();
+                    let mut title = String::new();
+                    let mut href = String::new();
+                    for attr in e.attributes().flatten() {
+                        match attr.key.as_ref() {
+                            "type" => ref_type = crate::epub::unescape_attr_value(&attr),
+                            "title" => title = crate::epub::unescape_attr_value(&attr),
+                            "href" => href = crate::epub::unescape_attr_value(&attr),
+                            _ => {}
+                        }
+                    }
+                    if !ref_type.trim().is_empty() && !href.trim().is_empty() {
+                        guide.push(GuideReference {
+                            ref_type: ref_type.trim().to_ascii_lowercase(),
+                            title: title.trim().to_string(),
+                            href: href.trim().to_string(),
+                        });
                     }
                 }
                 "title" if is_start => {
@@ -145,9 +252,10 @@ pub fn parse_opf(opf_xml: &str) -> Result<ParsedOpf, EpubError> {
                     if is_start {
                         current_text.clear();
                         current_meta_refines = None;
+                        current_meta_property = None;
                     }
                     let mut is_cover_meta = false;
-                    let mut is_title_type_meta = false;
+                    let mut property_val = String::new();
                     let mut refines_val = String::new();
                     let mut content_val = String::new();
 
@@ -158,8 +266,8 @@ pub fn parse_opf(opf_xml: &str) -> Result<ParsedOpf, EpubError> {
                             is_cover_meta = true;
                         } else if local_key == "content" {
                             content_val = val;
-                        } else if local_key == "property" && val == "title-type" {
-                            is_title_type_meta = true;
+                        } else if local_key == "property" {
+                            property_val = val.trim().to_ascii_lowercase();
                         } else if local_key == "refines" {
                             refines_val = val.trim_start_matches('#').to_string();
                         }
@@ -167,11 +275,26 @@ pub fn parse_opf(opf_xml: &str) -> Result<ParsedOpf, EpubError> {
 
                     if is_cover_meta && !content_val.is_empty() {
                         metadata.cover_image_id = Some(content_val);
-                    } else if is_title_type_meta && !refines_val.is_empty() {
+                    } else if property_val == "title-type" && !refines_val.is_empty() {
                         if !content_val.is_empty() {
                             title_types.insert(refines_val, content_val);
                         } else if is_start {
                             current_meta_refines = Some(refines_val);
+                            current_meta_property = Some(property_val);
+                        }
+                    } else if matches!(
+                        property_val.as_str(),
+                        "dcterms:modified" | "rendition:layout"
+                    ) {
+                        if !content_val.is_empty() {
+                            if property_val == "dcterms:modified" {
+                                metadata.modified = Some(content_val.trim().to_string());
+                            } else {
+                                metadata.rendition_layout =
+                                    Some(content_val.trim().to_ascii_lowercase());
+                            }
+                        } else if is_start {
+                            current_meta_property = Some(property_val);
                         }
                     }
                 }
@@ -229,8 +352,18 @@ pub fn parse_opf(opf_xml: &str) -> Result<ParsedOpf, EpubError> {
                                 identifiers.push((current_identifier_id.take(), text));
                             }
                             "meta" => {
+                                let prop = current_meta_property.take();
                                 if let Some(target) = current_meta_refines.take() {
                                     title_types.insert(target, text);
+                                } else if let Some(prop_name) = prop {
+                                    match prop_name.as_str() {
+                                        "dcterms:modified" => metadata.modified = Some(text),
+                                        "rendition:layout" => {
+                                            metadata.rendition_layout =
+                                                Some(text.to_ascii_lowercase())
+                                        }
+                                        _ => {}
+                                    }
                                 }
                             }
                             "creator" => metadata.creators.push(text),
@@ -263,6 +396,7 @@ pub fn parse_opf(opf_xml: &str) -> Result<ParsedOpf, EpubError> {
                         current_identifier_id = None;
                     } else if tag == "meta" {
                         current_meta_refines = None;
+                        current_meta_property = None;
                     }
                 }
             }
@@ -391,7 +525,12 @@ pub fn parse_opf(opf_xml: &str) -> Result<ParsedOpf, EpubError> {
         }
     }
 
-    Ok((metadata, manifest, spine))
+    Ok(OpfPackage {
+        metadata,
+        manifest,
+        spine,
+        guide,
+    })
 }
 
 #[cfg(test)]
@@ -467,5 +606,55 @@ mod tests {
             meta.description.as_deref(),
             Some("“Quoted” & &madeup; \u{00A0}text")
         );
+    }
+
+    #[test]
+    fn test_parse_opf_full_epub33_attributes_and_guide() {
+        let opf = r##"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" unique-identifier="uid" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>EPUB 3.3 Test</dc:title>
+    <dc:language>ja</dc:language>
+    <dc:identifier id="uid">urn:uuid:epub33</dc:identifier>
+    <meta property="dcterms:modified">2026-01-02T03:04:05Z</meta>
+    <meta property="rendition:layout">pre-paginated</meta>
+  </metadata>
+  <manifest>
+    <item id="bad" href="foo.dmg" media-type="application/octet-stream" fallback="ch1"/>
+    <item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml" media-overlay="mo1"/>
+    <item id="mo1" href="mo/ch1.smil" media-type="application/smil+xml"/>
+  </manifest>
+  <spine page-progression-direction="rtl">
+    <itemref idref="bad" linear="yes" properties="page-spread-left"/>
+    <itemref idref="ch1" linear="no"/>
+  </spine>
+  <guide>
+    <reference type="text" title="Start" href="text/ch1.xhtml#start"/>
+  </guide>
+</package>"##;
+
+        let pkg = parse_opf_full(opf).expect("parse_opf_full should succeed");
+        assert_eq!(
+            pkg.metadata.modified.as_deref(),
+            Some("2026-01-02T03:04:05Z")
+        );
+        assert_eq!(
+            pkg.metadata.rendition_layout.as_deref(),
+            Some("pre-paginated")
+        );
+        assert_eq!(
+            pkg.metadata.page_progression_direction.as_deref(),
+            Some("rtl")
+        );
+        assert_eq!(pkg.manifest["bad"].fallback.as_deref(), Some("ch1"));
+        assert_eq!(pkg.manifest["ch1"].media_overlay.as_deref(), Some("mo1"));
+        assert_eq!(pkg.spine.len(), 2);
+        assert!(pkg.spine[0].linear);
+        assert_eq!(pkg.spine[0].properties.as_deref(), Some("page-spread-left"));
+        assert!(!pkg.spine[1].linear);
+        assert_eq!(pkg.guide.len(), 1);
+        assert_eq!(pkg.guide[0].ref_type, "text");
+        assert_eq!(pkg.guide[0].title, "Start");
+        assert_eq!(pkg.guide[0].href, "text/ch1.xhtml#start");
     }
 }

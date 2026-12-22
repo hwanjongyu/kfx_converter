@@ -613,3 +613,62 @@ pub(super) fn is_non_body_nav(local_bytes: &[u8], e: &quick_xml::events::BytesSt
 
     is_non_body_type || ((is_hidden_attr || is_display_none) && !is_toc)
 }
+
+/// Returns `Some(label_from_attr)` when `e` carries `epub:type="pagebreak"`,
+/// `*:type="pagebreak"`, or `role="doc-pagebreak"` (whitespace-split, ASCII case-insensitive).
+/// The returned label is taken from `aria-label` or `title` when present, or empty string otherwise.
+pub(super) fn detect_pagebreak_marker(e: &quick_xml::events::BytesStart<'_>) -> Option<String> {
+    let mut is_pagebreak = false;
+    let mut aria_label: Option<String> = None;
+    let mut title: Option<String> = None;
+
+    for attr in e.attributes().flatten() {
+        let key_lc = attr.key.as_ref().to_ascii_lowercase();
+        let val = crate::epub::unescape_attr_value(&attr);
+        match key_lc.as_str() {
+            "epub:type" => {
+                if val
+                    .split_whitespace()
+                    .any(|t| t.eq_ignore_ascii_case("pagebreak"))
+                {
+                    is_pagebreak = true;
+                }
+            }
+            k if k.ends_with(":type") => {
+                if val
+                    .split_whitespace()
+                    .any(|t| t.eq_ignore_ascii_case("pagebreak"))
+                {
+                    is_pagebreak = true;
+                }
+            }
+            "role" => {
+                if val
+                    .split_whitespace()
+                    .any(|t| t.eq_ignore_ascii_case("doc-pagebreak"))
+                {
+                    is_pagebreak = true;
+                }
+            }
+            "aria-label" => {
+                let t = val.trim();
+                if !t.is_empty() {
+                    aria_label = Some(t.to_string());
+                }
+            }
+            "title" => {
+                let t = val.trim();
+                if !t.is_empty() {
+                    title = Some(t.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if is_pagebreak {
+        Some(aria_label.or(title).unwrap_or_default())
+    } else {
+        None
+    }
+}

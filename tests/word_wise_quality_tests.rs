@@ -391,6 +391,7 @@ fn test_word_wise_book_level_precision_and_pacing_guardrails() {
                     style: None,
                 },
             ],
+            linear: true,
         }],
         ..Default::default()
     };

@@ -70,6 +70,7 @@ fn test_packager_emits_styles_and_heading_formatting() {
                 style: Some("blockquote".to_string()),
             },
         ],
+        linear: true,
     });
 
     let mut packager = KfxPackager::new(&book, "EBOK");
@@ -131,6 +132,7 @@ fn test_packager_emits_css_font_size_alignment_and_inherited_italic() {
                 style: None,
             },
         ],
+        linear: true,
     });
 
     let mut packager = KfxPackager::new(&book, "EBOK");
@@ -296,6 +298,7 @@ fn test_packager_emits_comprehensive_formatting_styles() {
                 style: Some("p_first align_center".to_string()),
             },
         ],
+        linear: true,
     });
 
     let mut packager = KfxPackager::new(&book, "EBOK");
@@ -341,6 +344,7 @@ fn test_packager_emits_ruby_style_and_content() {
             ],
             style: None,
         }],
+        linear: true,
     });
 
     let mut packager = KfxPackager::new(&book, "EBOK");
@@ -468,6 +472,7 @@ fn test_packager_advanced_dropcap_and_indentation_fidelity() {
                 style: None,
             },
         ],
+        linear: true,
     });
 
     let mut packager = KfxPackager::new(&book, "EBOK");
@@ -543,6 +548,7 @@ fn test_packager_font_size_cascade_child_precedence() {
             }],
             style: Some("font_size_xl".to_string()),
         }],
+        linear: true,
     });
 
     let mut packager = KfxPackager::new(&book, "EBOK");
@@ -630,6 +636,7 @@ fn test_packager_emits_yj_jpg_rst_marker_content_feature() {
             height: None,
             href: None,
         }],
+        linear: true,
     });
 
     let mut packager = KfxPackager::new(&book, "EBOK");
@@ -680,6 +687,7 @@ fn test_packager_metadata_completeness_and_no_cover_omits_cover_landmark() {
             }],
             style: None,
         }],
+        linear: true,
     });
     book.toc.push(crate::ir::TocItem {
         title: "Chapter 1".to_string(),
@@ -906,6 +914,7 @@ fn test_packager_flattened_table_omits_yj_table_content_features() {
                 }]],
             },
         ],
+        linear: true,
     });
 
     let mut packager = KfxPackager::new(&book, "EBOK");
@@ -1098,6 +1107,7 @@ fn test_book_metadata_490_language_roundtrip_english_vs_non_english() {
                 }],
                 style: None,
             }],
+            linear: true,
         });
 
         let mut packager = KfxPackager::new(&book, "EBOK");
@@ -1170,6 +1180,7 @@ fn test_p_first_justify_and_blockquote_precedence_with_style_link() {
                 style: Some("blockquote font_style_normal".to_string()),
             },
         ],
+        linear: true,
     });
 
     assert_eq!(
@@ -1304,6 +1315,7 @@ fn test_document_data_max_id_matches_exact_highest_allocated_id() {
             }],
             style: None,
         }],
+        linear: true,
     });
 
     let mut packager = KfxPackager::new(&book, "EBOK");
@@ -1349,4 +1361,67 @@ fn test_document_data_max_id_matches_exact_highest_allocated_id() {
     };
     let expected_max_id = highest_entity_id.max(highest_sym_id) as i64;
     assert_eq!(emitted_max_id, expected_max_id);
+}
+
+#[test]
+fn test_document_data_emits_page_progression_and_binding_direction() {
+    for (ppd, expected_ppd, expected_binding) in [
+        (
+            "rtl",
+            KfxSymbol::Rtl as u32,
+            KfxSymbol::BindingDirectionRight as u32,
+        ),
+        (
+            "ltr",
+            KfxSymbol::Ltr as u32,
+            KfxSymbol::BindingDirectionLeft as u32,
+        ),
+    ] {
+        let mut book = BookIR::default();
+        book.metadata.title = format!("PPD {ppd}");
+        book.metadata.identifier = format!("urn:uuid:ppd-{ppd}");
+        book.metadata.page_progression_direction = Some(ppd.to_string());
+        book.sections.push(Section {
+            id: "sec1".to_string(),
+            title: "Ch1".to_string(),
+            blocks: vec![Block::Paragraph {
+                id: "p1".to_string(),
+                spans: vec![TextSpan {
+                    text: "Hello".to_string(),
+                    style: None,
+                    anchor_id: None,
+                    href: None,
+                    ruby: None,
+                }],
+                style: None,
+            }],
+            linear: true,
+        });
+
+        let mut packager = KfxPackager::new(&book, "EBOK");
+        let mut buf = Cursor::new(Vec::new());
+        packager.package(&mut buf).unwrap();
+        let syms = decode_local_symbols_from_kfx_bytes(&buf.into_inner());
+        crate::validator::KfxPreflightValidator::new(&packager.entities, Some(&syms))
+            .validate_container()
+            .unwrap();
+
+        let doc_ent = packager
+            .entities
+            .iter()
+            .find(|e| e.chunk_type == SYM_DOCUMENT_DATA)
+            .expect("document_data must exist");
+        let doc_vals = crate::ion::IonReader::new(&doc_ent.data)
+            .decode_all()
+            .unwrap();
+        let IonValue::Struct(fields) = &doc_vals[0] else {
+            panic!("document_data must be a struct");
+        };
+        assert!(fields.iter().any(|(k, v)| {
+            *k == KfxSymbol::PageProgressionDirection as u32 && *v == IonValue::Symbol(expected_ppd)
+        }));
+        assert!(fields.iter().any(|(k, v)| {
+            *k == KfxSymbol::BindingDirection as u32 && *v == IonValue::Symbol(expected_binding)
+        }));
+    }
 }

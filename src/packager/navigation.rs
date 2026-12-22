@@ -510,7 +510,10 @@ impl<'a> KfxPackager<'a> {
     ) {
         let has_cover_resource = self.has_cover_resource();
         if section_data.is_empty()
-            || (self.toc.is_empty() && self.page_list.is_empty() && !has_cover_resource)
+            || (self.toc.is_empty()
+                && self.page_list.is_empty()
+                && self.book.landmarks.is_empty()
+                && !has_cover_resource)
         {
             return;
         }
@@ -574,61 +577,132 @@ impl<'a> KfxPackager<'a> {
             }
         }
 
-        // 2. Landmarks container ($236) - Emit cover_page ($233) ONLY when a cover resource exists,
-        // and index ($403) landmark if a dedicated index section is present.
-        let mut landmark_entries = Vec::new();
-        if has_cover_resource && let Some(first_sec) = section_data.first() {
-            let target_pos = first_sec
-                .block_info
-                .first()
-                .map(|&(eid, _)| eid)
-                .unwrap_or(first_sec.sec_eid);
+        // 2. Landmarks container ($236) - Emit real BookIR.landmarks mapped to verified Yellowjacket
+        // landmark symbols (deduplicated by landmark symbol ID), falling back to synthetic
+        // cover_page ($233) / index ($403) when no real landmarks resolve.
+        fn map_landmark_symbol(raw_type: &str) -> Option<u32> {
+            let sym = match raw_type.trim().to_ascii_lowercase().as_str() {
+                "cover" | "cover-page" | "coverpage" => KfxSymbol::CoverPage,
+                "toc" | "table-of-contents" => KfxSymbol::Toc,
+                "srl" | "start" | "text" => KfxSymbol::Srl,
+                "titlepage" | "title-page" => KfxSymbol::Titlepage,
+                "acknowledgements" | "acknowledgments" => KfxSymbol::Acknowledgements,
+                "preface" | "foreword" => KfxSymbol::Preface,
+                "loi" | "list-of-illustrations" => KfxSymbol::Loi,
+                "lot" | "list-of-tables" => KfxSymbol::Lot,
+                "bibliography" => KfxSymbol::Bibliography,
+                "index" => KfxSymbol::Index,
+                "glossary" => KfxSymbol::Glossary,
+                "frontmatter" => KfxSymbol::Frontmatter,
+                "bodymatter" => KfxSymbol::Bodymatter,
+                "backmatter" => KfxSymbol::Backmatter,
+                "erl" | "end" => KfxSymbol::Erl,
+                _ => return None,
+            };
+            Some(sym as u32)
+        }
 
+        let mut landmark_entries = Vec::new();
+        let mut seen_landmark_syms = std::collections::HashSet::new();
+        for lm in &self.book.landmarks {
+            let Some(lm_sym) = map_landmark_symbol(&lm.landmark_type) else {
+                continue;
+            };
+            if !seen_landmark_syms.insert(lm_sym) {
+                continue;
+            }
+            let Some((target_eid, _target_pid, target_off)) = self.resolve_nav_target(
+                section_data,
+                &lm.target_section_id,
+                lm.target_anchor.as_deref(),
+            ) else {
+                seen_landmark_syms.remove(&lm_sym);
+                continue;
+            };
+            let label = if lm.title.trim().is_empty() {
+                lm.landmark_type.clone()
+            } else {
+                lm.title.trim().to_string()
+            };
             landmark_entries.push(IonValue::Annotated(
                 vec![sym_nav_unit],
                 Box::new(IonValue::Struct(vec![
-                    (sym_landmark_type, IonValue::Symbol(sym_cover_page)),
+                    (sym_landmark_type, IonValue::Symbol(lm_sym)),
                     (
                         sym_representation,
-                        IonValue::Struct(vec![(sym_label, IonValue::String("Cover".to_string()))]),
+                        IonValue::Struct(vec![(sym_label, IonValue::String(label))]),
                     ),
                     (
                         sym_target_position,
                         IonValue::Struct(vec![
-                            (sym_id, IonValue::Int(target_pos as i64)),
-                            (sym_offset, IonValue::Int(0)),
+                            (sym_id, IonValue::Int(target_eid as i64)),
+                            (sym_offset, IonValue::Int(target_off as i64)),
                         ]),
                     ),
                 ])),
             ));
         }
 
-        if let Some(index_sec) = section_data.iter().find(|s| {
-            s.raw_id.eq_ignore_ascii_case("index")
-                || s.raw_id.to_ascii_lowercase().ends_with("/index")
-        }) {
-            let target_pos = index_sec
-                .block_info
-                .first()
-                .map(|&(eid, _)| eid)
-                .unwrap_or(index_sec.sec_eid);
-            landmark_entries.push(IonValue::Annotated(
-                vec![sym_nav_unit],
-                Box::new(IonValue::Struct(vec![
-                    (sym_landmark_type, IonValue::Symbol(sym_index)),
-                    (
-                        sym_representation,
-                        IonValue::Struct(vec![(sym_label, IonValue::String("Index".to_string()))]),
-                    ),
-                    (
-                        sym_target_position,
-                        IonValue::Struct(vec![
-                            (sym_id, IonValue::Int(target_pos as i64)),
-                            (sym_offset, IonValue::Int(0)),
-                        ]),
-                    ),
-                ])),
-            ));
+        if landmark_entries.is_empty() {
+            if has_cover_resource && let Some(first_sec) = section_data.first() {
+                let target_pos = first_sec
+                    .block_info
+                    .first()
+                    .map(|&(eid, _)| eid)
+                    .unwrap_or(first_sec.sec_eid);
+
+                landmark_entries.push(IonValue::Annotated(
+                    vec![sym_nav_unit],
+                    Box::new(IonValue::Struct(vec![
+                        (sym_landmark_type, IonValue::Symbol(sym_cover_page)),
+                        (
+                            sym_representation,
+                            IonValue::Struct(vec![(
+                                sym_label,
+                                IonValue::String("Cover".to_string()),
+                            )]),
+                        ),
+                        (
+                            sym_target_position,
+                            IonValue::Struct(vec![
+                                (sym_id, IonValue::Int(target_pos as i64)),
+                                (sym_offset, IonValue::Int(0)),
+                            ]),
+                        ),
+                    ])),
+                ));
+            }
+
+            if let Some(index_sec) = section_data.iter().find(|s| {
+                s.raw_id.eq_ignore_ascii_case("index")
+                    || s.raw_id.to_ascii_lowercase().ends_with("/index")
+            }) {
+                let target_pos = index_sec
+                    .block_info
+                    .first()
+                    .map(|&(eid, _)| eid)
+                    .unwrap_or(index_sec.sec_eid);
+                landmark_entries.push(IonValue::Annotated(
+                    vec![sym_nav_unit],
+                    Box::new(IonValue::Struct(vec![
+                        (sym_landmark_type, IonValue::Symbol(sym_index)),
+                        (
+                            sym_representation,
+                            IonValue::Struct(vec![(
+                                sym_label,
+                                IonValue::String("Index".to_string()),
+                            )]),
+                        ),
+                        (
+                            sym_target_position,
+                            IonValue::Struct(vec![
+                                (sym_id, IonValue::Int(target_pos as i64)),
+                                (sym_offset, IonValue::Int(0)),
+                            ]),
+                        ),
+                    ])),
+                ));
+            }
         }
 
         if !landmark_entries.is_empty() {

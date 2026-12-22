@@ -247,9 +247,13 @@ pub(crate) fn parse_xhtml_with_css_context_and_cache(
     )
 }
 
-/// Parses XHTML with book CSS, optional chapter link context, an optional shared
-/// `ElementStyleCache`, and an optional warning collector for non-fatal XML syntax issues.
-pub(crate) fn parse_xhtml_with_css_context_cache_and_warnings(
+pub(crate) type XhtmlBlocksAndPagebreaks =
+    (Vec<Block>, HashMap<String, String>, Vec<(String, String)>);
+
+/// Parses XHTML returning blocks, footnotes, and detected `epub:type="pagebreak"` /
+/// `role="doc-pagebreak"` markers as `(label, anchor_id)` pairs.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn parse_xhtml_with_css_context_cache_warnings_and_pagebreaks(
     xhtml: &str,
     href_to_id: &HashMap<String, String>,
     href_lc_to_id: Option<&HashMap<String, String>>,
@@ -257,8 +261,8 @@ pub(crate) fn parse_xhtml_with_css_context_cache_and_warnings(
     link_ctx: Option<&XhtmlLinkContext<'_>>,
     shared_cache: Option<&crate::css::ElementStyleCache>,
     warnings: Option<&mut Vec<String>>,
-) -> (Vec<Block>, HashMap<String, String>) {
-    parse_xhtml_core(
+) -> XhtmlBlocksAndPagebreaks {
+    parse_xhtml_core_with_pagebreaks(
         xhtml,
         href_to_id,
         href_lc_to_id,
@@ -278,6 +282,28 @@ fn parse_xhtml_core(
     shared_cache: Option<&crate::css::ElementStyleCache>,
     warnings: Option<&mut Vec<String>>,
 ) -> (Vec<Block>, HashMap<String, String>) {
+    let (blocks, footnotes, _) = parse_xhtml_core_with_pagebreaks(
+        xhtml,
+        href_to_id,
+        href_lc_to_id,
+        book_css,
+        link_ctx,
+        shared_cache,
+        warnings,
+    );
+    (blocks, footnotes)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_xhtml_core_with_pagebreaks(
+    xhtml: &str,
+    href_to_id: &HashMap<String, String>,
+    href_lc_to_id: Option<&HashMap<String, String>>,
+    book_css: &CssStylesheet,
+    link_ctx: Option<&XhtmlLinkContext<'_>>,
+    shared_cache: Option<&crate::css::ElementStyleCache>,
+    warnings: Option<&mut Vec<String>>,
+) -> XhtmlBlocksAndPagebreaks {
     let inline_css = crate::css::extract_inline_style_blocks(xhtml);
     let inline_sheet = if inline_css.trim().is_empty() {
         None
@@ -308,5 +334,5 @@ fn parse_xhtml_core(
         link_ctx,
         warnings,
     )
-    .parse(xhtml)
+    .parse_with_pagebreaks(xhtml)
 }

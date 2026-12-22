@@ -99,6 +99,7 @@ fn test_multi_image_symbol_resolution_and_no_cover_swapping() {
                 href: None,
             },
         ],
+        linear: true,
     });
 
     book.sections.push(Section {
@@ -125,6 +126,7 @@ fn test_multi_image_symbol_resolution_and_no_cover_swapping() {
                 href: None,
             },
         ],
+        linear: true,
     });
 
     let mut packager = KfxPackager::new(&book, "EBOK");
@@ -260,6 +262,7 @@ fn test_image_rendering_storyline_and_resource_dimensions() {
                 href: None,
             },
         ],
+        linear: true,
     });
 
     book.resources.insert(
@@ -398,6 +401,7 @@ fn test_cover_image_metadata_and_template_resolution() {
             height: None,
             href: None,
         }],
+        linear: true,
     });
 
     let mut packager = KfxPackager::new(&book, "EBOK");
@@ -559,6 +563,7 @@ fn test_packager_oversized_image_fallback_and_magic_sniffing() {
                 href: None,
             },
         ],
+        linear: true,
     });
 
     let mut packager = KfxPackager::new(&book, "EBOK");
@@ -623,6 +628,7 @@ fn test_packager_missing_image_fallback_and_duplicate_section_dedup() {
             height: None,
             href: None,
         }],
+        linear: true,
     });
     book.sections.push(Section {
         id: "dup".to_string(),
@@ -638,6 +644,7 @@ fn test_packager_missing_image_fallback_and_duplicate_section_dedup() {
             }],
             style: None,
         }],
+        linear: true,
     });
 
     let mut packager = KfxPackager::new(&book, "EBOK");
@@ -757,6 +764,7 @@ fn test_packager_p1_5_empty_corrupt_gif_svg_and_font_resources() {
                 href: None,
             },
         ],
+        linear: true,
     });
 
     let mut packager = KfxPackager::new(&book, "EBOK");
@@ -883,6 +891,7 @@ fn test_packager_p1_6_colliding_resource_ids_remapped_cleanly() {
         id: "section_1".to_string(),
         title: "Chapter 1".to_string(),
         blocks,
+        linear: true,
     });
     book.toc.push(crate::ir::TocItem {
         title: "Chapter 1".to_string(),
@@ -1021,6 +1030,7 @@ fn test_packager_long_image_alt_never_emits_duplicate_550_entries() {
                 style: None,
             },
         ],
+        linear: true,
     });
 
     let mut packager = KfxPackager::new(&book, "EBOK");
@@ -1152,6 +1162,7 @@ fn assert_single_raster_packaged_outcome(
             height: None,
             href: None,
         }],
+        linear: true,
     });
 
     let mut packager = KfxPackager::new(&book, "EBOK");

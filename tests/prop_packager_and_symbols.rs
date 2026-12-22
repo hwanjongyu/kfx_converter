@@ -39,6 +39,7 @@ fn build_minimal_book(body_text: &str) -> BookIR {
             }],
             style: None,
         }],
+        linear: true,
     });
     book
 }

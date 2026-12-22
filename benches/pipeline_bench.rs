@@ -531,6 +531,7 @@ fn build_word_wise_book() -> BookIR {
             id: format!("sec-{s}"),
             title: format!("Chapter {}", s + 1),
             blocks,
+            linear: true,
         });
     }
 

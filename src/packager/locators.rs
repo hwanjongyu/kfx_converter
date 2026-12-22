@@ -384,6 +384,7 @@ mod tests {
                     href: None,
                 },
             ],
+            linear: true,
         });
         let mut symbols = LocalSymbols::new();
         let sec_sym_id = symbols.intern("section_1");

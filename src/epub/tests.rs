@@ -2714,3 +2714,152 @@ fn test_epub_reader_counted_archive_rejects_spoofed_compressed_size_bomb() {
         err
     );
 }
+
+#[test]
+fn test_m1_cyclic_fallback_bitmap_spine_pagebreak_and_foreign_high_ratio() {
+    use std::io::Cursor;
+    use zip::CompressionMethod;
+    use zip::write::{SimpleFileOptions, ZipWriter};
+
+    // 1. Minimal 1x1 PNG bytes
+    let png_1x1: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    let mut buf = Cursor::new(Vec::new());
+    {
+        let mut zip = ZipWriter::new(&mut buf);
+        let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+        zip.start_file("META-INF/container.xml", stored).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="EPUB/package.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#,
+        )
+        .unwrap();
+
+        zip.start_file("EPUB/package.opf", stored).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>M1 Test</dc:title>
+    <dc:language>en</dc:language>
+    <dc:identifier id="uid">urn:uuid:m1-test</dc:identifier>
+    <meta property="rendition:layout">pre-paginated</meta>
+  </metadata>
+  <manifest>
+    <item id="cyc_a" href="a.bin" media-type="application/octet-stream" fallback="cyc_b"/>
+    <item id="cyc_b" href="b.bin" media-type="application/octet-stream" fallback="cyc_a"/>
+    <item id="dmg" href="foo.dmg" media-type="application/octet-stream"/>
+    <item id="bmp" href="page1.png" media-type="image/png"/>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+  </manifest>
+  <spine page-progression-direction="rtl">
+    <itemref idref="cyc_a"/>
+    <itemref idref="dmg"/>
+    <itemref idref="bmp"/>
+    <itemref idref="ch1" linear="no"/>
+  </spine>
+</package>"#,
+        )
+        .unwrap();
+
+        // High-ratio unreferenced foreign binary blob (>100:1) must NOT fail ingestion!
+        zip.start_file("EPUB/foo.dmg", deflated).unwrap();
+        zip.write_all(&vec![0u8; 256 * 1024]).unwrap();
+
+        zip.start_file("EPUB/page1.png", stored).unwrap();
+        zip.write_all(png_1x1).unwrap();
+
+        zip.start_file("EPUB/ch1.xhtml", stored).unwrap();
+        zip.write_all(
+            br#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<body>
+  <nav epub:type="landmarks"><ol><li><a epub:type="bodymatter" href="ch1.xhtml">Secret Landmark Text</a></li></ol></nav>
+  <p><span id="p_hidden" epub:type="pagebreak" hidden="" aria-label="42"/><span id="p_role" role="doc-pagebreak" title="43"></span>Hello M1.</p>
+</body>
+</html>"#,
+        )
+        .unwrap();
+
+        zip.start_file("EPUB/nav.xhtml", stored).unwrap();
+        zip.write_all(
+            br#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<body>
+  <nav epub:type="toc"><ol><li><a href="ch1.xhtml">Ch1</a></li></ol></nav>
+  <nav epub:type="landmarks"><ol><li><a epub:type="bodymatter" href="ch1.xhtml">Start</a></li></ol></nav>
+</body>
+</html>"#,
+        )
+        .unwrap();
+
+        zip.finish().unwrap();
+    }
+
+    let outcome = EpubReader::read_from_bytes_with_warnings(&buf.into_inner())
+        .expect("M1 EPUB with cyclic fallback, foreign high-ratio dmg, bitmap spine, and pagebreaks must succeed");
+    let warnings = outcome.warnings;
+    assert!(
+        warnings.iter().any(|w| w.contains("FALLBACK_CYCLE")),
+        "expected FALLBACK_CYCLE warning, got {warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|w| w.contains("FOREIGN_SPINE_SKIPPED")),
+        "expected FOREIGN_SPINE_SKIPPED warning, got {warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|w| w.contains("FXL_NOT_SUPPORTED")),
+        "expected FXL_NOT_SUPPORTED warning, got {warnings:?}"
+    );
+
+    // Bitmap spine section emitted as Block::Image (never decoded as text!)
+    assert_eq!(outcome.book.sections.len(), 2);
+    assert!(matches!(
+        &outcome.book.sections[0].blocks[..],
+        [Block::Image { resource_id, .. }] if resource_id == "bmp"
+    ));
+    assert!(outcome.book.sections[0].linear);
+    assert!(!outcome.book.sections[1].linear);
+
+    // 0f5617c guardrail: landmarks nav MUST NOT leak into chapter body!
+    let ch1_text: String = outcome.book.sections[1]
+        .blocks
+        .iter()
+        .map(Block::plain_text)
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        !ch1_text.contains("Secret Landmark Text"),
+        "landmarks nav leaked into body: {ch1_text:?}"
+    );
+    assert!(ch1_text.contains("Hello M1."));
+
+    // Inline pagebreak markers populated page_list when nav.xhtml has no page-list
+    assert_eq!(outcome.book.page_list.len(), 2);
+    assert_eq!(outcome.book.page_list[0].page_number, "42");
+    assert_eq!(
+        outcome.book.page_list[0].target_anchor.as_deref(),
+        Some("p_hidden")
+    );
+    assert_eq!(outcome.book.page_list[1].page_number, "43");
+    assert_eq!(
+        outcome.book.page_list[1].target_anchor.as_deref(),
+        Some("p_role")
+    );
+
+    // Real landmarks extracted from nav.xhtml
+    assert_eq!(outcome.book.landmarks.len(), 1);
+    assert_eq!(outcome.book.landmarks[0].landmark_type, "bodymatter");
+    assert_eq!(outcome.book.landmarks[0].title, "Start");
+}

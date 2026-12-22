@@ -516,6 +516,15 @@ pub(crate) fn find_opf_path_with_budget_counted<R: Read + std::io::Seek>(
     budget: &mut DecompressionBudget,
     stream_counter: Option<&AtomicU64>,
 ) -> Result<String, EpubError> {
+    find_opf_path_with_budget_counted_and_warnings(archive, budget, stream_counter, None)
+}
+
+pub(crate) fn find_opf_path_with_budget_counted_and_warnings<R: Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
+    budget: &mut DecompressionBudget,
+    stream_counter: Option<&AtomicU64>,
+    warnings: Option<&mut Vec<String>>,
+) -> Result<String, EpubError> {
     let mut entry = open_zip_entry(archive, "META-INF/container.xml")
         .map_err(|_| EpubError::Invalid("META-INF/container.xml not found".to_string()))?;
 
@@ -524,16 +533,43 @@ pub(crate) fn find_opf_path_with_budget_counted<R: Read + std::io::Seek>(
 
     let mut xml_reader = XmlReader::from_str(&content);
     let mut buf = Vec::new();
+    let mut first_rootfile: Option<String> = None;
+    let mut preferred_rootfile: Option<String> = None;
+    let mut rootfile_count = 0usize;
 
     loop {
         match xml_reader.read_event_into(&mut buf) {
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                 let name = e.local_name();
                 if name.as_ref() == "rootfile" {
+                    let mut full_path: Option<String> = None;
+                    let mut media_type: Option<String> = None;
                     for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == "full-path" {
-                            let path = crate::epub::unescape_attr_value(&attr);
-                            return Ok(path);
+                        match attr.key.as_ref() {
+                            "full-path" => {
+                                let p = crate::epub::unescape_attr_value(&attr);
+                                if !p.trim().is_empty() {
+                                    full_path = Some(p);
+                                }
+                            }
+                            "media-type" => {
+                                media_type = Some(crate::epub::unescape_attr_value(&attr));
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(path) = full_path {
+                        rootfile_count += 1;
+                        if first_rootfile.is_none() {
+                            first_rootfile = Some(path.clone());
+                        }
+                        if preferred_rootfile.is_none()
+                            && media_type.as_deref().is_some_and(|m| {
+                                m.trim()
+                                    .eq_ignore_ascii_case("application/oebps-package+xml")
+                            })
+                        {
+                            preferred_rootfile = Some(path);
                         }
                     }
                 }
@@ -545,9 +581,21 @@ pub(crate) fn find_opf_path_with_budget_counted<R: Read + std::io::Seek>(
         buf.clear();
     }
 
-    Err(EpubError::Invalid(
-        "No rootfile element found in container.xml".to_string(),
-    ))
+    let selected = preferred_rootfile.or(first_rootfile).ok_or_else(|| {
+        EpubError::Invalid("No rootfile element found in container.xml".to_string())
+    })?;
+
+    if rootfile_count > 1 {
+        let msg = format!(
+            "MULTI_RENDITION: container.xml declares {} rootfile entries; using '{}'",
+            rootfile_count, selected
+        );
+        if let Some(w) = warnings {
+            w.push(msg);
+        }
+    }
+
+    Ok(selected)
 }
 
 /// Locates the package OPF file by parsing `META-INF/container.xml`.
@@ -969,5 +1017,40 @@ mod prop_tests {
             prop_assert_eq!(counter.load(Ordering::Relaxed), data.len() as u64);
             prop_assert_eq!(total, data.len() as u64);
         }
+    }
+
+    #[test]
+    fn test_find_opf_path_multi_rendition_prefers_epub_package_and_warns() {
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut buf);
+            let opts = SimpleFileOptions::default();
+            zip.start_file("META-INF/container.xml", opts).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/alt.xml" media-type="application/xml"/>
+    <rootfile full-path="OEBPS/primary.opf" media-type="application/oebps-package+xml"/>
+    <rootfile full-path="OEBPS/secondary.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#,
+            )
+            .unwrap();
+            zip.finish().unwrap();
+        }
+        let mut archive = ZipArchive::new(Cursor::new(buf.into_inner())).unwrap();
+        let mut budget = DecompressionBudget::new(MAX_EPUB_UNCOMPRESSED_TOTAL);
+        let mut warnings = Vec::new();
+        let selected = find_opf_path_with_budget_counted_and_warnings(
+            &mut archive,
+            &mut budget,
+            None,
+            Some(&mut warnings),
+        )
+        .unwrap();
+        assert_eq!(selected, "OEBPS/primary.opf");
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("MULTI_RENDITION"));
     }
 }

@@ -285,6 +285,7 @@ mod tests {
                         }],
                         style: None,
                     }],
+                    linear: true,
                 }],
                 ..Default::default()
             };
@@ -354,6 +355,7 @@ mod tests {
                     }],
                     style: None,
                 }],
+                linear: true,
             }],
             ..Default::default()
         };
@@ -405,6 +407,7 @@ mod tests {
                     }],
                     style: None,
                 }],
+                linear: true,
             }],
             ..Default::default()
         };

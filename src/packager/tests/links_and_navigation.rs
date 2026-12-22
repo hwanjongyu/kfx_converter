@@ -22,6 +22,7 @@ fn test_packager_emits_navigation_and_toc() {
             }],
             style: None,
         }],
+        linear: true,
     });
     book.sections.push(Section {
         id: "chap2".to_string(),
@@ -37,6 +38,7 @@ fn test_packager_emits_navigation_and_toc() {
             }],
             style: None,
         }],
+        linear: true,
     });
 
     book.toc = vec![
@@ -112,6 +114,7 @@ fn test_packager_emits_page_list_navigation() {
             }],
             style: None,
         }],
+        linear: true,
     });
     book.page_list.push(crate::ir::PageEntry {
         page_number: "1".to_string(),
@@ -170,6 +173,7 @@ fn test_packager_navigation_resolves_fragmented_sections() {
         id: "chapter_one".to_string(),
         title: "Chapter One".to_string(),
         blocks,
+        linear: true,
     });
 
     book.toc.push(crate::ir::TocItem {
@@ -245,6 +249,7 @@ fn test_packager_emits_yj_note_popup_footnotes() {
             ],
             style: None,
         }],
+        linear: true,
     });
 
     let mut packager = KfxPackager::new(&book, "EBOK");
@@ -328,6 +333,7 @@ fn test_packager_nested_toc_anchors_and_continuous_350_pid_calibration() {
                 style: None,
             },
         ],
+        linear: true,
     });
 
     // Section 2: target anchor at offset 12 inside paragraph
@@ -368,6 +374,7 @@ fn test_packager_nested_toc_anchors_and_continuous_350_pid_calibration() {
                 style: None,
             },
         ],
+        linear: true,
     });
 
     book.toc = vec![crate::ir::TocItem {
@@ -566,6 +573,7 @@ fn test_packager_index_and_cover_landmarks_and_non_vacuous_image_pid_zero_offset
                 href: None,
             },
         ],
+        linear: true,
     });
     book.sections.push(Section {
         id: "OEBPS/Text/index".to_string(),
@@ -581,6 +589,7 @@ fn test_packager_index_and_cover_landmarks_and_non_vacuous_image_pid_zero_offset
             }],
             style: None,
         }],
+        linear: true,
     });
 
     let mut packager = KfxPackager::new(&book, "EBOK");
@@ -623,6 +632,7 @@ fn test_packager_index_and_cover_landmarks_and_non_vacuous_image_pid_zero_offset
             height: None,
             href: None,
         }],
+        linear: true,
     });
     let mut missing_pkg = KfxPackager::new(&missing_only, "EBOK");
     let mut missing_buf = Cursor::new(Vec::new());
@@ -774,6 +784,7 @@ fn test_packager_links_coalescing_dedup_optional_deps_and_broken_graceful() {
             ],
             style: None,
         }],
+        linear: true,
     });
 
     book.sections.push(Section {
@@ -806,6 +817,7 @@ fn test_packager_links_coalescing_dedup_optional_deps_and_broken_graceful() {
             ],
             style: None,
         }],
+        linear: true,
     });
 
     let mut packager = KfxPackager::new(&book, "EBOK");
@@ -941,6 +953,7 @@ fn test_packager_links_coalescing_dedup_optional_deps_and_broken_graceful() {
             }],
             style: None,
         }],
+        linear: true,
     });
     let mut zero_pkg = KfxPackager::new(&zero_book, "EBOK");
     let mut zero_buf = Cursor::new(Vec::new());
@@ -1021,6 +1034,7 @@ fn test_packager_list_links_nonzero_offsets_and_word_wise_pid_parity() {
         id: "sec_list".to_string(),
         title: "Lists".to_string(),
         blocks: vec![list_block],
+        linear: true,
     });
 
     let mut packager = KfxPackager::new(&book, "EBOK");
@@ -1136,6 +1150,7 @@ fn test_packager_emits_epub_footnotes_yj_note_and_orphan_fallback_without_pid_sh
             ],
             style: None,
         }],
+        linear: true,
     });
     let mut packager = KfxPackager::new(&orphan_book, "EBOK");
     let mut buf = Cursor::new(Vec::new());
@@ -1351,6 +1366,7 @@ fn test_packager_fragmented_links_cover_nonfallback_internal_dedup_and_payloads(
                 style: Some("page_break_before".to_string()),
             },
         ],
+        linear: true,
     });
 
     book.sections.push(Section {
@@ -1367,6 +1383,7 @@ fn test_packager_fragmented_links_cover_nonfallback_internal_dedup_and_payloads(
             }],
             style: None,
         }],
+        linear: true,
     });
 
     book.normalize();
@@ -1569,6 +1586,7 @@ fn test_packager_fragmented_links_cover_nonfallback_internal_dedup_and_payloads(
             }],
             style: None,
         }],
+        linear: true,
     });
     let mut zero_pkg = KfxPackager::new(&zero_book, "EBOK");
     let mut zero_buf = Cursor::new(Vec::new());
@@ -1696,6 +1714,7 @@ fn test_packager_list_multiblock_word_wise_pid_parity_and_anchor_payloads() {
                 style: None,
             },
         ],
+        linear: true,
     });
 
     let mut packager = KfxPackager::new(&book, "EBOK");
@@ -1882,6 +1901,7 @@ fn test_packager_footnote_targets_backlinks_and_unshifted_real_pids() {
                 style: None,
             },
         ],
+        linear: true,
     });
     let mut packager = KfxPackager::new(&orphan_book, "EBOK");
     let mut buf = Cursor::new(Vec::new());
@@ -2080,6 +2100,7 @@ fn test_packager_p1_7_non_bmp_utf16_offsets_in_style_events_and_anchors() {
             ],
             style: None,
         }],
+        linear: true,
     });
 
     let mut packager = KfxPackager::new(&book, "EBOK");
@@ -2186,6 +2207,7 @@ fn test_packager_p1_10_style_events_sorted_and_no_cross_chapter_bare_footnote_le
             ],
             style: None,
         }],
+        linear: true,
     });
     book.sections.push(Section {
         id: "ch2".to_string(),
@@ -2201,6 +2223,7 @@ fn test_packager_p1_10_style_events_sorted_and_no_cross_chapter_bare_footnote_le
             }],
             style: None,
         }],
+        linear: true,
     });
     // Bare "fn1" footnote belongs to ch1 (NOT ch2#fn1!)
     book.footnotes
@@ -2316,6 +2339,7 @@ fn test_packager_p1_11_list_nested_image_renders_271_and_matches_254() {
                 }],
             ],
         }],
+        linear: true,
     });
 
     let mut packager = KfxPackager::new(&book, "EBOK");
@@ -2591,6 +2615,7 @@ fn test_stage3a_table_links_spans_utf16_anchors_yj_note_and_word_wise_parity() {
             list_with_img,
             p_after,
         ],
+        linear: true,
     });
 
     book.sections.push(Section {
@@ -2627,6 +2652,7 @@ fn test_stage3a_table_links_spans_utf16_anchors_yj_note_and_word_wise_parity() {
                 ],
             ],
         }],
+        linear: true,
     });
 
     let mut packager = KfxPackager::new(&book, "EBOK");
@@ -2884,6 +2910,7 @@ fn test_stage3a_synthetic_table_empty_cell_spans_packages_identically() {
                 }]],
             },
         ],
+        linear: true,
     });
 
     let mut packager = KfxPackager::new(&book, "EBOK");
@@ -2987,6 +3014,7 @@ fn test_stage3b_image_links_resolved_list_fallback_orphan_footnote_and_broken() 
             height: Some(16),
             href: Some("sec3#target_p".to_string()),
         }],
+        linear: true,
     });
 
     // sec2: missing-resource fallback with non-BMP emoji + list-nested image + broken/blocked image links + WordWise paragraph
@@ -3042,6 +3070,7 @@ fn test_stage3b_image_links_resolved_list_fallback_orphan_footnote_and_broken() 
                 style: None,
             },
         ],
+        linear: true,
     });
 
     // sec3: target section
@@ -3057,6 +3086,7 @@ fn test_stage3b_image_links_resolved_list_fallback_orphan_footnote_and_broken() 
             }],
             style: None,
         }],
+        linear: true,
     });
 
     let mut packager = KfxPackager::new(&book, "EBOK");
@@ -3356,6 +3386,7 @@ fn test_stage3c_link_state_styles_dynamic_sid_891_coalescing_dedup_and_broken_su
         id: "sec1".to_string(),
         title: "Chapter 1".to_string(),
         blocks,
+        linear: true,
     });
 
     let mut packager = KfxPackager::new(&book, "EBOK");
@@ -3591,6 +3622,7 @@ fn test_stage3c_zero_link_and_no_pseudo_css_stability() {
         id: "z1".to_string(),
         title: "Ch 1".to_string(),
         blocks: blocks_zero,
+        linear: true,
     });
     let mut zero_pkg = KfxPackager::new(&zero_book, "EBOK");
     let mut zero_buf = Cursor::new(Vec::new());
@@ -3622,6 +3654,7 @@ fn test_stage3c_zero_link_and_no_pseudo_css_stability() {
         id: "p1".to_string(),
         title: "Ch 1".to_string(),
         blocks: blocks_plain,
+        linear: true,
     });
     let mut plain_pkg = KfxPackager::new(&plain_book, "EBOK");
     let mut plain_buf = Cursor::new(Vec::new());
@@ -3722,11 +3755,13 @@ fn test_synthetic_block_id_never_hijacks_author_p_1_anchor() {
         id: "sec1".to_string(),
         title: "Ch 1".to_string(),
         blocks: ch1_blocks,
+        linear: true,
     });
     book.sections.push(Section {
         id: "sec2".to_string(),
         title: "Ch 2".to_string(),
         blocks: ch2_blocks,
+        linear: true,
     });
 
     let mut packager = KfxPackager::new(&book, "EBOK");
@@ -3797,6 +3832,7 @@ fn test_orphan_self_section_endnote_and_normalized_sibling_part_resolution() {
             ],
             style: None,
         }],
+        linear: true,
     });
     book.sections.push(Section {
         id: "OEBPS/ch1.xhtml_p2".to_string(),
@@ -3812,6 +3848,7 @@ fn test_orphan_self_section_endnote_and_normalized_sibling_part_resolution() {
             }],
             style: None,
         }],
+        linear: true,
     });
 
     let mut packager = KfxPackager::new(&book, "EBOK");
@@ -3856,5 +3893,114 @@ fn test_orphan_self_section_endnote_and_normalized_sibling_part_resolution() {
     assert!(
         has_sib_anchor,
         "./ch1.xhtml_p1#sib_target must resolve to sibling part OEBPS/ch1.xhtml_p2"
+    );
+}
+
+#[test]
+fn test_packager_emits_real_landmarks_deduplicated_and_validates() {
+    let mut book = BookIR::default();
+    book.metadata.title = "Landmarks Book".to_string();
+    book.metadata.identifier = "urn:uuid:landmarks-test".to_string();
+    book.sections.push(Section {
+        id: "section_1".to_string(),
+        title: "Body".to_string(),
+        blocks: vec![Block::Paragraph {
+            id: "start".to_string(),
+            spans: vec![TextSpan {
+                text: "Beginning of book.".to_string(),
+                style: None,
+                anchor_id: None,
+                href: None,
+                ruby: None,
+            }],
+            style: None,
+        }],
+        linear: true,
+    });
+    book.landmarks = vec![
+        crate::ir::LandmarkItem {
+            landmark_type: "bodymatter".to_string(),
+            title: "Start Reading".to_string(),
+            target_section_id: "section_1".to_string(),
+            target_anchor: Some("start".to_string()),
+        },
+        crate::ir::LandmarkItem {
+            landmark_type: "bodymatter".to_string(),
+            title: "Duplicate Start".to_string(),
+            target_section_id: "section_1".to_string(),
+            target_anchor: None,
+        },
+        crate::ir::LandmarkItem {
+            landmark_type: "toc".to_string(),
+            title: "Contents".to_string(),
+            target_section_id: "section_1".to_string(),
+            target_anchor: None,
+        },
+    ];
+
+    let mut packager = KfxPackager::new(&book, "EBOK");
+    let mut out = Cursor::new(Vec::new());
+    packager.package(&mut out).unwrap();
+    let syms = decode_local_symbols_from_kfx_bytes(&out.into_inner());
+    crate::validator::KfxPreflightValidator::new(&packager.entities, Some(&syms))
+        .validate_container()
+        .unwrap();
+
+    let sym_nav_container = KfxSymbol::NavContainer as u32;
+    let sym_nav_type = KfxSymbol::NavType as u32;
+    let sym_landmarks = KfxSymbol::Landmarks as u32;
+    let sym_entries = KfxSymbol::Entries as u32;
+    let sym_landmark_type = KfxSymbol::LandmarkType as u32;
+
+    let landmarks_ent = packager
+        .entities
+        .iter()
+        .filter(|e| e.chunk_type == sym_nav_container)
+        .find_map(|e| {
+            let vals = crate::ion::IonReader::new(&e.data).decode_all().unwrap();
+            let IonValue::Struct(fields) = &vals[0] else {
+                return None;
+            };
+            if fields.iter().any(|(k, v)| {
+                *k == sym_nav_type && matches!(v, IonValue::Symbol(s) if *s == sym_landmarks)
+            }) {
+                Some(fields.clone())
+            } else {
+                None
+            }
+        })
+        .expect("landmarks nav_container must exist");
+
+    let entries = landmarks_ent
+        .iter()
+        .find_map(|(k, v)| if *k == sym_entries { Some(v) } else { None })
+        .expect("landmarks entries must exist");
+    let IonValue::List(items) = entries else {
+        panic!("landmarks entries must be a list");
+    };
+    assert_eq!(
+        items.len(),
+        2,
+        "duplicate bodymatter landmark must be deduplicated"
+    );
+    let emitted_types: Vec<u32> = items
+        .iter()
+        .filter_map(|it| {
+            let IonValue::Annotated(_, inner) = it else {
+                return None;
+            };
+            let IonValue::Struct(f) = inner.as_ref() else {
+                return None;
+            };
+            f.iter()
+                .find_map(|(k, v)| match (*k == sym_landmark_type, v) {
+                    (true, IonValue::Symbol(s)) => Some(*s),
+                    _ => None,
+                })
+        })
+        .collect();
+    assert_eq!(
+        emitted_types,
+        vec![KfxSymbol::Bodymatter as u32, KfxSymbol::Toc as u32]
     );
 }

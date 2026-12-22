@@ -92,6 +92,9 @@ pub struct BookMetadata {
     pub date: Option<String>,
     pub description: Option<String>,
     pub cover_image_id: Option<String>,
+    pub modified: Option<String>,
+    pub page_progression_direction: Option<String>,
+    pub rendition_layout: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -408,6 +411,7 @@ pub struct Section {
     pub id: String,
     pub title: String,
     pub blocks: Vec<Block>,
+    pub linear: bool,
 }
 
 impl Section {
@@ -438,6 +442,14 @@ pub struct TocItem {
 pub struct PageEntry {
     pub page_number: String,
     pub target_section: String,
+    pub target_anchor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LandmarkItem {
+    pub landmark_type: String,
+    pub title: String,
+    pub target_section_id: String,
     pub target_anchor: Option<String>,
 }
 
@@ -475,6 +487,7 @@ pub struct BookIR {
     pub resources: HashMap<String, ResourceAsset>,
     pub toc: Vec<TocItem>,
     pub page_list: Vec<PageEntry>,
+    pub landmarks: Vec<LandmarkItem>,
     pub footnotes: HashMap<String, String>,
 }
 
@@ -925,6 +938,7 @@ impl BookIR {
             let mut first_part_id: Option<String> = None;
             let orig_id = section.id.clone();
             let orig_title = section.title.clone();
+            let orig_linear = section.linear;
 
             for (block, block_chars) in section.blocks.into_iter().zip(cached_chars) {
                 let is_forced_break = block.has_page_break_before()
@@ -961,6 +975,7 @@ impl BookIR {
                             format!("{} (part {})", orig_title, part_idx)
                         },
                         blocks: std::mem::take(&mut current_blocks),
+                        linear: orig_linear,
                     });
                     part_idx += 1;
                     current_chars = 0;
@@ -1001,6 +1016,7 @@ impl BookIR {
                     id: final_id,
                     title: final_title,
                     blocks: current_blocks,
+                    linear: orig_linear,
                 });
             }
 
@@ -1055,6 +1071,21 @@ impl BookIR {
                 }
             } else if let Some(first_part) = section_first_part_map.get(&page.target_section) {
                 page.target_section = first_part.clone();
+            }
+        }
+
+        // Update Landmark references
+        for lm in &mut self.landmarks {
+            if let Some(ref anchor) = lm.target_anchor {
+                if let Some(part_id) =
+                    anchor_part_map.get(&(lm.target_section_id.clone(), anchor.clone()))
+                {
+                    lm.target_section_id = part_id.clone();
+                } else if let Some(first_part) = section_first_part_map.get(&lm.target_section_id) {
+                    lm.target_section_id = first_part.clone();
+                }
+            } else if let Some(first_part) = section_first_part_map.get(&lm.target_section_id) {
+                lm.target_section_id = first_part.clone();
             }
         }
 
@@ -1225,6 +1256,7 @@ impl BookIR {
                 height: None,
                 href: None,
             }],
+            linear: true,
         }
     }
 

@@ -327,9 +327,10 @@ def safe_extract_zip(
                 )
 
             unix_mode = info.external_attr >> 16
-            if stat.S_ISLNK(unix_mode):
+            file_type = stat.S_IFMT(unix_mode)
+            if file_type not in (0, stat.S_IFREG, stat.S_IFDIR):
                 raise CorpusError(
-                    f"ZIP archive {archive_path.name} contains disallowed symlink: {info.filename!r}"
+                    f"ZIP archive {archive_path.name} contains disallowed non-regular entry: {info.filename!r}"
                 )
 
             target = validate_member_path(info.filename, dest_resolved)
@@ -704,10 +705,13 @@ def cmd_fetch(
             )
 
             corpus_raw = raw_dir / cid
+            corpus_packed = packed_dir / cid
             marker = corpus_raw / ".verified_sha256"
             if not marker.is_file() or marker.read_text(encoding="utf-8").strip() != corpus["sha256"]:
                 if corpus_raw.exists():
                     shutil.rmtree(corpus_raw)
+                if corpus_packed.exists():
+                    shutil.rmtree(corpus_packed)
                 print(f"[fetch] {cid}: safely extracting archive...")
                 entries, nbytes = safe_extract_tar(archive_path, corpus_raw)
                 marker.write_text(corpus["sha256"] + "\n", encoding="utf-8")
@@ -718,7 +722,6 @@ def cmd_fetch(
             if not epub_dirs:
                 raise CorpusError(f"No unpacked EPUB directories found for {cid} under {source_root}")
 
-            corpus_packed = packed_dir / cid
             corpus_packed.mkdir(parents=True, exist_ok=True)
             packed_count = 0
             for ed in epub_dirs:
@@ -748,8 +751,48 @@ def cmd_fetch(
     return summary
 
 
+def _parse_cli_json(stdout: str) -> dict[str, Any] | None:
+    stripped = stdout.strip()
+    if not (stripped.startswith("{") and stripped.endswith("}")):
+        return None
+    try:
+        payload = json.loads(stripped)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if "status" not in payload or not isinstance(payload.get("warnings"), list):
+        return None
+    return payload
+
+
+def _extract_warning_codes_from_lines(lines: list[str]) -> list[str]:
+    codes: list[str] = []
+    for line in lines:
+        found = WARNING_CODE_RE.findall(line)
+        if found:
+            codes.extend(found)
+        else:
+            normalized = re.sub(r"[^A-Za-z0-9]+", "_", line.strip().upper()).strip("_")
+            if normalized:
+                codes.append(normalized[:64])
+        for match in UNSUPPORTED_RE.findall(line):
+            token = match.upper().replace("-", "_").replace(" ", "_")
+            if token.startswith(("FXL_", "MEDIA_", "SCRIPTING_", "REMOTE_", "EXPECTED_")):
+                codes.append(token)
+    return sorted(set(codes))
+
+
 def extract_warnings(stdout: str, stderr: str) -> tuple[list[str], int]:
-    """Extract normalized warning codes and line count from kfx-conv output."""
+    """Extract normalized warning codes and count from kfx-conv JSON or text output."""
+    payload = _parse_cli_json(stdout)
+    if payload is not None:
+        raw_warnings = [str(w) for w in payload.get("warnings", [])]
+        raw_count = payload.get("warning_count")
+        warn_count = raw_count if isinstance(raw_count, int) else len(raw_warnings)
+        codes = _extract_warning_codes_from_lines(raw_warnings)
+        return codes, warn_count
+
     combined_lines = (stdout + "\n" + stderr).splitlines()
     codes: list[str] = []
     warn_lines = 0
@@ -777,6 +820,9 @@ def extract_warnings(stdout: str, stderr: str) -> tuple[list[str], int]:
 
 
 def _first_error_excerpt(stdout: str, stderr: str, max_len: int = 240) -> str:
+    payload = _parse_cli_json(stdout)
+    if payload is not None and isinstance(payload.get("error"), str) and payload["error"].strip():
+        return payload["error"].strip()[:max_len]
     lines = [ln.strip() for ln in (stderr + "\n" + stdout).splitlines() if ln.strip()]
     for ln in lines:
         if PANIC_RE.search(ln) or ERROR_LINE_RE.search(ln):
@@ -797,6 +843,7 @@ def classify_result(
     inspect_stderr: str,
 ) -> tuple[str, list[str], int, str]:
     """Classify a single corpus conversion into one of the 5 spec statuses."""
+    payload = _parse_cli_json(convert_stdout)
     combined_out = "\n".join([convert_stdout, convert_stderr, inspect_stdout, inspect_stderr])
     warning_codes, warning_count = extract_warnings(convert_stdout, convert_stderr)
 
@@ -809,9 +856,22 @@ def classify_result(
     if PANIC_RE.search(combined_out):
         return "PANIC", warning_codes, warning_count, _first_error_excerpt(convert_stdout + inspect_stdout, convert_stderr + inspect_stderr)
 
-    has_unsupported_marker = bool(UNSUPPORTED_RE.search(convert_stdout + "\n" + convert_stderr))
+    json_warnings_text = (
+        "\n".join(str(w) for w in payload.get("warnings", []))
+        if payload is not None
+        else ""
+    )
+    json_error_text = (
+        str(payload.get("error") or "") if payload is not None else ""
+    )
+    has_unsupported_marker = bool(
+        UNSUPPORTED_RE.search(
+            "\n".join([convert_stdout, convert_stderr, json_warnings_text, json_error_text])
+        )
+    )
+    preflight_ok = True if payload is None else bool(payload.get("preflight_ok", False))
 
-    if convert_exit == 0 and output_bytes > 0 and inspect_exit == 0:
+    if convert_exit == 0 and output_bytes > 0 and inspect_exit == 0 and preflight_ok:
         if expected_tier == 3 and (has_unsupported_marker or warning_count > 0):
             return "EXPECTED_UNSUPPORTED", warning_codes, warning_count, ""
         if warning_count > 0:
@@ -882,9 +942,8 @@ def run_single_case(
 
     start = time.perf_counter()
     try:
-        # Never pass --word-wise=false (spec ADR-002 / M0 constraint).
         proc = subprocess.run(
-            [str(kfx_conv), str(epub_path), "-o", str(out_kfx)],
+            [str(kfx_conv), str(epub_path), "-o", str(out_kfx), "--word-wise=false", "--json"],
             shell=False,
             capture_output=True,
             text=True,

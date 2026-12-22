@@ -1773,6 +1773,7 @@ impl<'a> KfxPackager<'a> {
                 id: "endnotes".to_string(),
                 title: "Endnotes".to_string(),
                 blocks: endnote_blocks,
+                linear: true,
             };
             let mut owned = sections.into_owned();
             let endnotes_idx = owned.len();
@@ -2247,6 +2248,7 @@ mod tests {
                 ],
                 style: Some("align_center align_left italic bold".to_string()),
             }],
+            linear: true,
         });
 
         let mut packager = KfxPackager::new(&book, "EBOK");
@@ -2324,6 +2326,7 @@ mod tests {
                 }],
                 style: None,
             }],
+            linear: true,
         });
         book.sections.push(Section {
             id: "OEBPS/Text/Ch1.xhtml_p2".to_string(),
@@ -2339,6 +2342,7 @@ mod tests {
                 }],
                 style: None,
             }],
+            linear: true,
         });
         book.sections.push(Section {
             id: "OEBPS/Text/Other.xhtml".to_string(),
@@ -2354,6 +2358,7 @@ mod tests {
                 }],
                 style: None,
             }],
+            linear: true,
         });
 
         let mut packager = KfxPackager::new(&book, "EBOK");
@@ -2417,6 +2422,7 @@ mod tests {
                 }],
                 style: None,
             }],
+            linear: true,
         });
         book.footnotes
             .insert("fn_orphan".to_string(), "Orphan footnote body".to_string());

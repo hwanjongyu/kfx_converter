@@ -177,11 +177,13 @@ fn test_generate_from_book() {
                 }],
                 style: None,
             }],
+            linear: true,
         }],
         resources: std::collections::HashMap::new(),
         toc: Vec::new(),
         page_list: Vec::new(),
         footnotes: std::collections::HashMap::new(),
+        landmarks: Vec::new(),
     };
 
     let mut builder = WordWiseBuilder::new("B0TEST", "CR!TEST", "en", "en", "1").with_pacing(
@@ -230,11 +232,13 @@ fn test_word_wise_apostrophe_and_hyphen_tokenization() {
                 }],
                 style: None,
             }],
+            linear: true,
         }],
         resources: std::collections::HashMap::new(),
         toc: Vec::new(),
         page_list: Vec::new(),
         footnotes: std::collections::HashMap::new(),
+        landmarks: Vec::new(),
     };
 
     let mut builder = WordWiseBuilder::new("B0TEST", "CR!TEST", "en", "en", "1").with_pacing(
@@ -288,11 +292,13 @@ fn test_word_wise_pid_matches_cover_section_offset() {
                 }],
                 style: None,
             }],
+            linear: true,
         }],
         resources,
         toc: Vec::new(),
         page_list: Vec::new(),
         footnotes: std::collections::HashMap::new(),
+        landmarks: Vec::new(),
     };
 
     let mut builder = WordWiseBuilder::new("B0TEST", "CR!TEST", "en", "en", "1").with_pacing(
@@ -602,6 +608,7 @@ fn test_word_wise_skips_image_alt_glosses_while_advancing_pid() {
                     height: None,
                     href: None,
                 }],
+                linear: true,
             },
             Section {
                 id: "sec1".to_string(),
@@ -651,12 +658,14 @@ fn test_word_wise_skips_image_alt_glosses_while_advancing_pid() {
                         style: None,
                     },
                 ],
+                linear: true,
             },
         ],
         resources,
         toc: Vec::new(),
         page_list: Vec::new(),
         footnotes: std::collections::HashMap::new(),
+        landmarks: Vec::new(),
     };
 
     let mut builder = WordWiseBuilder::new("B0TEST", "CR!TEST", "en", "en", "1").with_pacing(
@@ -760,6 +769,7 @@ fn test_word_wise_non_bmp_utf16_and_list_image_pid_parity() {
                     height: None,
                     href: None,
                 }],
+                linear: true,
             },
             Section {
                 id: "sec1".to_string(),
@@ -813,12 +823,14 @@ fn test_word_wise_non_bmp_utf16_and_list_image_pid_parity() {
                         ],
                     },
                 ],
+                linear: true,
             },
         ],
         resources,
         toc: Vec::new(),
         page_list: Vec::new(),
         footnotes: std::collections::HashMap::new(),
+        landmarks: Vec::new(),
     };
 
     let mut builder = WordWiseBuilder::new("B0TEST", "CR!TEST", "en", "en", "1").with_pacing(
@@ -1475,11 +1487,13 @@ fn test_generate_from_book_skips_headings_with_exact_pid_parity() {
                     style: None,
                 },
             ],
+            linear: true,
         }],
         resources: std::collections::HashMap::new(),
         toc: Vec::new(),
         page_list: Vec::new(),
         footnotes: std::collections::HashMap::new(),
+        landmarks: Vec::new(),
     };
 
     let mut builder = WordWiseBuilder::new("B0TEST", "CR!TEST", "en", "en", "1");
@@ -1853,11 +1867,13 @@ fn test_word_wise_e2e_es_stemming_and_uppercase_plural_acronyms() {
                     style: None,
                 },
             ],
+            linear: true,
         }],
         resources: std::collections::HashMap::new(),
         toc: Vec::new(),
         page_list: Vec::new(),
         footnotes: std::collections::HashMap::new(),
+        landmarks: Vec::new(),
     };
 
     let mut builder = WordWiseBuilder::new("B0TESTP1", "CR!TESTP1", "en", "en", "1");
@@ -2019,11 +2035,13 @@ fn test_abbreviation_and_initial_periods_do_not_trigger_sentence_start() {
                     style: None,
                 },
             ],
+            linear: true,
         }],
         resources: std::collections::HashMap::new(),
         toc: Vec::new(),
         page_list: Vec::new(),
         footnotes: std::collections::HashMap::new(),
+        landmarks: Vec::new(),
     };
     let mut builder = WordWiseBuilder::new("B0P21TEST", "CR!P21TEST", "en", "en", "1");
     builder.pacing.min_distance = 0;

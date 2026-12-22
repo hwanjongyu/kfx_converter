@@ -21,6 +21,7 @@ fn test_section_fragmentation() {
         id: "sec_1".to_string(),
         title: "Long Section".to_string(),
         blocks,
+        linear: true,
     });
 
     // Split with max_chars = 500, max_blocks = 10
@@ -58,6 +59,7 @@ fn test_ir_normalize_idempotent() {
             }],
             style: None,
         }],
+        linear: true,
     });
 
     book.normalize();
@@ -112,6 +114,7 @@ fn test_section_fragmentation_updates_toc_and_page_list() {
         id: "chapter_1".to_string(),
         title: "Chapter 1".to_string(),
         blocks,
+        linear: true,
     });
 
     book.toc.push(TocItem {
@@ -178,6 +181,7 @@ fn test_forced_page_break_section_fragmentation() {
                 style: Some("page_break_before".to_string()),
             },
         ],
+        linear: true,
     });
 
     // Even with huge max_chars and max_blocks, forced page break must partition into 2 sections
@@ -271,6 +275,7 @@ fn test_ensure_cover_section_idempotent() {
             }],
             style: None,
         }],
+        linear: true,
     });
 
     assert_eq!(book.sections.len(), 1);
@@ -606,6 +611,7 @@ fn test_ir_deeply_nested_list_iterative_ops_and_drop() {
                 style: None,
             },
         ],
+        linear: true,
     });
     book.toc.push(deep_toc);
 
@@ -773,6 +779,7 @@ fn test_extract_anchors_from_list_block_and_exact_style_tokens() {
             },
             list_block,
         ],
+        linear: true,
     });
     book.toc.push(TocItem {
         title: "Nested Target".to_string(),
@@ -857,6 +864,7 @@ fn test_fragment_large_sections_remaps_internal_hrefs_iteratively_and_idempotent
                 style: Some("page_break_before".to_string()),
             },
         ],
+        linear: true,
     });
     book.sections.push(Section {
         id: "sec_2".to_string(),
@@ -885,6 +893,7 @@ fn test_fragment_large_sections_remaps_internal_hrefs_iteratively_and_idempotent
                 style: Some("page_break_before".to_string()),
             },
         ],
+        linear: true,
     });
 
     book.normalize();
@@ -1091,6 +1100,7 @@ fn test_resolve_cover_resource_id_no_suffix_substring_false_match() {
             height: None,
             href: None,
         }],
+        linear: true,
     });
     assert_eq!(
         fallback_book.resolve_cover_resource_id(),
@@ -1118,6 +1128,7 @@ fn test_resolve_cover_resource_id_no_suffix_substring_false_match() {
             height: None,
             href: None,
         }],
+        linear: true,
     });
     assert_eq!(empty_id_book.resolve_resource_key(""), None);
     assert_eq!(empty_id_book.resolve_resource_key("   "), None);
@@ -1504,6 +1515,7 @@ fn test_stage3_fragment_large_sections_remaps_table_and_image_hrefs() {
                 }]]],
             },
         ],
+        linear: true,
     });
 
     book.fragment_large_sections(450, 10);
@@ -1593,6 +1605,7 @@ fn test_ensure_cover_section_dedups_aliased_cover_resource_id() {
             height: None,
             href: None,
         }],
+        linear: true,
     });
 
     assert_eq!(
@@ -1628,6 +1641,7 @@ fn test_ensure_cover_section_dedups_aliased_cover_resource_id() {
             height: None,
             href: None,
         }],
+        linear: true,
     });
     assert_eq!(book.sections_with_cover().len(), 1);
     book.ensure_cover_section();
@@ -1661,6 +1675,7 @@ fn test_fragment_large_sections_fast_path_equivalence() {
                 style: None,
             },
         ],
+        linear: true,
     });
     book.sections.push(Section {
         id: "sec2".to_string(),
@@ -1674,6 +1689,7 @@ fn test_fragment_large_sections_fast_path_equivalence() {
             }],
             style: None,
         }],
+        linear: true,
     });
     book.toc.push(TocItem {
         title: "Ch 2".to_string(),
@@ -1799,6 +1815,7 @@ fn test_fragment_large_sections_dedups_colliding_part_ids() {
                 style: None,
             },
         ],
+        linear: true,
     });
     book.sections.push(Section {
         id: "sec1_p1".to_string(),
@@ -1812,6 +1829,7 @@ fn test_fragment_large_sections_dedups_colliding_part_ids() {
             }],
             style: None,
         }],
+        linear: true,
     });
     book.sections.push(Section {
         id: "sec1_p2".to_string(),
@@ -1824,6 +1842,7 @@ fn test_fragment_large_sections_dedups_colliding_part_ids() {
             }],
             style: None,
         }],
+        linear: true,
     });
 
     book.toc.push(TocItem {
@@ -1894,6 +1913,7 @@ fn test_cover_section_dedups_existing_cover_id() {
             }],
             style: None,
         }],
+        linear: true,
     });
     book.toc.push(TocItem {
         title: "Title Page".to_string(),
@@ -2224,7 +2244,7 @@ mod prop_tests {
                 );
             }
             for (id, title, blocks) in sections {
-                book.sections.push(Section { id, title, blocks });
+                book.sections.push(Section { id, title, blocks, linear: true, });
             }
             book.normalize();
             let once = section_snapshot(&book);

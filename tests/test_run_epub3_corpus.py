@@ -210,6 +210,43 @@ class NetworkAndChecksumTests(unittest.TestCase):
                 )
             self.assertIn("SHA-256 mismatch", str(ctx.exception))
 
+    def test_download_enforces_max_bytes(self) -> None:
+        payload = b"x" * 1024
+        sha = hashlib.sha256(payload).hexdigest()
+
+        class _FakeResp:
+            def __init__(self) -> None:
+                self._buf = io.BytesIO(payload)
+
+            def geturl(self) -> str:
+                return "https://example.com/archive.tar.gz"
+
+            def read(self, n: int = -1) -> bytes:
+                return self._buf.read(n)
+
+            def __enter__(self) -> _FakeResp:
+                return self
+
+            def __exit__(self, *args: object) -> bool:
+                return False
+
+        fake_opener = mock.Mock()
+        fake_opener.open.return_value = _FakeResp()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "too_big.tar.gz"
+            with self.assertRaises(harness.CorpusError) as ctx:
+                harness.download_https_verified(
+                    "https://example.com/archive.tar.gz",
+                    dest,
+                    sha,
+                    max_bytes=100,
+                    opener=fake_opener,
+                )
+            self.assertIn("max byte limit", str(ctx.exception))
+            self.assertFalse(dest.exists())
+            self.assertFalse(dest.with_suffix(dest.suffix + ".part").exists())
+
 
 class SafeExtractionTests(unittest.TestCase):
     def test_tar_rejects_path_traversal_absolute_drive_and_links(self) -> None:
@@ -277,6 +314,35 @@ class SafeExtractionTests(unittest.TestCase):
                 zf.writestr(info, b"/etc/passwd")
             with self.assertRaises(harness.CorpusError):
                 harness.safe_extract_zip(zp_sym, dest)
+
+            zp_fifo = tmp_path / "fifo.zip"
+            with zipfile.ZipFile(zp_fifo, "w") as zf:
+                info = zipfile.ZipInfo("evil_fifo")
+                info.external_attr = (stat.S_IFIFO | 0o644) << 16
+                zf.writestr(info, b"")
+            with self.assertRaises(harness.CorpusError):
+                harness.safe_extract_zip(zp_fifo, dest)
+
+    def test_tar_rejects_fifo_device_and_nul_byte_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dest = tmp_path / "out"
+
+            for special_type, label in (
+                (tarfile.FIFOTYPE, "fifo"),
+                (tarfile.CHRTYPE, "chrdev"),
+                (tarfile.BLKTYPE, "blkdev"),
+            ):
+                with self.subTest(special=label):
+                    arc = tmp_path / f"{label}.tar.gz"
+                    info = tarfile.TarInfo(f"pkg/{label}")
+                    info.type = special_type
+                    _make_tar_with_member(arc, info)
+                    with self.assertRaises(harness.CorpusError):
+                        harness.safe_extract_tar(arc, dest)
+
+            with self.assertRaises(harness.CorpusError):
+                harness.validate_member_path("dir/bad\x00name.txt", dest)
 
 
 class EpubPackingTests(unittest.TestCase):
@@ -457,7 +523,7 @@ class ClassificationAndDiffTests(unittest.TestCase):
         )
         self.assertEqual(delta["improvements"], [{"id": "w/d", "from": "FAIL", "to": "PASS"}])
 
-    def test_end_to_end_run_with_mock_kfx_conv_never_passes_word_wise_false(self) -> None:
+    def test_end_to_end_run_with_mock_kfx_conv_uses_word_wise_false_and_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             cache_dir = tmp_path / "cache"
@@ -484,13 +550,41 @@ if "--inspect" in args:
 epub = args[0]
 out = pathlib.Path(args[args.index("-o") + 1])
 if "pkg-fail" in epub:
-    print("[ERROR] synthetic failure", file=sys.stderr)
+    print(json.dumps({{
+        "status": "error",
+        "input_bytes": 100,
+        "output_bytes": 0,
+        "duration_ms": 1,
+        "warnings": [],
+        "warning_count": 0,
+        "preflight_ok": False,
+        "error": "synthetic failure",
+    }}))
     raise SystemExit(1)
 if "fxl-skip" in epub:
-    print("[WARN] FXL_NOT_SUPPORTED", file=sys.stderr)
     out.write_bytes(b"KFXDATA")
+    print(json.dumps({{
+        "status": "ok",
+        "input_bytes": 100,
+        "output_bytes": 7,
+        "duration_ms": 1,
+        "warnings": ["FXL_NOT_SUPPORTED: pre-paginated"],
+        "warning_count": 1,
+        "preflight_ok": True,
+        "error": None,
+    }}))
     raise SystemExit(0)
 out.write_bytes(b"KFXDATA")
+print(json.dumps({{
+    "status": "ok",
+    "input_bytes": 100,
+    "output_bytes": 7,
+    "duration_ms": 1,
+    "warnings": [],
+    "warning_count": 0,
+    "preflight_ok": True,
+    "error": None,
+}}))
 raise SystemExit(0)
 """,
                 encoding="utf-8",
@@ -534,9 +628,11 @@ raise SystemExit(0)
             self.assertTrue(baseline_path.is_file())
 
             invocations = [json.loads(ln) for ln in args_log.read_text(encoding="utf-8").splitlines()]
-            for inv in invocations:
-                self.assertNotIn("--word-wise=false", inv)
-                self.assertNotIn("--word-wise", inv)
+            convert_invocations = [inv for inv in invocations if "-o" in inv]
+            self.assertEqual(len(convert_invocations), 3)
+            for inv in convert_invocations:
+                self.assertIn("--word-wise=false", inv)
+                self.assertIn("--json", inv)
 
             by_id = {r["id"]: r["status"] for r in report["results"]}
             self.assertEqual(by_id["w3c-epub-tests/pkg-ok"], "PASS")

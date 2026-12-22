@@ -658,7 +658,7 @@ impl<'a> KfxPackager<'a> {
         let max_eid = self.next_eid.saturating_sub(1);
         let max_id = max_sym.max(max_eid) as i64;
 
-        let doc_fields = vec![
+        let mut doc_fields = vec![
             (sym_direction, IonValue::Symbol(sym_ltr)),
             (sym_column_count, IonValue::Symbol(sym_auto)),
             (
@@ -682,6 +682,32 @@ impl<'a> KfxPackager<'a> {
             (sym_spacing_base, IonValue::Symbol(sym_width)),
             (sym_reading_orders, IonValue::List(vec![reading_order])),
         ];
+
+        if let Some(ppd) = self.book.metadata.page_progression_direction.as_deref() {
+            match ppd.trim().to_ascii_lowercase().as_str() {
+                "rtl" => {
+                    doc_fields.push((
+                        KfxSymbol::PageProgressionDirection as u32,
+                        IonValue::Symbol(KfxSymbol::Rtl as u32),
+                    ));
+                    doc_fields.push((
+                        KfxSymbol::BindingDirection as u32,
+                        IonValue::Symbol(KfxSymbol::BindingDirectionRight as u32),
+                    ));
+                }
+                "ltr" => {
+                    doc_fields.push((
+                        KfxSymbol::PageProgressionDirection as u32,
+                        IonValue::Symbol(KfxSymbol::Ltr as u32),
+                    ));
+                    doc_fields.push((
+                        KfxSymbol::BindingDirection as u32,
+                        IonValue::Symbol(KfxSymbol::BindingDirectionLeft as u32),
+                    ));
+                }
+                _ => {}
+            }
+        }
 
         let doc_struct = IonValue::Struct(doc_fields);
 
