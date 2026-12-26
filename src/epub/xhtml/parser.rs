@@ -37,7 +37,7 @@ pub(super) struct XhtmlParser<'a, 'w> {
     switch_stack: BoundedTagStack<Vec<u8>>,
     svg_stack: BoundedTagStack<Vec<u8>>,
     svg_href_stack: BoundedTagStack<(Vec<u8>, Option<String>)>,
-    svg_had_raster_image: bool,
+    svg_had_raster_stack: Vec<bool>,
     warned_inline_svg: bool,
     warned_mathml: bool,
     warned_media_element: bool,
@@ -115,7 +115,7 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
             switch_stack: BoundedTagStack::new(),
             svg_stack: BoundedTagStack::new(),
             svg_href_stack: BoundedTagStack::new(),
-            svg_had_raster_image: false,
+            svg_had_raster_stack: Vec::new(),
             warned_inline_svg: false,
             warned_mathml: false,
             warned_media_element: false,
@@ -164,6 +164,14 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
     fn emit_warning(&mut self, msg: String) {
         if let Some(collector) = self.warnings.as_deref_mut() {
             collector.push(msg);
+        }
+    }
+
+    fn push_svg_frame(&mut self, tag: Vec<u8>) {
+        self.svg_stack.push(tag);
+        let target_len = self.svg_stack.as_slice().len();
+        if self.svg_had_raster_stack.len() < target_len {
+            self.svg_had_raster_stack.push(false);
         }
     }
 
@@ -1327,6 +1335,15 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
 
     fn handle_void_img(&mut self, e: &BytesStart<'_>, inside_cell: bool) {
         if inside_cell {
+            if !self.svg_stack.is_empty()
+                && e.attributes().flatten().any(|attr| {
+                    matches!(attr.key.as_ref(), "src" | "xlink:href" | "href")
+                        && !crate::epub::unescape_attr_value(&attr).trim().is_empty()
+                })
+                && let Some(had_raster) = self.svg_had_raster_stack.last_mut()
+            {
+                *had_raster = true;
+            }
             if self.table_overflow_depth == 0 {
                 let mut alt_trimmed: Option<String> = None;
                 for attr in e.attributes().flatten() {
@@ -1440,8 +1457,10 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
         };
         if let Some(mut img_block) = self.parse_image_block(e, Some(String::new()), effective_href)
         {
-            if !self.svg_stack.is_empty() {
-                self.svg_had_raster_image = true;
+            if !self.svg_stack.is_empty()
+                && let Some(had_raster) = self.svg_had_raster_stack.last_mut()
+            {
+                *had_raster = true;
             }
             self.flush_open_ruby(false);
             if self.in_heading {
@@ -1563,7 +1582,7 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
         }
         if !self.svg_stack.is_empty() {
             match local_bytes {
-                b"svg" => self.svg_stack.push(local_bytes.to_vec()),
+                b"svg" => self.push_svg_frame(local_bytes.to_vec()),
                 b"script" | b"style" | b"noscript" => {
                     self.ignore_stack.push(local_bytes.to_vec());
                 }
@@ -1593,8 +1612,7 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
             return;
         }
         if local_bytes == b"svg" {
-            self.svg_had_raster_image = false;
-            self.svg_stack.push(local_bytes.to_vec());
+            self.push_svg_frame(local_bytes.to_vec());
             return;
         }
         if local_bytes == b"math" {
@@ -2928,13 +2946,18 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
         }
         if !self.svg_stack.is_empty() {
             if local_bytes == b"svg" {
-                self.svg_stack.pop_matching(|t| t.as_slice() == local_bytes);
+                let popped = self.svg_stack.pop_matching(|t| t.as_slice() == local_bytes);
+                if popped {
+                    let target_len = self.svg_stack.as_slice().len();
+                    while self.svg_had_raster_stack.len() > target_len {
+                        if !self.svg_had_raster_stack.pop().unwrap_or(false) {
+                            self.warn_inline_svg_once();
+                        }
+                    }
+                }
                 if self.svg_stack.is_empty() {
                     self.svg_href_stack.clear();
-                    if !self.svg_had_raster_image {
-                        self.warn_inline_svg_once();
-                    }
-                    self.svg_had_raster_image = false;
+                    self.svg_had_raster_stack.clear();
                 }
             } else if local_bytes == b"a" {
                 self.svg_href_stack
@@ -3400,10 +3423,12 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
         if !self.svg_stack.is_empty() {
             self.svg_stack.clear();
             self.svg_href_stack.clear();
-            if !self.svg_had_raster_image {
+            if self.svg_had_raster_stack.is_empty()
+                || self.svg_had_raster_stack.iter().any(|&had| !had)
+            {
                 self.warn_inline_svg_once();
             }
-            self.svg_had_raster_image = false;
+            self.svg_had_raster_stack.clear();
         }
         if !self.footnote_stack.is_empty() {
             self.footnote_stack.clear();

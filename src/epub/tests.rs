@@ -2966,3 +2966,84 @@ fn test_m2_font_face_warning_fallback_hop_limit_nav_hidden_a_and_opf_refines_gua
         "expected EMBEDDED_FONT_SKIPPED, got {read_warnings:?}"
     );
 }
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+    // INV: M1/M4 cyclic, self-loop, missing, and >16-hop fallback chains always terminate cleanly
+    // with the exact expected diagnostic warning.
+    #[test]
+    fn prop_m4_cyclic_manifest_fallback_terminates(
+        edges in proptest::collection::vec(0usize..=24, 1..=22),
+        has_supported_tail in proptest::prelude::any::<bool>(),
+    ) {
+        let node_count = edges.len();
+        let mut manifest = HashMap::new();
+        for (i, &target) in edges.iter().enumerate() {
+            let is_supported = has_supported_tail && i == node_count - 1;
+            let media_type = if is_supported {
+                "application/xhtml+xml"
+            } else {
+                "application/octet-stream"
+            };
+            let fallback = if is_supported || target == node_count {
+                None
+            } else if target > node_count {
+                Some(format!("missing_{target}"))
+            } else {
+                Some(format!("n{target}"))
+            };
+            manifest.insert(
+                format!("n{i}"),
+                opf::ManifestItem {
+                    id: format!("n{i}"),
+                    href: format!("n{i}.bin"),
+                    media_type: media_type.to_string(),
+                    properties: None,
+                    fallback,
+                    media_overlay: None,
+                },
+            );
+        }
+
+        // Compute expected termination outcome independently.
+        let mut visited = HashSet::new();
+        let mut cur = "n0".to_string();
+        let mut hops = 0usize;
+        let expected_tag = loop {
+            if !visited.insert(cur.clone()) {
+                break Some("FALLBACK_CYCLE");
+            }
+            if hops >= MAX_FALLBACK_HOPS {
+                break Some("FALLBACK_LIMIT");
+            }
+            hops += 1;
+            let item = &manifest[&cur];
+            if item.media_type == "application/xhtml+xml" {
+                break None;
+            }
+            match item.fallback.as_deref() {
+                Some(fb) if manifest.contains_key(fb) => cur = fb.to_string(),
+                Some(_) => break Some("FALLBACK_MISSING"),
+                None => break Some("FOREIGN_SPINE_SKIPPED"),
+            }
+        };
+
+        let mut warnings = Vec::new();
+        let mut warnings_opt = Some(&mut warnings);
+        let resolved = resolve_spine_fallback("n0", &manifest, &mut warnings_opt);
+        match expected_tag {
+            None => {
+                proptest::prop_assert!(resolved.is_some());
+                proptest::prop_assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+            }
+            Some(tag) => {
+                proptest::prop_assert!(resolved.is_none());
+                proptest::prop_assert!(
+                    warnings.iter().any(|w| w.contains(tag)),
+                    "expected warning '{tag}', got {warnings:?}"
+                );
+            }
+        }
+    }
+}

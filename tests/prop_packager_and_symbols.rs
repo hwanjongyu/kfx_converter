@@ -5,7 +5,7 @@
 
 use kfx_converter::container::{KfxContainer, KfxEntity};
 use kfx_converter::ion::{IonReader, IonValue, IonWriter};
-use kfx_converter::ir::{Block, BookIR, ResourceAsset, Section, TextSpan};
+use kfx_converter::ir::{Block, BookIR, LandmarkItem, ResourceAsset, Section, TextSpan};
 use kfx_converter::packager::KfxPackager;
 use kfx_converter::packager::symbols::{
     AMAZON_YJ_SYMBOLS_MAX_ID, FIRST_LOCAL_SYMBOL_ID, LocalSymbols, SINGLETON_ID, generate_book_id,
@@ -303,5 +303,87 @@ proptest! {
         }
         let res = KfxPreflightValidator::new(&mutated, Some(&local_syms)).validate_container();
         prop_assert!(res.is_err(), "mutation {mutation} should fail KfxPreflightValidator");
+    }
+
+    // INV: M1/M2/M4 i18n metadata, landmarks, lowercase, dark-mode-safe color, and break-inside: avoid
+    // always produce a valid KFX container passing KfxPreflightValidator::validate_container().
+    #[test]
+    fn prop_m4_i18n_landmarks_and_m2_styles_pass_preflight(
+        writing_mode in prop_oneof![
+            Just(None),
+            Just(Some("horizontal-tb")),
+            Just(Some("vertical-rl")),
+            Just(Some("vertical-lr")),
+        ],
+        direction in prop_oneof![Just(None), Just(Some("ltr")), Just(Some("rtl"))],
+        ppd in prop_oneof![Just(None), Just(Some("ltr")), Just(Some("rtl"))],
+        lm_types in prop::collection::vec(
+            prop_oneof![
+                Just("bodymatter"),
+                Just("toc"),
+                Just("cover"),
+                Just("index"),
+                Just("glossary"),
+                Just("bibliography"),
+            ],
+            0..=4,
+        ),
+        use_lowercase in any::<bool>(),
+        use_break_inside in any::<bool>(),
+        color_hex in prop_oneof![Just("0044aa"), Just("880000"), Just("116633")],
+    ) {
+        let mut book = BookIR::default();
+        book.metadata.title = "M4 I18n Style Book".to_string();
+        book.metadata.creators = vec!["Tester".to_string()];
+        book.metadata.language = match (writing_mode, direction) {
+            (Some("vertical-rl") | Some("vertical-lr"), _) => "ja",
+            (_, Some("rtl")) => "ar",
+            _ => "en",
+        }
+        .to_string();
+        book.metadata.writing_mode = writing_mode.map(str::to_string);
+        book.metadata.direction = direction.map(str::to_string);
+        book.metadata.page_progression_direction = ppd.map(str::to_string);
+
+        let mut span_tokens = vec![format!("color__{color_hex}")];
+        if use_lowercase {
+            span_tokens.push("lowercase".to_string());
+        }
+        let block_style = use_break_inside.then(|| "break_inside_avoid".to_string());
+        book.sections.push(Section {
+            id: "sec1".to_string(),
+            title: "Chapter 1".to_string(),
+            blocks: vec![Block::Paragraph {
+                id: "p1".to_string(),
+                spans: vec![TextSpan {
+                    text: "Sample Text Content".to_string(),
+                    style: Some(span_tokens.join(" ")),
+                    anchor_id: None,
+                    href: None,
+                    ruby: None,
+                }],
+                style: block_style,
+            }],
+            linear: true,
+        });
+        book.landmarks = lm_types
+            .into_iter()
+            .enumerate()
+            .map(|(i, lm_type)| LandmarkItem {
+                landmark_type: lm_type.to_string(),
+                title: format!("Landmark {i}"),
+                target_section_id: "sec1".to_string(),
+                target_anchor: Some("p1".to_string()),
+            })
+            .collect();
+
+        let mut packager = KfxPackager::new(&book, "EBOK");
+        let mut buf = Cursor::new(Vec::new());
+        packager.package(&mut buf).expect("valid M4 package");
+        let raw = buf.into_inner();
+        let local_syms = decode_local_symbols(&raw);
+        let validated =
+            KfxPreflightValidator::new(&packager.entities, Some(&local_syms)).validate_container();
+        prop_assert!(validated.is_ok(), "preflight failed: {validated:?}");
     }
 }

@@ -2795,3 +2795,132 @@ fn test_m3_embedded_media_and_noscript_strip_zero_text_with_warnings() {
         .collect();
     assert_eq!(media_warns.len(), 1, "warnings={:?}", media_res.warnings);
 }
+
+#[test]
+fn test_m4_nested_vector_svg_inside_raster_svg_still_warns() {
+    let css = crate::css::CssStylesheet::new();
+    let mut href_to_id = HashMap::new();
+    href_to_id.insert("a.jpg".to_string(), "img_a".to_string());
+
+    let xhtml = r#"<html><body>
+      <svg><image href="a.jpg"/><svg><text>NestedVecLeak</text></svg></svg>
+    </body></html>"#;
+    let res = parse_xhtml_with_warnings(xhtml, &href_to_id, &css, None);
+    let text: String = res
+        .blocks
+        .iter()
+        .map(|b| b.plain_text())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(!text.contains("NestedVecLeak"), "{text}");
+    assert_eq!(res.blocks.len(), 1);
+    assert!(matches!(
+        &res.blocks[0],
+        Block::Image { resource_id, .. } if resource_id == "img_a"
+    ));
+    assert_eq!(
+        res.warnings
+            .iter()
+            .filter(|w| w.contains("INLINE_SVG_SKIPPED"))
+            .count(),
+        1,
+        "warnings={:?}",
+        res.warnings
+    );
+
+    // Outer vector SVG containing inner raster SVG still warns for outer vector frame.
+    let outer_vec_xhtml = r#"<html><body>
+      <svg><text>OuterVecLeak</text><svg><image href="a.jpg"/></svg></svg>
+    </body></html>"#;
+    let outer_res = parse_xhtml_with_warnings(outer_vec_xhtml, &href_to_id, &css, None);
+    let outer_text: String = outer_res
+        .blocks
+        .iter()
+        .map(|b| b.plain_text())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(!outer_text.contains("OuterVecLeak"), "{outer_text}");
+    assert_eq!(
+        outer_res
+            .warnings
+            .iter()
+            .filter(|w| w.contains("INLINE_SVG_SKIPPED"))
+            .count(),
+        1,
+        "warnings={:?}",
+        outer_res.warnings
+    );
+
+    // Deeply nested SVG > MAX_TAG_STACK_DEPTH does not panic and stays bounded.
+    let mut deep_svg = String::from("<html><body>");
+    for _ in 0..(MAX_TAG_STACK_DEPTH + 16) {
+        deep_svg.push_str("<svg>");
+    }
+    deep_svg.push_str("<text>DeepLeak</text>");
+    for _ in 0..(MAX_TAG_STACK_DEPTH + 16) {
+        deep_svg.push_str("</svg>");
+    }
+    deep_svg.push_str("</body></html>");
+    let deep_res = parse_xhtml_with_warnings(&deep_svg, &href_to_id, &css, None);
+    let deep_text: String = deep_res
+        .blocks
+        .iter()
+        .map(|b| b.plain_text())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(!deep_text.contains("DeepLeak"), "{deep_text}");
+    assert!(
+        deep_res
+            .warnings
+            .iter()
+            .any(|w| w.contains("INLINE_SVG_SKIPPED")),
+        "warnings={:?}",
+        deep_res.warnings
+    );
+}
+
+#[test]
+fn test_m4_table_cell_svg_raster_image_marks_frame_without_false_warning() {
+    let css = crate::css::CssStylesheet::new();
+    let xhtml = r#"<html><body>
+      <table><tr><td><svg><image href="icon.png" alt="Icon"/></svg></td></tr></table>
+    </body></html>"#;
+    let res = parse_xhtml_with_warnings(xhtml, &HashMap::new(), &css, None);
+    assert!(
+        !res.warnings
+            .iter()
+            .any(|w| w.contains("INLINE_SVG_SKIPPED")),
+        "table cell raster <svg><image> must not emit INLINE_SVG_SKIPPED: {:?}",
+        res.warnings
+    );
+    let text: String = res
+        .blocks
+        .iter()
+        .map(|b| b.plain_text())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(text.contains("Icon"), "expected Icon alt text, got {text}");
+
+    // Table cell vector <svg> without raster <image> still warns and suppresses text.
+    let vec_cell_xhtml = r#"<html><body>
+      <table><tr><td><svg><text>CellVecLeak</text></svg></td></tr></table>
+    </body></html>"#;
+    let vec_res = parse_xhtml_with_warnings(vec_cell_xhtml, &HashMap::new(), &css, None);
+    let vec_text: String = vec_res
+        .blocks
+        .iter()
+        .map(|b| b.plain_text())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(!vec_text.contains("CellVecLeak"), "{vec_text}");
+    assert_eq!(
+        vec_res
+            .warnings
+            .iter()
+            .filter(|w| w.contains("INLINE_SVG_SKIPPED"))
+            .count(),
+        1,
+        "warnings={:?}",
+        vec_res.warnings
+    );
+}

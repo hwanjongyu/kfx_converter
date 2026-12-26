@@ -1,6 +1,6 @@
 # Specification: EPUB 3 Standard Corpus Support & Implementation Plan
 
-> **Status:** Approved — M0 In Progress (Harness & Baseline Only; Zero Rust Edits in M0)
+> **Status:** Complete (M0–M4 Verified)
 > **Scope:** Comprehensive EPUB 3.3 gap analysis, automated conformance corpus harness design (`M0`), and phased implementation roadmap (`M1`–`M4`) grounded in `kfx-converter` `v0.1.5` (`edition = "2024"`, workspace `[".", "wasm"]`).
 > **Target Output File:** `docs/spec-epub3-corpus-support.md`
 > **Non-Goal of Phase 1:** Zero edits to `src/**/*.rs`, `Cargo.toml`, `Cargo.lock`, `scripts/`, or `.github/workflows/`.
@@ -270,4 +270,16 @@ Dependency order: **`M0` (measure truth) → `M1` (packaging/nav) → `M2` (i18n
 
 ---
 
-*End of Specification — Phase 1 Complete (no source code, Cargo manifests, scripts, or workflows modified).*
+## 7. Kindle Device Smoke Verification Checklist
+
+Before promoting any future Tier 2 native Yellowjacket encoder (e.g., native `$278`/`$279` tables, `$272` KVG vector graphics, `$688` MathML, or `$262` embedded fonts) from opt-in to default-on, verify the following real-world samples on physical Kindle hardware (`libYJSDK`):
+
+- [ ] **EN Reflowable Novel:** Opens cleanly, cover thumbnail renders in library, chapter navigation/TOC/landmarks (`Start`, `TOC`) work, dropcaps and italics/bold render crisply, dark-mode color stays legible.
+- [ ] **RTL Arabic / Hebrew Sample:** Document direction (`$192` → `$375`) and page progression direction (`$425`) swipe right-to-left correctly; punctuation and embedded LTR spans stay properly ordered; no crash on page turn.
+- [ ] **Vertical CJK + Ruby Sample:** Writing mode (`$560` → `$559` / `$558`) renders vertically with right-to-left column flow; furigana (`$756`) aligns cleanly above/beside base characters without clipping or line overlap.
+- [ ] **Footnote / Table-Heavy Book:** Noterefs open `$617 yj_note` popups with working backlinks; flattened tables and `<pre>` blocks preserve line breaks and never merge into adjacent paragraphs; `break-inside: avoid` keeps grouped blocks readable.
+- [ ] **`Standard Ebooks` Title:** High-craft EPUB 3.3 book converts cleanly without panic, preserves real `landmarks` / `page-list`, renders typography cleanly with Kindle system fonts, and navigates reliably end-to-end. *(Note: automated fetch of the 5 curated `Standard Ebooks` URLs remains opt-in with `sha256: null` because `standardebooks.org` returned HTTP 200 `application/xhtml+xml` instead of an `.epub` ZIP binary.)*
+
+---
+
+*End of Specification — M0–M4 Verified.*
