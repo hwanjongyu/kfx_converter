@@ -677,3 +677,52 @@ pub(super) fn detect_pagebreak_marker(e: &quick_xml::events::BytesStart<'_>) -> 
         None
     }
 }
+
+/// Returns `true` for Tier 3 embedded media elements whose inner fallback/player text
+/// must be stripped with a deduplicated `MEDIA_ELEMENT_UNSUPPORTED` warning.
+#[inline]
+pub(super) fn is_unsupported_media_tag(local_bytes: &[u8]) -> bool {
+    matches!(
+        local_bytes,
+        b"audio" | b"video" | b"canvas" | b"iframe" | b"object"
+    )
+}
+
+/// Returns `true` for elements silently stripped without emitting a warning
+/// (`<script>`, `<style>`, `<head>`, `<noscript>`).
+#[inline]
+pub(super) fn is_silent_ignore_tag(local_bytes: &[u8]) -> bool {
+    matches!(local_bytes, b"script" | b"style" | b"head" | b"noscript")
+}
+
+/// Returns `true` for `epub:switch` container tags (prefix stripped via `local_name`).
+#[inline]
+pub(super) fn is_epub_switch_tag(local_bytes: &[u8]) -> bool {
+    local_bytes == b"switch"
+}
+
+/// Returns `true` for `epub:case` branch tags.
+#[inline]
+pub(super) fn is_epub_case_tag(local_bytes: &[u8]) -> bool {
+    local_bytes == b"case"
+}
+
+/// Returns `true` for `epub:default` branch tags.
+#[inline]
+pub(super) fn is_epub_default_tag(local_bytes: &[u8]) -> bool {
+    local_bytes == b"default"
+}
+
+/// Extracts a non-empty trimmed `alttext` attribute value from a `<math>` element.
+pub(super) fn extract_math_alttext(e: &quick_xml::events::BytesStart<'_>) -> Option<String> {
+    for attr in e.attributes().flatten() {
+        if attr.key.as_ref().eq_ignore_ascii_case("alttext") {
+            let val = crate::epub::unescape_attr_value(&attr);
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}

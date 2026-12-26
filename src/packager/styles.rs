@@ -75,7 +75,7 @@ pub fn inherited_text_tokens(block_style: Option<&str>, include_size: bool) -> S
                 has_any = true;
             }
             "font_weight_normal" => bold_override = Some(false),
-            "small_caps" | "uppercase" | "lowercase" | "underline" => has_any = true,
+            "small_caps" | "uppercase" | "lowercase" | "underline" | "code" => has_any = true,
             _ if include_size && t.starts_with("font_size_") => has_any = true,
             _ if t.strip_prefix("color__").is_some_and(|hex| {
                 hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit())
@@ -104,7 +104,7 @@ pub fn inherited_text_tokens(block_style: Option<&str>, include_size: bool) -> S
                 emitted_bold = true;
                 "bold"
             }
-            "small_caps" | "uppercase" | "lowercase" | "underline" => t,
+            "small_caps" | "uppercase" | "lowercase" | "underline" | "code" => t,
             _ if include_size && t.starts_with("font_size_") => t,
             _ if last_color == Some(t) && !emitted_color => {
                 emitted_color = true;

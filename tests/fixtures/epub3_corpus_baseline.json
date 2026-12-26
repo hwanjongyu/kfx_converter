@@ -32,6 +32,7 @@
       "status": "EXPECTED_UNSUPPORTED",
       "warning_codes": [
         "EMBEDDED_FONT_SKIPPED",
+        "MEDIA_ELEMENT_UNSUPPORTED",
         "SCRIPTING_UNSUPPORTED"
       ]
     },
@@ -81,6 +82,7 @@
       "expected_tier": 3,
       "status": "EXPECTED_UNSUPPORTED",
       "warning_codes": [
+        "MEDIA_ELEMENT_UNSUPPORTED",
         "SCRIPTING_UNSUPPORTED"
       ]
     },
@@ -221,8 +223,10 @@
       "category": "svg-mathml",
       "corpus": "idpf-epub3-samples",
       "expected_tier": 2,
-      "status": "PASS",
-      "warning_codes": []
+      "status": "PASS_WITH_WARNINGS",
+      "warning_codes": [
+        "MATHML_UNSUPPORTED"
+      ]
     },
     "idpf-epub3-samples/mahabharata": {
       "category": "i18n-rtl-cjk-ruby",
@@ -281,6 +285,7 @@
       "expected_tier": 3,
       "status": "EXPECTED_UNSUPPORTED",
       "warning_codes": [
+        "MEDIA_ELEMENT_UNSUPPORTED",
         "SCRIPTING_UNSUPPORTED"
       ]
     },
@@ -298,7 +303,8 @@
       "status": "EXPECTED_UNSUPPORTED",
       "warning_codes": [
         "EMBEDDED_FONT_SKIPPED",
-        "FXL_NOT_SUPPORTED"
+        "FXL_NOT_SUPPORTED",
+        "INLINE_SVG_SKIPPED"
       ]
     },
     "idpf-epub3-samples/sous-le-vent_svg-in-spine": {
@@ -328,6 +334,7 @@
       "expected_tier": 2,
       "status": "PASS_WITH_WARNINGS",
       "warning_codes": [
+        "MEDIA_ELEMENT_UNSUPPORTED",
         "SCRIPTING_UNSUPPORTED"
       ]
     },
@@ -421,8 +428,10 @@
       "category": "svg-mathml",
       "corpus": "w3c-epub-tests",
       "expected_tier": 2,
-      "status": "PASS",
-      "warning_codes": []
+      "status": "PASS_WITH_WARNINGS",
+      "warning_codes": [
+        "MATHML_UNSUPPORTED"
+      ]
     },
     "w3c-epub-tests/cnt-svg-css": {
       "category": "svg-mathml",
@@ -437,8 +446,10 @@
       "category": "svg-mathml",
       "corpus": "w3c-epub-tests",
       "expected_tier": 2,
-      "status": "PASS",
-      "warning_codes": []
+      "status": "PASS_WITH_WARNINGS",
+      "warning_codes": [
+        "INLINE_SVG_SKIPPED"
+      ]
     },
     "w3c-epub-tests/cnt-svg-css-reference": {
       "category": "svg-mathml",
@@ -451,8 +462,10 @@
       "category": "svg-mathml",
       "corpus": "w3c-epub-tests",
       "expected_tier": 2,
-      "status": "PASS",
-      "warning_codes": []
+      "status": "PASS_WITH_WARNINGS",
+      "warning_codes": [
+        "INLINE_SVG_SKIPPED"
+      ]
     },
     "w3c-epub-tests/cnt-svg-support": {
       "category": "svg-mathml",
@@ -1807,22 +1820,28 @@
       "category": "core-media-types",
       "corpus": "w3c-epub-tests",
       "expected_tier": 3,
-      "status": "PASS",
-      "warning_codes": []
+      "status": "EXPECTED_UNSUPPORTED",
+      "warning_codes": [
+        "MEDIA_ELEMENT_UNSUPPORTED"
+      ]
     },
     "w3c-epub-tests/pub-cmt-mp4": {
       "category": "core-media-types",
       "corpus": "w3c-epub-tests",
       "expected_tier": 3,
-      "status": "PASS",
-      "warning_codes": []
+      "status": "EXPECTED_UNSUPPORTED",
+      "warning_codes": [
+        "MEDIA_ELEMENT_UNSUPPORTED"
+      ]
     },
     "w3c-epub-tests/pub-cmt-opus": {
       "category": "core-media-types",
       "corpus": "w3c-epub-tests",
       "expected_tier": 3,
-      "status": "PASS",
-      "warning_codes": []
+      "status": "EXPECTED_UNSUPPORTED",
+      "warning_codes": [
+        "MEDIA_ELEMENT_UNSUPPORTED"
+      ]
     },
     "w3c-epub-tests/pub-cmt-png": {
       "category": "core-media-types",
@@ -1886,6 +1905,7 @@
       "expected_tier": 3,
       "status": "EXPECTED_UNSUPPORTED",
       "warning_codes": [
+        "MEDIA_ELEMENT_UNSUPPORTED",
         "REMOTE_RESOURCES_SKIPPED"
       ]
     },
@@ -1965,6 +1985,7 @@
       "expected_tier": 3,
       "status": "EXPECTED_UNSUPPORTED",
       "warning_codes": [
+        "MEDIA_ELEMENT_UNSUPPORTED",
         "SCRIPTING_UNSUPPORTED"
       ]
     },
@@ -1974,6 +1995,7 @@
       "expected_tier": 3,
       "status": "EXPECTED_UNSUPPORTED",
       "warning_codes": [
+        "MEDIA_ELEMENT_UNSUPPORTED",
         "SCRIPTING_UNSUPPORTED"
       ]
     },
@@ -2001,6 +2023,7 @@
       "expected_tier": 3,
       "status": "EXPECTED_UNSUPPORTED",
       "warning_codes": [
+        "MEDIA_ELEMENT_UNSUPPORTED",
         "SCRIPTING_UNSUPPORTED"
       ]
     },
@@ -2010,6 +2033,7 @@
       "expected_tier": 3,
       "status": "EXPECTED_UNSUPPORTED",
       "warning_codes": [
+        "MEDIA_ELEMENT_UNSUPPORTED",
         "SCRIPTING_UNSUPPORTED"
       ]
     },
@@ -2056,6 +2080,7 @@
       "expected_tier": 3,
       "status": "EXPECTED_UNSUPPORTED",
       "warning_codes": [
+        "MEDIA_ELEMENT_UNSUPPORTED",
         "SCRIPTING_UNSUPPORTED"
       ]
     },
@@ -2111,6 +2136,7 @@
       "expected_tier": 3,
       "status": "EXPECTED_UNSUPPORTED",
       "warning_codes": [
+        "MEDIA_ELEMENT_UNSUPPORTED",
         "REMOTE_RESOURCES_SKIPPED",
         "SCRIPTING_UNSUPPORTED"
       ]
@@ -2121,6 +2147,7 @@
       "expected_tier": 3,
       "status": "EXPECTED_UNSUPPORTED",
       "warning_codes": [
+        "MEDIA_ELEMENT_UNSUPPORTED",
         "SCRIPTING_UNSUPPORTED"
       ]
     },
@@ -2149,7 +2176,7 @@
       "warning_codes": []
     }
   },
-  "generated_at": "2026-12-26T15:40:57Z",
+  "generated_at": "2026-12-26T15:52:58Z",
   "kfx_conv_version": "kfx-conv 0.1.5",
   "manifest_sha256": "b7079775aa52228f6e2c7dba51269b2fd9842edfd727b29218ccc9da45b8c645",
   "schema_version": 1,
@@ -2170,10 +2197,10 @@
         "PASS_WITH_WARNINGS": 2
       },
       "core-media-types": {
-        "EXPECTED_UNSUPPORTED": 1,
+        "EXPECTED_UNSUPPORTED": 4,
         "FAIL": 0,
         "PANIC": 0,
-        "PASS": 11,
+        "PASS": 8,
         "PASS_WITH_WARNINGS": 5
       },
       "css": {
@@ -2243,8 +2270,8 @@
         "EXPECTED_UNSUPPORTED": 0,
         "FAIL": 0,
         "PANIC": 0,
-        "PASS": 6,
-        "PASS_WITH_WARNINGS": 4
+        "PASS": 2,
+        "PASS_WITH_WARNINGS": 8
       },
       "template": {
         "EXPECTED_UNSUPPORTED": 0,
@@ -2259,23 +2286,23 @@
         "EXPECTED_UNSUPPORTED": 13,
         "FAIL": 0,
         "PANIC": 0,
-        "PASS": 17,
-        "PASS_WITH_WARNINGS": 15
+        "PASS": 16,
+        "PASS_WITH_WARNINGS": 16
       },
       "w3c-epub-tests": {
-        "EXPECTED_UNSUPPORTED": 96,
+        "EXPECTED_UNSUPPORTED": 99,
         "FAIL": 0,
         "PANIC": 0,
-        "PASS": 92,
-        "PASS_WITH_WARNINGS": 21
+        "PASS": 86,
+        "PASS_WITH_WARNINGS": 24
       }
     },
     "by_status": {
-      "EXPECTED_UNSUPPORTED": 109,
+      "EXPECTED_UNSUPPORTED": 112,
       "FAIL": 0,
       "PANIC": 0,
-      "PASS": 109,
-      "PASS_WITH_WARNINGS": 36
+      "PASS": 102,
+      "PASS_WITH_WARNINGS": 40
     },
     "by_tier": {
       "tier_1": {
@@ -2289,14 +2316,14 @@
         "EXPECTED_UNSUPPORTED": 0,
         "FAIL": 0,
         "PANIC": 0,
-        "PASS": 13,
-        "PASS_WITH_WARNINGS": 17
+        "PASS": 9,
+        "PASS_WITH_WARNINGS": 21
       },
       "tier_3": {
-        "EXPECTED_UNSUPPORTED": 109,
+        "EXPECTED_UNSUPPORTED": 112,
         "FAIL": 0,
         "PANIC": 0,
-        "PASS": 20,
+        "PASS": 17,
         "PASS_WITH_WARNINGS": 0
       }
     },

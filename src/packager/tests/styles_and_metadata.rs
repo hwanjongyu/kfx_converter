@@ -1601,3 +1601,76 @@ fn test_m2_lowercase_text_color_break_inside_and_writing_mode_direction() {
         );
     }
 }
+
+#[test]
+fn test_m3_pre_block_without_code_tag_emits_style_code() {
+    assert_eq!(
+        inherited_text_tokens(Some("pre code indent_none"), true),
+        "code"
+    );
+
+    let xhtml = r#"<html><body><pre>line 1
+line 2</pre></body></html>"#;
+    let blocks = crate::epub::parse_xhtml_blocks(xhtml);
+    assert_eq!(blocks.len(), 1);
+    let mut book = BookIR::default();
+    book.sections.push(Section {
+        id: "sec_pre".to_string(),
+        title: "Pre Test".to_string(),
+        blocks,
+        linear: true,
+    });
+
+    let mut packager = KfxPackager::new(&book, "EBOK");
+    let mut buf = Cursor::new(Vec::new());
+    packager.package(&mut buf).unwrap();
+    let raw = buf.into_inner();
+    let syms = decode_local_symbols_from_kfx_bytes(&raw);
+    let style_code_id = syms.get_id("style_code").expect("style_code symbol");
+
+    let mut found_code_event = false;
+    let sym_style_events = KfxSymbol::StyleEvents as u32;
+    let sym_style = KfxSymbol::Style as u32;
+    for ent in &packager.entities {
+        if ent.chunk_type != SYM_STORYLINE {
+            continue;
+        }
+        let Ok(vals) = crate::ion::IonReader::new(&ent.data).decode_all() else {
+            continue;
+        };
+        for v in &vals {
+            if let IonValue::Struct(fields) = v {
+                for (fk, fv) in fields {
+                    if *fk == KfxSymbol::ContentList as u32
+                        && let IonValue::List(items) = fv
+                    {
+                        for item in items {
+                            if let IonValue::Struct(item_fields) = item {
+                                for (ik, iv) in item_fields {
+                                    if *ik == sym_style_events
+                                        && let IonValue::List(evs) = iv
+                                    {
+                                        for ev in evs {
+                                            if let IonValue::Struct(ef) = ev
+                                                && ef.iter().any(|(ek, ev_v)| {
+                                                    *ek == sym_style
+                                                        && *ev_v == IonValue::Symbol(style_code_id)
+                                                })
+                                            {
+                                                found_code_event = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        found_code_event,
+        "<pre> without inner <code> must emit style_code style event"
+    );
+}

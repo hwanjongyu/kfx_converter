@@ -6,8 +6,10 @@ use std::path::Path;
 use super::helpers::{
     AnchorScope, BoundedTagStack, FootnoteElementRole, StyleFrameKind, TableFrame,
     cell_has_trailing_non_whitespace, classify_footnote_element, detect_pagebreak_marker,
-    is_anchor_target_tag, is_html_void_tag, is_non_body_nav, merge_blockquote_and_center_tokens,
-    push_unique_tokens, resolve_active_span_attrs, trim_cell_spans,
+    extract_math_alttext, is_anchor_target_tag, is_epub_case_tag, is_epub_default_tag,
+    is_epub_switch_tag, is_html_void_tag, is_non_body_nav, is_silent_ignore_tag,
+    is_unsupported_media_tag, merge_blockquote_and_center_tokens, push_unique_tokens,
+    resolve_active_span_attrs, trim_cell_spans,
 };
 use super::{
     MAX_LIST_DEPTH, MAX_TABLE_DEPTH, MAX_TAG_STACK_DEPTH, XhtmlLinkContext, finish_paragraph_spans,
@@ -32,6 +34,13 @@ pub(super) struct XhtmlParser<'a, 'w> {
 
     // Depth-bounded tag-name stacks (capped at MAX_TAG_STACK_DEPTH)
     ignore_stack: BoundedTagStack<Vec<u8>>,
+    switch_stack: BoundedTagStack<Vec<u8>>,
+    svg_stack: BoundedTagStack<Vec<u8>>,
+    svg_href_stack: BoundedTagStack<(Vec<u8>, Option<String>)>,
+    svg_had_raster_image: bool,
+    warned_inline_svg: bool,
+    warned_mathml: bool,
+    warned_media_element: bool,
     footnote_wrapper_stack: BoundedTagStack<Vec<u8>>,
     footnote_stack: BoundedTagStack<Vec<u8>>,
     backlink_stack: BoundedTagStack<Vec<u8>>,
@@ -103,6 +112,13 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
             blocks: Vec::new(),
             footnotes: HashMap::new(),
             ignore_stack: BoundedTagStack::new(),
+            switch_stack: BoundedTagStack::new(),
+            svg_stack: BoundedTagStack::new(),
+            svg_href_stack: BoundedTagStack::new(),
+            svg_had_raster_image: false,
+            warned_inline_svg: false,
+            warned_mathml: false,
+            warned_media_element: false,
             footnote_wrapper_stack: BoundedTagStack::new(),
             footnote_stack: BoundedTagStack::new(),
             backlink_stack: BoundedTagStack::new(),
@@ -142,6 +158,42 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
             in_li: false,
             list_overflow_depth: 0,
             next_block_seq: 0,
+        }
+    }
+
+    fn emit_warning(&mut self, msg: String) {
+        if let Some(collector) = self.warnings.as_deref_mut() {
+            collector.push(msg);
+        }
+    }
+
+    fn warn_inline_svg_once(&mut self) {
+        if !self.warned_inline_svg {
+            self.warned_inline_svg = true;
+            self.emit_warning(
+                "INLINE_SVG_SKIPPED: inline <svg> without raster <image> skipped".to_string(),
+            );
+        }
+    }
+
+    fn warn_mathml_once(&mut self) {
+        if !self.warned_mathml {
+            self.warned_mathml = true;
+            self.emit_warning(
+                "MATHML_UNSUPPORTED: inline <math> is not natively supported in reflowable KFX"
+                    .to_string(),
+            );
+        }
+    }
+
+    fn warn_media_element_once(&mut self, tag: &[u8]) {
+        if !self.warned_media_element {
+            self.warned_media_element = true;
+            let tag_name = String::from_utf8_lossy(tag);
+            self.emit_warning(format!(
+                "MEDIA_ELEMENT_UNSUPPORTED: embedded media element <{}> is not supported in reflowable KFX",
+                tag_name
+            ));
         }
     }
 
@@ -186,19 +238,19 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
             match ev {
                 Ok(Event::Start(ref e)) => self.handle_start(e),
                 Ok(Event::Text(ref e)) => {
-                    if self.ignore_stack.is_empty() {
+                    if self.ignore_stack.is_empty() && self.svg_stack.is_empty() {
                         let text = crate::epub::unescape_xml_or_html(e);
                         self.handle_text_chunk(&text);
                     }
                 }
                 Ok(Event::GeneralRef(ref e)) => {
-                    if self.ignore_stack.is_empty() {
+                    if self.ignore_stack.is_empty() && self.svg_stack.is_empty() {
                         let text = crate::epub::decode_general_ref(e);
                         self.handle_text_chunk(&text);
                     }
                 }
                 Ok(Event::CData(ref e)) => {
-                    if self.ignore_stack.is_empty() {
+                    if self.ignore_stack.is_empty() && self.svg_stack.is_empty() {
                         let text = e.html_content();
                         self.handle_text_chunk(&text);
                     }
@@ -1040,7 +1092,27 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
             Self::lower_tag_bytes(tag_raw.as_ref().as_bytes(), &mut tag_stack, &mut tag_heap);
         let inside_cell = self.in_table_cell();
 
+        if !self.svg_stack.is_empty() {
+            if matches!(local_bytes, b"image" | b"img") {
+                self.handle_void_img(e, inside_cell);
+            }
+            return;
+        }
+
         match local_bytes {
+            b"svg" => {
+                self.warn_inline_svg_once();
+            }
+            b"math" => {
+                if let Some(alt) = extract_math_alttext(e) {
+                    self.handle_text_chunk(&alt);
+                }
+                self.warn_mathml_once();
+            }
+            _ if is_unsupported_media_tag(local_bytes) => {
+                self.warn_media_element_once(local_bytes);
+            }
+            _ if is_silent_ignore_tag(local_bytes) => {}
             b"td" | b"th" => {
                 if self.table_overflow_depth == 0
                     && self.table_stack.last().is_some_and(|t| t.in_cell)
@@ -1356,7 +1428,21 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
 
         let img_own_id = Self::extract_id_attr(e);
         let attrs = resolve_active_span_attrs(&self.style_stack);
-        if let Some(mut img_block) = self.parse_image_block(e, Some(String::new()), attrs.href) {
+        let effective_href = if !self.svg_stack.is_empty() {
+            self.svg_href_stack
+                .as_slice()
+                .iter()
+                .rev()
+                .find_map(|(_, h)| h.clone())
+                .or(attrs.href)
+        } else {
+            attrs.href
+        };
+        if let Some(mut img_block) = self.parse_image_block(e, Some(String::new()), effective_href)
+        {
+            if !self.svg_stack.is_empty() {
+                self.svg_had_raster_image = true;
+            }
             self.flush_open_ruby(false);
             if self.in_heading {
                 self.flush_current_span();
@@ -1471,11 +1557,68 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
         let local_bytes =
             Self::lower_tag_bytes(tag_raw.as_ref().as_bytes(), &mut tag_stack, &mut tag_heap);
 
-        if !self.ignore_stack.is_empty()
-            || matches!(local_bytes, b"script" | b"style" | b"head")
-            || is_non_body_nav(local_bytes, e)
-        {
+        if !self.ignore_stack.is_empty() {
             self.ignore_stack.push(local_bytes.to_vec());
+            return;
+        }
+        if !self.svg_stack.is_empty() {
+            match local_bytes {
+                b"svg" => self.svg_stack.push(local_bytes.to_vec()),
+                b"script" | b"style" | b"noscript" => {
+                    self.ignore_stack.push(local_bytes.to_vec());
+                }
+                b"a" => {
+                    let mut raw_href: Option<String> = None;
+                    let mut raw_xlink_href: Option<String> = None;
+                    for attr in e.attributes().flatten() {
+                        match attr.key.as_ref() {
+                            "href" => raw_href = Some(crate::epub::unescape_attr_value(&attr)),
+                            "xlink:href" => {
+                                raw_xlink_href = Some(crate::epub::unescape_attr_value(&attr));
+                            }
+                            _ => {}
+                        }
+                    }
+                    let norm_href = raw_href
+                        .or(raw_xlink_href)
+                        .and_then(|v| normalize_span_href(&v, self.link_ctx));
+                    self.svg_href_stack.push((local_bytes.to_vec(), norm_href));
+                }
+                _ => {}
+            }
+            return;
+        }
+        if is_silent_ignore_tag(local_bytes) || is_non_body_nav(local_bytes, e) {
+            self.ignore_stack.push(local_bytes.to_vec());
+            return;
+        }
+        if local_bytes == b"svg" {
+            self.svg_had_raster_image = false;
+            self.svg_stack.push(local_bytes.to_vec());
+            return;
+        }
+        if local_bytes == b"math" {
+            if let Some(alt) = extract_math_alttext(e) {
+                self.handle_text_chunk(&alt);
+            }
+            self.warn_mathml_once();
+            self.ignore_stack.push(local_bytes.to_vec());
+            return;
+        }
+        if is_unsupported_media_tag(local_bytes) {
+            self.warn_media_element_once(local_bytes);
+            self.ignore_stack.push(local_bytes.to_vec());
+            return;
+        }
+        if is_epub_switch_tag(local_bytes) {
+            self.switch_stack.push(local_bytes.to_vec());
+            return;
+        }
+        if is_epub_case_tag(local_bytes) && !self.switch_stack.is_empty() {
+            self.ignore_stack.push(local_bytes.to_vec());
+            return;
+        }
+        if is_epub_default_tag(local_bytes) && !self.switch_stack.is_empty() {
             return;
         }
 
@@ -1924,6 +2067,7 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                 let mut raw_href: Option<String> = None;
                 let mut raw_xlink_href: Option<String> = None;
                 let mut anchor = None;
+                let mut css_id_attr: Option<String> = None;
                 let mut is_noteref = false;
                 let mut is_backlink_a = false;
                 let mut class_attr: Option<String> = None;
@@ -1936,6 +2080,9 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                     } else if key == "id" || key == "name" {
                         let v = crate::epub::unescape_attr_value(&attr).trim().to_string();
                         if !v.is_empty() {
+                            if key == "id" {
+                                css_id_attr = Some(v.clone());
+                            }
                             anchor = Some(v);
                         }
                     } else if key == "class" {
@@ -1975,7 +2122,7 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                     .and_then(|v| normalize_span_href(&v, self.link_ctx));
                 let mut css_tokens = self.element_style_tokens(local_bytes, e);
                 if href.is_some() && self.css.has_link_pseudo() {
-                    let id_opt = anchor.as_deref();
+                    let id_opt = css_id_attr.as_deref();
                     let bypass_link_cache = id_opt
                         .is_some_and(|id| self.css.has_matching_id_selector(id))
                         || self.css.has_matching_combinator_target(
@@ -2760,8 +2907,49 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
         }
 
         if !self.ignore_stack.is_empty() {
-            self.ignore_stack
+            let popped = self
+                .ignore_stack
                 .pop_matching(|t| t.as_slice() == local_bytes);
+            // Recover cleanly from malformed `<switch><case>...unclosed...</switch>`.
+            if !popped
+                && is_epub_switch_tag(local_bytes)
+                && !self.switch_stack.is_empty()
+                && self
+                    .ignore_stack
+                    .as_slice()
+                    .first()
+                    .is_some_and(|t| is_epub_case_tag(t.as_slice()))
+            {
+                self.ignore_stack.clear();
+                self.switch_stack
+                    .pop_matching(|t| is_epub_switch_tag(t.as_slice()));
+            }
+            return;
+        }
+        if !self.svg_stack.is_empty() {
+            if local_bytes == b"svg" {
+                self.svg_stack.pop_matching(|t| t.as_slice() == local_bytes);
+                if self.svg_stack.is_empty() {
+                    self.svg_href_stack.clear();
+                    if !self.svg_had_raster_image {
+                        self.warn_inline_svg_once();
+                    }
+                    self.svg_had_raster_image = false;
+                }
+            } else if local_bytes == b"a" {
+                self.svg_href_stack
+                    .pop_matching(|(t, _)| t.as_slice() == local_bytes);
+            }
+            return;
+        }
+        if is_epub_switch_tag(local_bytes) {
+            self.switch_stack
+                .pop_matching(|t| is_epub_switch_tag(t.as_slice()));
+            return;
+        }
+        if (is_epub_case_tag(local_bytes) || is_epub_default_tag(local_bytes))
+            && !self.switch_stack.is_empty()
+        {
             return;
         }
 
@@ -3208,6 +3396,14 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
         }
         if !self.current_list_item_blocks.is_empty() {
             self.blocks.append(&mut self.current_list_item_blocks);
+        }
+        if !self.svg_stack.is_empty() {
+            self.svg_stack.clear();
+            self.svg_href_stack.clear();
+            if !self.svg_had_raster_image {
+                self.warn_inline_svg_once();
+            }
+            self.svg_had_raster_image = false;
         }
         if !self.footnote_stack.is_empty() {
             self.footnote_stack.clear();

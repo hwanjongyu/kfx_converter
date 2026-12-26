@@ -2531,3 +2531,267 @@ fn test_m2_style_cache_no_collision_for_id_and_combinators() {
         "{other}"
     );
 }
+
+#[test]
+fn test_m3_anchor_name_does_not_match_id_link_pseudo_selector() {
+    let mut css = crate::css::CssStylesheet::new();
+    css.add_css("a#special:link { font-weight: bold; }");
+    let xhtml = r##"<html><body>
+      <p><a name="special" href="#x">NameOnly</a></p>
+      <p><a id="special" href="#x">RealId</a></p>
+      <p><a name="special" id="other" href="#x">Both</a></p>
+    </body></html>"##;
+
+    let href_to_id = HashMap::new();
+    let cache = crate::css::ElementStyleCache::new();
+    let (blocks, _fns, _pbs, _meta) =
+        super::parse_xhtml_with_css_context_cache_warnings_and_doc_meta(
+            xhtml,
+            &href_to_id,
+            None,
+            &css,
+            None,
+            Some(&cache),
+            None,
+        );
+
+    let span_style_of = |text: &str| -> String {
+        blocks
+            .iter()
+            .find_map(|b| match b {
+                Block::Paragraph { spans, .. } => spans
+                    .iter()
+                    .find(|s| s.text == text)
+                    .and_then(|s| s.style.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    };
+
+    assert!(
+        !span_style_of("NameOnly").contains("link_unvisited_bold"),
+        "name='special' must not match a#special:link"
+    );
+    assert!(
+        span_style_of("RealId").contains("link_unvisited_bold"),
+        "id='special' must match a#special:link"
+    );
+    assert!(
+        !span_style_of("Both").contains("link_unvisited_bold"),
+        "name='special' with id='other' must not match a#special:link"
+    );
+}
+
+#[test]
+fn test_m3_epub_switch_renders_only_default_including_nested_and_malformed() {
+    let css = crate::css::CssStylesheet::new();
+    let xhtml = r#"<html xmlns:epub="http://www.idpf.org/2007/ops"><body>
+      <epub:switch>
+        <epub:case required-namespace="http://www.w3.org/1998/Math/MathML">
+          <p>Skipped outer case</p>
+        </epub:case>
+        <epub:default>
+          <p>Outer default</p>
+          <epub:switch>
+            <epub:case required-namespace="http://example.com"><p>Skipped inner case</p></epub:case>
+            <epub:default><p>Inner default</p></epub:default>
+          </epub:switch>
+        </epub:default>
+      </epub:switch>
+      <epub:switch>
+        <epub:case required-namespace="http://example.com"><p>Unclosed case</p>
+      </epub:switch>
+      <p>After malformed switch</p>
+      <epub:switch><epub:case/><epub:default/></epub:switch>
+      <p>After empty switch</p>
+    </body></html>"#;
+
+    let res = parse_xhtml_with_warnings(xhtml, &HashMap::new(), &css, None);
+    assert!(res.warnings.is_empty(), "warnings={:?}", res.warnings);
+
+    let all_text: String = res
+        .blocks
+        .iter()
+        .map(|b| b.plain_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(all_text.contains("Outer default"), "{all_text}");
+    assert!(all_text.contains("Inner default"), "{all_text}");
+    assert!(all_text.contains("After malformed switch"), "{all_text}");
+    assert!(all_text.contains("After empty switch"), "{all_text}");
+    assert!(!all_text.contains("Skipped outer case"), "{all_text}");
+    assert!(!all_text.contains("Skipped inner case"), "{all_text}");
+    assert!(!all_text.contains("Unclosed case"), "{all_text}");
+}
+
+#[test]
+fn test_m3_svg_cover_preserved_and_vector_text_suppressed_with_dedup_warning() {
+    let css = crate::css::CssStylesheet::new();
+    let mut href_to_id = HashMap::new();
+    href_to_id.insert("cover.jpg".to_string(), "img_cover".to_string());
+    href_to_id.insert("poster.png".to_string(), "img_poster".to_string());
+
+    // 1. Raster cover SVG emits Block::Image with zero INLINE_SVG_SKIPPED warning.
+    let cover_xhtml = r#"<html xmlns:xlink="http://www.w3.org/1999/xlink"><body>
+      <svg viewBox="0 0 100 100">
+        <a xlink:href="ch1.xhtml"><image xlink:href="cover.jpg" width="100" height="100"/></a>
+      </svg>
+    </body></html>"#;
+    let cover_res = parse_xhtml_with_warnings(cover_xhtml, &href_to_id, &css, None);
+    assert!(
+        cover_res.warnings.is_empty(),
+        "cover SVG must not warn: {:?}",
+        cover_res.warnings
+    );
+    assert_eq!(cover_res.blocks.len(), 1);
+    match &cover_res.blocks[0] {
+        Block::Image {
+            resource_id, href, ..
+        } => {
+            assert_eq!(resource_id, "img_cover");
+            assert_eq!(href.as_deref(), Some("ch1.xhtml"));
+        }
+        other => panic!("expected Block::Image, got {other:?}"),
+    }
+
+    // 2. Vector SVG with <text>/<title>/<desc> suppresses all text and deduplicates warning.
+    let vec_xhtml = r#"<html><body>
+      <p>Before</p>
+      <svg><title>TitleLeak</title><desc>DescLeak</desc><text>TextLeak</text></svg>
+      <svg/>
+      <p>After</p>
+    </body></html>"#;
+    let vec_res = parse_xhtml_with_warnings(vec_xhtml, &href_to_id, &css, None);
+    let vec_text: String = vec_res
+        .blocks
+        .iter()
+        .map(|b| b.plain_text())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(vec_text.contains("Before") && vec_text.contains("After"));
+    assert!(!vec_text.contains("TitleLeak"), "{vec_text}");
+    assert!(!vec_text.contains("DescLeak"), "{vec_text}");
+    assert!(!vec_text.contains("TextLeak"), "{vec_text}");
+    let svg_warns: Vec<&String> = vec_res
+        .warnings
+        .iter()
+        .filter(|w| w.contains("INLINE_SVG_SKIPPED"))
+        .collect();
+    assert_eq!(svg_warns.len(), 1, "warnings={:?}", vec_res.warnings);
+
+    // 3. SVG containing BOTH <image> and <text> preserves image, suppresses text, does not warn.
+    let mixed_xhtml = r#"<html xmlns:xlink="http://www.w3.org/1999/xlink"><body>
+      <svg>
+        <image href="poster.png"/>
+        <text>OverlayLeak</text>
+        <title>OverlayTitle</title>
+      </svg>
+    </body></html>"#;
+    let mixed_res = parse_xhtml_with_warnings(mixed_xhtml, &href_to_id, &css, None);
+    assert!(
+        mixed_res.warnings.is_empty(),
+        "mixed SVG with raster <image> must not emit INLINE_SVG_SKIPPED: {:?}",
+        mixed_res.warnings
+    );
+    assert_eq!(mixed_res.blocks.len(), 1);
+    assert!(matches!(
+        &mixed_res.blocks[0],
+        Block::Image { resource_id, .. } if resource_id == "img_poster"
+    ));
+
+    // 4. Unclosed vector <svg> at EOF emits INLINE_SVG_SKIPPED and suppresses text.
+    let unclosed_xhtml = r#"<html><body><p>Ok</p><svg><text>EofLeak</text>"#;
+    let unclosed_res = parse_xhtml_with_warnings(unclosed_xhtml, &href_to_id, &css, None);
+    let unclosed_text: String = unclosed_res
+        .blocks
+        .iter()
+        .map(|b| b.plain_text())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(!unclosed_text.contains("EofLeak"), "{unclosed_text}");
+    assert_eq!(
+        unclosed_res
+            .warnings
+            .iter()
+            .filter(|w| w.contains("INLINE_SVG_SKIPPED"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn test_m3_mathml_alttext_and_zero_leak_with_dedup_warning() {
+    let css = crate::css::CssStylesheet::new();
+    let xhtml = r#"<html><body>
+      <p>Eq1: <math alttext="E = mc^2"><mi>E</mi><mo>=</mo><mi>m</mi><msup><mi>c</mi><mn>2</mn></msup></math>.</p>
+      <p>Eq2: <math><mi>x</mi><mo>+</mo><mn>1</mn></math>.</p>
+      <p>Eq3: <math alttext="a &lt; b"/>.</p>
+      <math/>
+    </body></html>"#;
+
+    let res = parse_xhtml_with_warnings(xhtml, &HashMap::new(), &css, None);
+    let texts: Vec<String> = res.blocks.iter().map(|b| b.plain_text()).collect();
+    assert_eq!(texts, vec!["Eq1: E = mc^2.", "Eq2: .", "Eq3: a < b."]);
+    let math_warns: Vec<&String> = res
+        .warnings
+        .iter()
+        .filter(|w| w.contains("MATHML_UNSUPPORTED"))
+        .collect();
+    assert_eq!(math_warns.len(), 1, "warnings={:?}", res.warnings);
+}
+
+#[test]
+fn test_m3_embedded_media_and_noscript_strip_zero_text_with_warnings() {
+    let css = crate::css::CssStylesheet::new();
+
+    // 1. <noscript> is silently stripped (no warning, matching <script>).
+    let noscript_xhtml = r#"<html><body><p>Visible</p><noscript><p>NoScriptLeak</p></noscript><noscript/></body></html>"#;
+    let noscript_res = parse_xhtml_with_warnings(noscript_xhtml, &HashMap::new(), &css, None);
+    assert!(
+        noscript_res.warnings.is_empty(),
+        "warnings={:?}",
+        noscript_res.warnings
+    );
+    let noscript_text: String = noscript_res
+        .blocks
+        .iter()
+        .map(|b| b.plain_text())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(noscript_text, "Visible");
+
+    // 2. <audio>, <video>, <canvas>, <iframe>, <object> leak zero text and emit 1 dedup warning.
+    let media_xhtml = r#"<html><body>
+      <p>Start</p>
+      <audio controls="controls">AudioFallback</audio>
+      <video>VideoFallback</video>
+      <canvas>CanvasFallback</canvas>
+      <iframe src="x.html">IframeFallback</iframe>
+      <object data="x.swf"><param name="a" value="b"/>ObjectFallback</object>
+      <audio/><video/><canvas/><iframe/><object/>
+      <p>End</p>
+    </body></html>"#;
+    let media_res = parse_xhtml_with_warnings(media_xhtml, &HashMap::new(), &css, None);
+    let media_text: String = media_res
+        .blocks
+        .iter()
+        .map(|b| b.plain_text())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(media_text, "Start End");
+    for leak in [
+        "AudioFallback",
+        "VideoFallback",
+        "CanvasFallback",
+        "IframeFallback",
+        "ObjectFallback",
+    ] {
+        assert!(!media_text.contains(leak), "{media_text}");
+    }
+    let media_warns: Vec<&String> = media_res
+        .warnings
+        .iter()
+        .filter(|w| w.contains("MEDIA_ELEMENT_UNSUPPORTED"))
+        .collect();
+    assert_eq!(media_warns.len(), 1, "warnings={:?}", media_res.warnings);
+}
