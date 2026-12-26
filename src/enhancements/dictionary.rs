@@ -319,7 +319,7 @@ fn ends_in_single_vowel_consonant(s: &str) -> bool {
     }
     let last = bytes[len - 1];
     let prev = bytes[len - 2];
-    if !last.is_ascii_alphabetic() || is_ascii_vowel(last) || matches!(last, b'w' | b'x' | b'y') {
+    if !last.is_ascii_alphabetic() || is_ascii_vowel(last) || matches!(last, b'w'..=b'y') {
         return false;
     }
     if !is_ascii_vowel(prev) {
@@ -1776,7 +1776,7 @@ mod prop_tests {
             let expected = bytes.len() >= 2
                 && bytes[bytes.len() - 1].is_ascii_alphabetic()
                 && !is_ascii_vowel(bytes[bytes.len() - 1])
-                && !matches!(bytes[bytes.len() - 1], b'w' | b'x' | b'y')
+                && !matches!(bytes[bytes.len() - 1], b'w'..=b'y')
                 && is_ascii_vowel(bytes[bytes.len() - 2])
                 && (bytes.len() == 2 || !is_ascii_vowel(bytes[bytes.len() - 3]));
             prop_assert_eq!(res, expected);
