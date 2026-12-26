@@ -80,6 +80,23 @@ fn resolve_in_place_kfx_under_docs(
     Some(in_place)
 }
 
+fn derive_safe_book_title(kfx_source: &Path, book_title: &str) -> String {
+    kfx_source
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(sanitize_filename)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| sanitize_filename(book_title))
+}
+
+fn is_readonly_or_erofs(err: &std::io::Error, include_permission_denied: bool) -> bool {
+    let readonly = err.kind() == std::io::ErrorKind::ReadOnlyFilesystem
+        || (include_permission_denied && err.kind() == std::io::ErrorKind::PermissionDenied);
+    #[cfg(unix)]
+    let readonly = readonly || err.raw_os_error() == Some(libc::EROFS);
+    readonly
+}
+
 /// Computes the `.sdr` directory path that `sync_to_device` will deploy to for
 /// `(device_root, kfx_source, book_title)`, matching both flat and in-place subfolder targets.
 pub(crate) fn expected_sync_sdr_dir(
@@ -92,12 +109,7 @@ pub(crate) fn expected_sync_sdr_dir(
     if let Some(in_place) = resolve_in_place_kfx_under_docs(device_root, &docs_dir, kfx_source) {
         return in_place.with_extension("sdr");
     }
-    let safe_title = kfx_source
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .map(sanitize_filename)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| sanitize_filename(book_title));
+    let safe_title = derive_safe_book_title(kfx_source, book_title);
     let sdr_name = format!("{}.sdr", safe_title);
     join_path_or_gio_uri(&docs_dir, &sdr_name).unwrap_or_else(|_| docs_dir.join(sdr_name))
 }
@@ -130,7 +142,7 @@ pub fn sync_to_device(
     cover_jpeg: Option<&[u8]>,
     kll_bytes: Option<&[u8]>,
 ) -> Result<PathBuf, SyncError> {
-    let _sync_lock = DEVICE_SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _sync_lock = crate::util::lock_unpoisoned(&DEVICE_SYNC_LOCK);
 
     let docs_dir = join_path_or_gio_uri(device_root, "documents")
         .map_err(|e| SyncError::SecurityViolation(e.to_string()))?;
@@ -158,14 +170,7 @@ pub fn sync_to_device(
                         ensure_non_symlink_dir(&docs_dir)
                     };
                     if let Err(create_err) = create_res {
-                        let is_readonly_err =
-                            matches!(create_err.kind(), std::io::ErrorKind::ReadOnlyFilesystem);
-                        #[cfg(unix)]
-                        let is_readonly_err =
-                            is_readonly_err || create_err.raw_os_error() == Some(libc::EROFS);
-                        if create_err.kind() == std::io::ErrorKind::PermissionDenied
-                            || is_readonly_err
-                        {
+                        if is_readonly_or_erofs(&create_err, true) {
                             return Err(SyncError::SecurityViolation(create_err.to_string()));
                         }
                         return Err(SyncError::Io(create_err));
@@ -212,14 +217,7 @@ pub fn sync_to_device(
             {
                 Ok(_probe) => {} // auto-deleted on drop
                 Err(e) => {
-                    let is_readonly_err = matches!(
-                        e.kind(),
-                        std::io::ErrorKind::PermissionDenied
-                            | std::io::ErrorKind::ReadOnlyFilesystem
-                    );
-                    #[cfg(unix)]
-                    let is_readonly_err = is_readonly_err || e.raw_os_error() == Some(libc::EROFS);
-                    if is_readonly_err {
+                    if is_readonly_or_erofs(&e, true) {
                         return Err(SyncError::SecurityViolation(
                             "Kindle storage is mounted read-only (likely due to an unclean USB disconnect). Please reconnect the Kindle USB cable.".to_string(),
                         ));
@@ -230,12 +228,7 @@ pub fn sync_to_device(
         }
     }
 
-    let safe_title = kfx_source
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .map(sanitize_filename)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| sanitize_filename(book_title));
+    let safe_title = derive_safe_book_title(kfx_source, book_title);
     let safe_asin = sanitize_asin(asin);
     let safe_cid = content_id.and_then(sanitize_sidecar_stem);
 
@@ -412,7 +405,7 @@ pub fn prepare_destination_for_overwrite(dst: &Path) {
 /// SYNCHRONIZE CACHE commands cause Kindle's USB gadget driver (fsg) to stall on slow eMMC
 /// and trigger "capacity change from N to 0" (medium drop / disconnect).
 pub fn copy_file(src: &Path, dst: &Path) -> Result<(), SyncError> {
-    let _sync_lock = DEVICE_SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _sync_lock = crate::util::lock_unpoisoned(&DEVICE_SYNC_LOCK);
     copy_file_unlocked(src, dst)
 }
 
@@ -470,7 +463,7 @@ pub fn execute_gio_copy_with_timeout(
 
 /// Writes raw bytes to device, using a temporary file and `gio copy` if on MTP.
 pub fn write_bytes(dst: &Path, data: &[u8]) -> Result<(), SyncError> {
-    let _sync_lock = DEVICE_SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _sync_lock = crate::util::lock_unpoisoned(&DEVICE_SYNC_LOCK);
     write_bytes_unlocked(dst, data)
 }
 

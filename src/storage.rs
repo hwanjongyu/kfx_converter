@@ -18,6 +18,44 @@ use std::time::{Duration, Instant};
 /// are strictly serialized to prevent filesystem corruption, USB FIFO stalls, and MTP deadlocks.
 pub(crate) static DEVICE_SYNC_LOCK: Mutex<()> = Mutex::new(());
 
+#[inline]
+pub(crate) fn io_denied(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, msg.into())
+}
+
+#[inline]
+pub(crate) fn refuse_symlink(label: &str, path: &Path) -> io::Error {
+    io_denied(format!("Refusing symlink {label}: {path:?}"))
+}
+
+#[inline]
+pub(crate) fn ignore_not_found(res: io::Result<()>) -> io::Result<()> {
+    match res {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+#[inline]
+pub(crate) fn gio_uri_utf8(path: &Path) -> io::Result<&str> {
+    path.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("GIO URI {:?} is not valid UTF-8", path),
+        )
+    })
+}
+
+#[inline]
+fn is_invalid_path_segment(seg: &str) -> bool {
+    seg.is_empty()
+        || seg == "."
+        || seg == ".."
+        || seg.contains('/')
+        || seg.contains('\\')
+        || seg.contains('\0')
+}
+
 /// Returns `true` when `path` uses a GIO/MTP virtual URI scheme (`mtp://` or `gio://`).
 pub(crate) fn is_gio_uri(path: &Path) -> bool {
     let s = path.to_string_lossy();
@@ -87,13 +125,7 @@ pub(crate) fn is_mtp_path(path: &Path) -> bool {
 
 /// Percent-encodes a single validated path segment for `mtp://` / `gio://` URIs.
 pub(crate) fn encode_gio_uri_segment(segment: &str) -> io::Result<String> {
-    if segment.is_empty()
-        || segment == "."
-        || segment == ".."
-        || segment.contains('/')
-        || segment.contains('\\')
-        || segment.contains('\0')
-    {
+    if is_invalid_path_segment(segment) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("Invalid GIO URI segment {:?}", segment),
@@ -120,17 +152,8 @@ pub(crate) fn validate_gio_uri_segment_raw(seg: &str) -> io::Result<()> {
         ));
     }
     let decoded = crate::util::decode_percent(seg);
-    if decoded.is_empty()
-        || decoded == "."
-        || decoded == ".."
-        || decoded.contains('/')
-        || decoded.contains('\\')
-        || decoded.contains('\0')
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("Unsafe GIO URI segment {:?}", seg),
-        ));
+    if is_invalid_path_segment(&decoded) {
+        return Err(io_denied(format!("Unsafe GIO URI segment {:?}", seg)));
     }
     Ok(())
 }
@@ -166,17 +189,8 @@ pub(crate) fn validate_gio_uri_prefix(uri: &str, require_path_segments: bool) ->
         ));
     }
     let decoded_auth = crate::util::decode_percent(authority);
-    if decoded_auth.is_empty()
-        || decoded_auth == "."
-        || decoded_auth == ".."
-        || decoded_auth.contains('/')
-        || decoded_auth.contains('\\')
-        || decoded_auth.contains('\0')
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("Unsafe GIO URI authority in {:?}", uri),
-        ));
+    if is_invalid_path_segment(&decoded_auth) {
+        return Err(io_denied(format!("Unsafe GIO URI authority in {:?}", uri)));
     }
     match path_opt {
         Some(path_part) => {
@@ -199,24 +213,13 @@ pub(crate) fn validate_gio_uri_prefix(uri: &str, require_path_segments: bool) ->
 /// or a `mtp://` / `gio://` URI (percent-encoding the segment for GIO).
 pub(crate) fn join_path_or_gio_uri(base: &Path, segment: &str) -> io::Result<PathBuf> {
     if is_gio_uri(base) {
-        let base_str = base.to_str().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("GIO URI {:?} is not valid UTF-8", base),
-            )
-        })?;
+        let base_str = gio_uri_utf8(base)?;
         let base_trimmed = base_str.strip_suffix('/').unwrap_or(base_str);
         validate_gio_uri_prefix(base_trimmed, false)?;
         let encoded = encode_gio_uri_segment(segment)?;
         Ok(PathBuf::from(format!("{base_trimmed}/{encoded}")))
     } else {
-        if segment.is_empty()
-            || segment == "."
-            || segment == ".."
-            || segment.contains('/')
-            || segment.contains('\\')
-            || segment.contains('\0')
-        {
+        if is_invalid_path_segment(segment) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("Invalid path segment {:?}", segment),
@@ -361,43 +364,55 @@ pub(crate) fn execute_gio_copy_with_timeout_io(
     execute_gio_copy_with_timeout(src, dst, timeout).map_err(io::Error::other)
 }
 
+fn run_gio_cmd_with_timeout(
+    label: &str,
+    args: &[&str],
+    target: &Path,
+    timeout: Duration,
+) -> io::Result<Output> {
+    let mut cmd = Command::new("gio");
+    cmd.args(args).arg("--").arg(target);
+    run_command_with_timeout(label, &mut cmd, timeout).map_err(io::Error::other)
+}
+
+fn gio_status_error(kind: io::ErrorKind, label: &str, target: &Path, output: &Output) -> io::Error {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    io::Error::new(
+        kind,
+        format!(
+            "{label} failed for {target:?} (status {:?}): {}",
+            output.status.code(),
+            stderr.trim()
+        ),
+    )
+}
+
 /// Executes `gio mkdir -p -- <dir>` under a bounded watchdog timeout.
 pub(crate) fn run_gio_mkdir_with_timeout(dir: &Path, timeout: Duration) -> io::Result<()> {
-    let mut cmd = Command::new("gio");
-    cmd.arg("mkdir").arg("-p").arg("--").arg(dir);
-    let output =
-        run_command_with_timeout("gio mkdir", &mut cmd, timeout).map_err(io::Error::other)?;
+    let output = run_gio_cmd_with_timeout("gio mkdir", &["mkdir", "-p"], dir, timeout)?;
     if output.status.success() || dir.is_dir() {
         Ok(())
     } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        Err(io::Error::other(format!(
-            "gio mkdir -p failed for {:?} (status {:?}): {}",
+        Err(gio_status_error(
+            io::ErrorKind::Other,
+            "gio mkdir -p",
             dir,
-            output.status.code(),
-            stderr.trim()
-        )))
+            &output,
+        ))
     }
 }
 
 /// Executes `gio info -- <uri>` under a bounded watchdog timeout.
 pub(crate) fn run_gio_info_with_timeout(uri: &Path, timeout: Duration) -> io::Result<()> {
-    let mut cmd = Command::new("gio");
-    cmd.arg("info").arg("--").arg(uri);
-    let output =
-        run_command_with_timeout("gio info", &mut cmd, timeout).map_err(io::Error::other)?;
+    let output = run_gio_cmd_with_timeout("gio info", &["info"], uri, timeout)?;
     if output.status.success() {
         Ok(())
     } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        Err(io::Error::new(
+        Err(gio_status_error(
             io::ErrorKind::NotFound,
-            format!(
-                "gio info failed for {:?} (status {:?}): {}",
-                uri,
-                output.status.code(),
-                stderr.trim()
-            ),
+            "gio info",
+            uri,
+            &output,
         ))
     }
 }
@@ -427,10 +442,7 @@ fn classify_gio_remove_error(uri: &Path, status_code: Option<i32>, stderr: &[u8]
 
 /// Executes `gio remove -- <uri>` under a bounded watchdog timeout.
 pub(crate) fn run_gio_remove_with_timeout(uri: &Path, timeout: Duration) -> io::Result<()> {
-    let mut cmd = Command::new("gio");
-    cmd.arg("remove").arg("--").arg(uri);
-    let output =
-        run_command_with_timeout("gio remove", &mut cmd, timeout).map_err(io::Error::other)?;
+    let output = run_gio_cmd_with_timeout("gio remove", &["remove"], uri, timeout)?;
     if output.status.success() {
         Ok(())
     } else {
@@ -444,22 +456,15 @@ pub(crate) fn run_gio_remove_with_timeout(uri: &Path, timeout: Duration) -> io::
 
 /// Executes `gio list -l -n -- <uri>` under a bounded watchdog timeout and returns stdout.
 pub(crate) fn run_gio_list_long_with_timeout(uri: &Path, timeout: Duration) -> io::Result<String> {
-    let mut cmd = Command::new("gio");
-    cmd.arg("list").arg("-l").arg("-n").arg("--").arg(uri);
-    let output =
-        run_command_with_timeout("gio list", &mut cmd, timeout).map_err(io::Error::other)?;
+    let output = run_gio_cmd_with_timeout("gio list", &["list", "-l", "-n"], uri, timeout)?;
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        Err(io::Error::new(
+        Err(gio_status_error(
             io::ErrorKind::NotFound,
-            format!(
-                "gio list failed for {:?} (status {:?}): {}",
-                uri,
-                output.status.code(),
-                stderr.trim()
-            ),
+            "gio list",
+            uri,
+            &output,
         ))
     }
 }
@@ -517,10 +522,7 @@ fn is_os_root_symlink(path: &Path) -> bool {
 /// Rejects a path if it already exists as a symbolic link (including dangling symlinks).
 pub(crate) fn reject_symlink_path(path: &Path) -> io::Result<()> {
     match std::fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("Refusing symlink path: {:?}", path),
-        )),
+        Ok(m) if m.file_type().is_symlink() => Err(refuse_symlink("path", path)),
         Ok(_) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
@@ -547,10 +549,7 @@ pub(crate) fn reject_symlink_ancestors_chain(path: &Path) -> io::Result<()> {
                             if !(is_os_root_symlink(&cur)
                                 && std::fs::metadata(&cur).is_ok_and(|m| m.is_dir()))
                             {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::PermissionDenied,
-                                    format!("Refusing symlink ancestor path: {:?}", cur),
-                                ));
+                                return Err(refuse_symlink("ancestor path", &cur));
                             }
                         } else if !meta.file_type().is_dir() && cur != path {
                             return Err(io::Error::new(
@@ -617,10 +616,7 @@ pub(crate) fn ensure_non_symlink_dir(dir: &Path) -> io::Result<()> {
     match std::fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("Refusing symlink directory: {:?}", dir),
-                ));
+                return Err(refuse_symlink("directory", dir));
             }
             if !meta.file_type().is_dir() {
                 return Err(io::Error::new(
@@ -642,10 +638,7 @@ pub(crate) fn ensure_non_symlink_dir(dir: &Path) -> io::Result<()> {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
                     if !is_os_root_symlink(&cur) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            format!("Refusing symlink ancestor directory: {:?}", cur),
-                        ));
+                        return Err(refuse_symlink("ancestor directory", &cur));
                     }
                     if !std::fs::metadata(&cur).is_ok_and(|m| m.is_dir()) {
                         return Err(io::Error::new(
@@ -685,10 +678,7 @@ pub(crate) fn ensure_non_symlink_dir(dir: &Path) -> io::Result<()> {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 let meta = std::fs::symlink_metadata(&cur)?;
                 if meta.file_type().is_symlink() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!("Refusing symlink directory created concurrently: {:?}", cur),
-                    ));
+                    return Err(refuse_symlink("directory created concurrently", &cur));
                 }
                 if !meta.file_type().is_dir() {
                     return Err(e);
@@ -700,10 +690,7 @@ pub(crate) fn ensure_non_symlink_dir(dir: &Path) -> io::Result<()> {
 
     let final_meta = std::fs::symlink_metadata(dir)?;
     if final_meta.file_type().is_symlink() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("Refusing symlink directory: {:?}", dir),
-        ));
+        return Err(refuse_symlink("directory", dir));
     }
     if !final_meta.file_type().is_dir() {
         return Err(io::Error::new(
@@ -816,19 +803,13 @@ pub(crate) fn set_readonly_non_symlink(path: &Path, readonly: bool) -> io::Resul
         {
             Ok(f) => f,
             Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("Refusing symlink path: {:?}", path),
-                ));
+                return Err(refuse_symlink("path", path));
             }
             Err(e) => return Err(e),
         };
         let meta = file.metadata()?;
         if meta.file_type().is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("Refusing symlink path: {:?}", path),
-            ));
+            return Err(refuse_symlink("path", path));
         }
         let perms = meta.permissions();
         let mode = perms.mode();
@@ -892,10 +873,7 @@ pub(crate) fn set_readonly_non_symlink(path: &Path, readonly: bool) -> io::Resul
             return Err(io::Error::last_os_error());
         }
         if info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("Refusing symlink/reparse point path: {:?}", path),
-            ));
+            return Err(refuse_symlink("/reparse point path", path));
         }
         let is_ro = (info.file_attributes & FILE_ATTRIBUTE_READONLY) != 0;
         if is_ro == readonly {
@@ -938,10 +916,7 @@ pub(crate) fn set_readonly_non_symlink(path: &Path, readonly: bool) -> io::Resul
     {
         let meta = std::fs::symlink_metadata(path)?;
         if meta.file_type().is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("Refusing symlink path: {:?}", path),
-            ));
+            return Err(refuse_symlink("path", path));
         }
         let mut perms = meta.permissions();
         if perms.readonly() != readonly {
@@ -978,10 +953,7 @@ pub(crate) fn prepare_writable_non_symlink(path: &Path) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied || is_chmod_unsupported(&e) => {
             let meta = std::fs::symlink_metadata(path)?;
             if meta.file_type().is_symlink() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("Refusing symlink path: {:?}", path),
-                ));
+                return Err(refuse_symlink("path", path));
             }
             if meta.file_type().is_file() {
                 return Ok(());
@@ -996,12 +968,7 @@ pub(crate) fn prepare_writable_non_symlink(path: &Path) -> io::Result<()> {
 /// (bounded `gio mkdir -p`).
 pub(crate) fn ensure_dir_exists_safe(dir: &Path) -> io::Result<()> {
     if is_gio_uri(dir) {
-        let dir_str = dir.to_str().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("GIO URI {:?} is not valid UTF-8", dir),
-            )
-        })?;
+        let dir_str = gio_uri_utf8(dir)?;
         validate_gio_uri_prefix(dir_str, true)?;
         return run_gio_mkdir_with_timeout(dir, Duration::from_secs(15));
     }
@@ -1022,7 +989,9 @@ pub(crate) fn ensure_dir_exists_safe(dir: &Path) -> io::Result<()> {
 
 #[cfg(unix)]
 mod unix_fd {
-    use super::{is_chmod_unsupported, is_os_root_symlink};
+    use super::{
+        ignore_not_found, io_denied, is_chmod_unsupported, is_os_root_symlink, refuse_symlink,
+    };
     use std::ffi::{CStr, CString, OsStr};
     use std::io;
     use std::os::unix::ffi::OsStrExt;
@@ -1148,20 +1117,20 @@ mod unix_fd {
         if fd < 0 {
             let err = io::Error::last_os_error();
             return Err(match err.raw_os_error() {
-                Some(libc::ELOOP) => io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("Refusing symlink directory component: {:?}", c_name),
-                ),
+                Some(libc::ELOOP) => io_denied(format!(
+                    "Refusing symlink directory component: {:?}",
+                    c_name
+                )),
                 Some(libc::ENOTDIR) => {
                     // On Linux, `openat(..., O_DIRECTORY | O_NOFOLLOW)` on a symlink may return
                     // `ENOTDIR` instead of `ELOOP`; disambiguate via `fstatat(AT_SYMLINK_NOFOLLOW)`.
                     if let Ok(Some(st)) = fstatat_nofollow(base_fd, c_name)
                         && (st.st_mode & libc::S_IFMT) == libc::S_IFLNK
                     {
-                        io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            format!("Refusing symlink directory component: {:?}", c_name),
-                        )
+                        io_denied(format!(
+                            "Refusing symlink directory component: {:?}",
+                            c_name
+                        ))
                     } else {
                         io::Error::new(
                             io::ErrorKind::AlreadyExists,
@@ -1281,20 +1250,14 @@ mod unix_fd {
                 return Ok(());
             }
             if err.raw_os_error() == Some(libc::ELOOP) {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("Refusing symlink path: {:?}", display_path),
-                ));
+                return Err(refuse_symlink("path", display_path));
             }
             if (err.kind() == io::ErrorKind::PermissionDenied || is_chmod_unsupported(&err))
                 && let Some(st) = fstatat_nofollow(dir_fd, leaf_cstr)?
             {
                 let ftype = st.st_mode & libc::S_IFMT;
                 if ftype == libc::S_IFLNK {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!("Refusing symlink path: {:?}", display_path),
-                    ));
+                    return Err(refuse_symlink("path", display_path));
                 }
                 if ftype == libc::S_IFREG {
                     return Ok(());
@@ -1315,10 +1278,7 @@ mod unix_fd {
         }
         let ftype = st.st_mode & libc::S_IFMT;
         if ftype == libc::S_IFLNK {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("Refusing symlink path: {:?}", display_path),
-            ));
+            return Err(refuse_symlink("path", display_path));
         }
         if ftype != libc::S_IFREG {
             return Ok(());
@@ -1357,12 +1317,7 @@ mod unix_fd {
         if unsafe { libc::unlinkat(dir_fd, name_cstr.as_ptr(), flags) } == 0 {
             return Ok(());
         }
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::NotFound {
-            Ok(())
-        } else {
-            Err(err)
-        }
+        ignore_not_found(Err(io::Error::last_os_error()))
     }
 
     pub(super) fn open_unique_staging_file<'a>(
@@ -1452,16 +1407,10 @@ mod unix_fd {
             };
             let ftype = st.st_mode & libc::S_IFMT;
             if ftype == libc::S_IFLNK {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("Refusing symlink inside directory: {:?}", entry_path),
-                ));
+                return Err(refuse_symlink("inside directory", &entry_path));
             } else if ftype == libc::S_IFDIR {
                 if max_depth == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "Maximum directory recursion depth exceeded",
-                    ));
+                    return Err(io_denied("Maximum directory recursion depth exceeded"));
                 }
                 let sub_fd = open_dir_at(dir_fd.as_raw_fd(), &name_cstr, false)?;
                 remove_dir_fd_recursive(sub_fd, &entry_path, max_depth - 1)?;
@@ -1506,10 +1455,7 @@ where
         if let Some(st) = unix_fd::fstatat_nofollow(parent_fd.as_raw_fd(), &leaf_cstr)? {
             let ftype = st.st_mode & libc::S_IFMT;
             if ftype == libc::S_IFLNK {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("Refusing symlink path: {:?}", dst),
-                ));
+                return Err(refuse_symlink("path", dst));
             }
             if ftype == libc::S_IFREG {
                 unix_fd::clear_readonly_fd_at(parent_fd.as_raw_fd(), &leaf_cstr, dst)?;
@@ -1524,10 +1470,7 @@ where
         if let Some(st) = unix_fd::fstatat_nofollow(parent_fd.as_raw_fd(), &leaf_cstr)?
             && (st.st_mode & libc::S_IFMT) == libc::S_IFLNK
         {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("Refusing symlink path: {:?}", dst),
-            ));
+            return Err(refuse_symlink("path", dst));
         }
 
         // SAFETY: `parent_fd` is an open directory fd; `unlink_guard.name` and `leaf_cstr`
@@ -1583,10 +1526,7 @@ pub(crate) fn remove_dir_all_non_symlink(dir: &Path, max_depth: usize) -> io::Re
     match std::fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("Refusing symlink directory: {:?}", dir),
-                ));
+                return Err(refuse_symlink("directory", dir));
             }
             if !meta.file_type().is_dir() {
                 return Err(io::Error::new(
@@ -1643,26 +1583,16 @@ pub(crate) fn remove_dir_all_non_symlink(dir: &Path, max_depth: usize) -> io::Re
                 Err(e) => return Err(e),
             };
             if meta.file_type().is_symlink() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("Refusing symlink inside directory: {:?}", entry_path),
-                ));
+                return Err(refuse_symlink("inside directory", &entry_path));
             }
             if meta.file_type().is_dir() {
                 if max_depth == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "Maximum directory recursion depth exceeded",
-                    ));
+                    return Err(io_denied("Maximum directory recursion depth exceeded"));
                 }
                 remove_dir_all_non_symlink(&entry_path, max_depth - 1)?;
             } else if meta.file_type().is_file() {
                 prepare_writable_non_symlink(&entry_path)?;
-                match std::fs::remove_file(&entry_path) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
-                }
+                ignore_not_found(std::fs::remove_file(&entry_path))?;
             } else {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -1675,20 +1605,13 @@ pub(crate) fn remove_dir_all_non_symlink(dir: &Path, max_depth: usize) -> io::Re
         }
         match std::fs::symlink_metadata(dir) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("Refusing symlink directory: {:?}", dir),
-                ));
+                return Err(refuse_symlink("directory", dir));
             }
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         }
-        match std::fs::remove_dir(dir) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e),
-        }
+        ignore_not_found(std::fs::remove_dir(dir))
     }
 }
 
@@ -1697,7 +1620,7 @@ pub(crate) fn remove_dir_all_non_symlink(dir: &Path, max_depth: usize) -> io::Re
 pub(crate) fn write_bytes_with_mtp(dst: &Path, data: &[u8], lock_mtp: bool) -> io::Result<()> {
     if is_mtp_path(dst) {
         let _guard = if lock_mtp {
-            Some(DEVICE_SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
+            Some(crate::util::lock_unpoisoned(&DEVICE_SYNC_LOCK))
         } else {
             None
         };

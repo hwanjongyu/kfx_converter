@@ -423,6 +423,11 @@ pub fn format_file_size(bytes: u64) -> String {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn lock_unpoisoned<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Formats a `SystemTime` into `(unix_timestamp_secs, compact_relative_label)`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn format_relative_time(time: std::time::SystemTime) -> (u64, String) {

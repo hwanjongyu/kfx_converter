@@ -6,10 +6,12 @@ use std::io::{Seek, Write};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
+use super::SectionPackData;
 use super::error::PackagerError;
 use super::symbols::*;
 use super::types::AllocatedResourceSym;
 use crate::container::{KfxContainer, KfxEntity};
+use crate::ion::{IonValue, IonWriter};
 use crate::ir::{BookIR, ContentType, Section};
 
 /// Packages a `BookIR` into an Amazon KFX container.
@@ -133,6 +135,45 @@ impl<'a> KfxPackager<'a> {
         } else {
             eid
         }
+    }
+
+    pub(crate) fn push_ion_entity_to(
+        entities: &mut Vec<KfxEntity>,
+        chunk_type: u32,
+        entity_id: u32,
+        val: &IonValue,
+    ) {
+        let mut writer = IonWriter::new();
+        writer.write_bvm();
+        writer.write_value(val);
+        entities.push(KfxEntity {
+            entity_id,
+            chunk_type,
+            data: writer.into_bytes(),
+        });
+    }
+
+    pub(crate) fn push_ion_entity(&mut self, chunk_type: u32, entity_id: u32, val: &IonValue) {
+        Self::push_ion_entity_to(&mut self.entities, chunk_type, entity_id, val);
+    }
+
+    pub(crate) fn lookup_section_anchor(
+        &self,
+        sec: &SectionPackData,
+        norm_raw: &str,
+        anchor: &str,
+    ) -> Option<(u32, usize, usize)> {
+        self.anchor_targets
+            .get(&(sec.raw_id.clone(), anchor.to_string()))
+            .or_else(|| {
+                self.anchor_targets
+                    .get(&(sec.name.clone(), anchor.to_string()))
+            })
+            .or_else(|| {
+                self.anchor_targets
+                    .get(&(norm_raw.to_string(), anchor.to_string()))
+            })
+            .copied()
     }
 
     /// Assembles all entities and writes the `.kfx` file atomically using a temporary file.

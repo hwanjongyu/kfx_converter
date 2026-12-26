@@ -1,17 +1,14 @@
 use std::sync::Arc;
 
 use super::KindleStudio;
+use super::components::{render_pill_badge, render_progress_bar};
 use crate::state::{EpubSortField, KindleFile};
 use crate::theme::Theme;
 use gpui::*;
 
 impl KindleStudio {
     /// Renders the Connected Kindle Library Pane (Storage Meter, Format Filters, Book List, Delete).
-    pub(super) fn render_kindle_pane(
-        &self,
-        cx: &mut Context<Self>,
-        _in_split: bool,
-    ) -> impl IntoElement {
+    pub(super) fn render_kindle_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let is_offline = !self.device.connected;
         let active_filter = self.filter_format.as_deref().unwrap_or("ALL");
 
@@ -92,116 +89,54 @@ impl KindleStudio {
                                         .child(format!("Free {:.1} GB / Total {:.1} GB", free_gb, self.device.total_gb)),
                                 ),
                         )
-                        .child(
-                            div()
-                                .w_full()
-                                .h_1p5()
-                                .rounded_full()
-                                .bg(Theme::border())
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .rounded_full()
-                                        .bg(if used_pct > 85 { Theme::accent_red() } else { Theme::accent_green() })
-                                        .w(DefiniteLength::Fraction(used_fraction)),
-                                ),
-                        ),
+                        .child(render_progress_bar(
+                            None,
+                            px(6.0),
+                            Theme::border(),
+                            if used_pct > 85 {
+                                Theme::accent_red()
+                            } else {
+                                Theme::accent_green()
+                            },
+                            used_fraction,
+                        )),
                 )
             } else {
                 None
             })
             // Filter Chips Bar
             .children(if !is_offline {
+                let dark_fg = hsla(0.0, 0.0, 0.0, 1.0);
+                let chips = [
+                    ("f_all", None, format!("All ({})", counts.all), Theme::accent_amber(), dark_fg),
+                    ("f_kfx", Some("KFX"), format!("KFX ({})", counts.kfx), Theme::accent_amber(), dark_fg),
+                    ("f_wordwise", Some("WORDWISE"), format!("Word Wise ({})", counts.word_wise), Theme::accent_purple(), Theme::text_primary()),
+                    ("f_azw3", Some("AZW3"), format!("AZW3 ({})", counts.azw3), Theme::accent_blue(), dark_fg),
+                    ("f_mobi", Some("MOBI"), format!("MOBI ({})", counts.mobi), Theme::accent_purple(), dark_fg),
+                ];
                 Some(
                     div()
                         .flex()
                         .items_center()
                         .gap_1p5()
-                        .child(
+                        .children(chips.into_iter().map(|(id, filter_val, label, bg, fg)| {
+                            let is_active = active_filter == filter_val.unwrap_or("ALL");
                             div()
-                                .id("f_all")
+                                .id(id)
                                 .px_2p5()
                                 .py_1()
                                 .rounded_full()
                                 .cursor_pointer()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .bg(if active_filter == "ALL" { Theme::accent_amber() } else { Theme::bg_card() })
-                                .text_color(if active_filter == "ALL" { hsla(0.0, 0.0, 0.0, 1.0) } else { Theme::text_muted() })
-                                .child(format!("All ({})", counts.all))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.filter_format = None;
+                                .bg(if is_active { bg } else { Theme::bg_card() })
+                                .text_color(if is_active { fg } else { Theme::text_muted() })
+                                .child(label)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.filter_format = filter_val.map(Into::into);
                                     cx.notify();
-                                })),
-                        )
-                        .child(
-                            div()
-                                .id("f_kfx")
-                                .px_2p5()
-                                .py_1()
-                                .rounded_full()
-                                .cursor_pointer()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .bg(if active_filter == "KFX" { Theme::accent_amber() } else { Theme::bg_card() })
-                                .text_color(if active_filter == "KFX" { hsla(0.0, 0.0, 0.0, 1.0) } else { Theme::text_muted() })
-                                .child(format!("KFX ({})", counts.kfx))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.filter_format = Some("KFX".into());
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            div()
-                                .id("f_wordwise")
-                                .px_2p5()
-                                .py_1()
-                                .rounded_full()
-                                .cursor_pointer()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .bg(if active_filter == "WORDWISE" { Theme::accent_purple() } else { Theme::bg_card() })
-                                .text_color(if active_filter == "WORDWISE" { Theme::text_primary() } else { Theme::text_muted() })
-                                .child(format!("Word Wise ({})", counts.word_wise))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.filter_format = Some("WORDWISE".into());
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            div()
-                                .id("f_azw3")
-                                .px_2p5()
-                                .py_1()
-                                .rounded_full()
-                                .cursor_pointer()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .bg(if active_filter == "AZW3" { Theme::accent_blue() } else { Theme::bg_card() })
-                                .text_color(if active_filter == "AZW3" { hsla(0.0, 0.0, 0.0, 1.0) } else { Theme::text_muted() })
-                                .child(format!("AZW3 ({})", counts.azw3))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.filter_format = Some("AZW3".into());
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            div()
-                                .id("f_mobi")
-                                .px_2p5()
-                                .py_1()
-                                .rounded_full()
-                                .cursor_pointer()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .bg(if active_filter == "MOBI" { Theme::accent_purple() } else { Theme::bg_card() })
-                                .text_color(if active_filter == "MOBI" { hsla(0.0, 0.0, 0.0, 1.0) } else { Theme::text_muted() })
-                                .child(format!("MOBI ({})", counts.mobi))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.filter_format = Some("MOBI".into());
-                                    cx.notify();
-                                })),
-                        ),
+                                }))
+                        })),
                 )
             } else {
                 None
@@ -353,6 +288,13 @@ impl KindleStudio {
         &self,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        const COLS: [(&str, EpubSortField, Option<f32>); 5] = [
+            ("Format", EpubSortField::Status, Some(70.0)),
+            ("Title", EpubSortField::Title, None),
+            ("Author", EpubSortField::Author, Some(130.0)),
+            ("Size", EpubSortField::FileSize, Some(65.0)),
+            ("Date", EpubSortField::DateModified, Some(75.0)),
+        ];
         div()
             .flex()
             .items_center()
@@ -365,44 +307,15 @@ impl KindleStudio {
             .gap_2()
             .text_xs()
             .font_weight(FontWeight::BOLD)
-            // 1. Format Header
-            .child(self.render_explorer_sort_column_cell(
-                "Format",
-                EpubSortField::Status,
-                div().w(px(70.0)).flex_shrink_0(),
-                cx,
-            ))
-            // 2. Title Header
-            .child(self.render_explorer_sort_column_cell(
-                "Title",
-                EpubSortField::Title,
-                div().flex_1().min_w_0(),
-                cx,
-            ))
-            // 3. Author Header
-            .child(self.render_explorer_sort_column_cell(
-                "Author",
-                EpubSortField::Author,
-                div().w(px(130.0)).flex_shrink_0().min_w_0(),
-                cx,
-            ))
-            // 4. Size Header
-            .child(self.render_explorer_sort_column_cell(
-                "Size",
-                EpubSortField::FileSize,
-                div().w(px(65.0)).flex_shrink_0(),
-                cx,
-            ))
-            // 5. Date Header
-            .child(self.render_explorer_sort_column_cell(
-                "Date",
-                EpubSortField::DateModified,
-                div().w(px(75.0)).flex_shrink_0(),
-                cx,
-            ))
-            // Action spacer
+            .children(COLS.into_iter().map(|(label, field, width)| {
+                let cell = match width {
+                    Some(w) => div().w(px(w)).flex_shrink_0().min_w_0(),
+                    None => div().flex_1().min_w_0(),
+                };
+                self.render_explorer_sort_column_cell(label, field, cell, cx)
+            }))
+            // Action + Scrollbar spacers
             .child(div().w(px(68.0)).flex_shrink_0())
-            // Scrollbar spacer (14px)
             .child(div().w(px(14.0)).flex_shrink_0())
     }
 
@@ -446,32 +359,18 @@ impl KindleStudio {
                             .flex()
                             .items_center()
                             .gap_1()
-                            .child(
-                                div()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(badge_bg)
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(hsla(0.0, 0.0, 0.0, 1.0))
-                                    .child(file.format.clone()),
-                            )
-                            .children(if file.has_word_wise {
-                                Some(
-                                    div()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .bg(Theme::accent_purple())
-                                        .text_xs()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(Theme::text_primary())
-                                        .child("WW"),
+                            .child(render_pill_badge(
+                                file.format.clone(),
+                                badge_bg,
+                                hsla(0.0, 0.0, 0.0, 1.0),
+                            ))
+                            .children(file.has_word_wise.then(|| {
+                                render_pill_badge(
+                                    "WW",
+                                    Theme::accent_purple(),
+                                    Theme::text_primary(),
                                 )
-                            } else {
-                                None
-                            }),
+                            })),
                     )
                     // 2. Title
                     .child(

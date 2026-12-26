@@ -378,7 +378,7 @@ impl Render for KindleStudio {
                         .id("convert_pane_scroll")
                         .size_full()
                         .overflow_y_scroll()
-                        .child(self.render_converter_pane(cx, false))
+                        .child(self.render_converter_pane(cx))
                         .into_any_element(),
                     StudioTab::LocalFolder => div()
                         .id("folder_pane_container")
@@ -388,7 +388,7 @@ impl Render for KindleStudio {
                     StudioTab::Explorer => div()
                         .id("explorer_pane_container")
                         .size_full()
-                        .child(self.render_kindle_pane(cx, false))
+                        .child(self.render_kindle_pane(cx))
                         .into_any_element(),
                 }),
             )

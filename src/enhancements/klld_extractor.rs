@@ -178,42 +178,28 @@ pub fn import_klld_to_cache(klld_path: &Path, cache_path: &Path) -> Result<usize
 
     let bytes = dict.to_wwk1_bytes();
 
-    crate::storage::reject_symlink_ancestors_chain(cache_path).map_err(|e| {
+    let map_cache_io_err = |path: &Path, e: std::io::Error| {
         if e.kind() == std::io::ErrorKind::PermissionDenied {
-            DictionaryError::UnsafePath(cache_path.to_path_buf())
+            DictionaryError::UnsafePath(path.to_path_buf())
         } else {
             DictionaryError::Io {
-                path: cache_path.to_path_buf(),
+                path: path.to_path_buf(),
                 source: e,
             }
         }
-    })?;
+    };
+
+    crate::storage::reject_symlink_ancestors_chain(cache_path)
+        .map_err(|e| map_cache_io_err(cache_path, e))?;
 
     if let Some(parent) = cache_path.parent()
         && !parent.as_os_str().is_empty()
     {
-        crate::storage::ensure_dir_exists_safe(parent).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::PermissionDenied {
-                DictionaryError::UnsafePath(parent.to_path_buf())
-            } else {
-                DictionaryError::Io {
-                    path: parent.to_path_buf(),
-                    source: e,
-                }
-            }
-        })?;
+        crate::storage::ensure_dir_exists_safe(parent).map_err(|e| map_cache_io_err(parent, e))?;
     }
 
-    crate::storage::write_bytes_local_safe(cache_path, &bytes).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::PermissionDenied {
-            DictionaryError::UnsafePath(cache_path.to_path_buf())
-        } else {
-            DictionaryError::Io {
-                path: cache_path.to_path_buf(),
-                source: e,
-            }
-        }
-    })?;
+    crate::storage::write_bytes_local_safe(cache_path, &bytes)
+        .map_err(|e| map_cache_io_err(cache_path, e))?;
 
     Ok(dict.len())
 }

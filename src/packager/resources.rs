@@ -2,7 +2,7 @@
 
 use super::{KfxPackager, symbols::LocalSymbols, types::AllocatedResourceSym};
 use crate::container::KfxEntity;
-use crate::ion::{IonValue, IonWriter};
+use crate::ion::IonValue;
 use crate::symbols::KfxSymbol;
 
 /// Returns `true` iff `id` collides with a reserved internal packager symbol namespace.
@@ -175,15 +175,6 @@ impl<'a> KfxPackager<'a> {
             self.allocate_resource_symbols(symbols);
         }
 
-        let sym_ext_resource = KfxSymbol::ExternalResource as u32;
-        let sym_raw_media = KfxSymbol::Bcrawmedia as u32;
-        let sym_resource_name = KfxSymbol::ResourceName as u32;
-        let sym_location = KfxSymbol::Location as u32;
-        let sym_format = KfxSymbol::Format as u32;
-        let sym_mime = KfxSymbol::Mime as u32;
-        let sym_resource_width = KfxSymbol::ResourceWidth as u32;
-        let sym_resource_height = KfxSymbol::ResourceHeight as u32;
-
         let cover_id = self.resolve_cover_resource_id();
         let mut sorted_resources: Vec<(String, AllocatedResourceSym)> = self
             .resource_symbols
@@ -236,31 +227,25 @@ impl<'a> KfxPackager<'a> {
 
             // 1. External Resource metadata entity ($164)
             let mut ext_field_vec = vec![
-                (sym_resource_name, IonValue::Symbol(res_sym_id)),
-                (sym_location, IonValue::String(raw_path)),
-                (sym_format, IonValue::Symbol(format_sym)),
-                (sym_mime, IonValue::String(mime_type)),
+                (KfxSymbol::ResourceName as u32, IonValue::Symbol(res_sym_id)),
+                (KfxSymbol::Location as u32, IonValue::String(raw_path)),
+                (KfxSymbol::Format as u32, IonValue::Symbol(format_sym)),
+                (KfxSymbol::Mime as u32, IonValue::String(mime_type)),
             ];
             if let Some((w, h)) = dimensions {
-                ext_field_vec.push((sym_resource_width, IonValue::Int(w as i64)));
-                ext_field_vec.push((sym_resource_height, IonValue::Int(h as i64)));
+                ext_field_vec.push((KfxSymbol::ResourceWidth as u32, IonValue::Int(w as i64)));
+                ext_field_vec.push((KfxSymbol::ResourceHeight as u32, IonValue::Int(h as i64)));
             }
-            let ext_fields = IonValue::Struct(ext_field_vec);
-
-            let mut ext_writer = IonWriter::new();
-            ext_writer.write_bvm();
-            ext_writer.write_value(&ext_fields);
-
-            self.entities.push(KfxEntity {
-                entity_id: res_sym_id,
-                chunk_type: sym_ext_resource,
-                data: ext_writer.into_bytes(),
-            });
+            self.push_ion_entity(
+                KfxSymbol::ExternalResource as u32,
+                res_sym_id,
+                &IonValue::Struct(ext_field_vec),
+            );
 
             // 2. Raw Media payload entity ($417)
             self.entities.push(KfxEntity {
                 entity_id: raw_sym_id,
-                chunk_type: sym_raw_media,
+                chunk_type: KfxSymbol::Bcrawmedia as u32,
                 data: payload_data,
             });
         }

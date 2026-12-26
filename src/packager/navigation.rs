@@ -1,8 +1,7 @@
 //! Navigation container ($391) and book navigation ($389) entity generation for KFX.
 
 use super::{KfxPackager, SINGLETON_ID, SectionPackData, symbols::LocalSymbols};
-use crate::container::KfxEntity;
-use crate::ion::{IonValue, IonWriter};
+use crate::ion::IonValue;
 use crate::symbols::KfxSymbol;
 use std::collections::HashMap;
 
@@ -305,19 +304,11 @@ impl<'a> KfxPackager<'a> {
         }
 
         if let Some(ref anchor) = eff_anchor {
-            if let Some(idx) = matched_idx {
-                let sec = &section_data[idx];
-                if let Some(&target) = self
-                    .anchor_targets
-                    .get(&(sec.raw_id.clone(), anchor.clone()))
-                    .or_else(|| self.anchor_targets.get(&(sec.name.clone(), anchor.clone())))
-                    .or_else(|| {
-                        self.anchor_targets
-                            .get(&(index.norm_raw_ids[idx].clone(), anchor.clone()))
-                    })
-                {
-                    return Some(target);
-                }
+            if let Some(idx) = matched_idx
+                && let Some(target) =
+                    self.lookup_section_anchor(&section_data[idx], &index.norm_raw_ids[idx], anchor)
+            {
+                return Some(target);
             }
 
             if let Some(&target) = self
@@ -328,20 +319,8 @@ impl<'a> KfxPackager<'a> {
                 return Some(target);
             }
 
-            let list_a = index
-                .siblings_by_stripped_raw
-                .get(stripped_sec_part)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let list_b = if !stripped_norm_sec.is_empty() {
-                index
-                    .siblings_by_stripped_norm
-                    .get(stripped_norm_sec)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[])
-            } else {
-                &[]
-            };
+            let (list_a, list_b) =
+                index.sibling_indices_stripped(stripped_sec_part, stripped_norm_sec);
             let mut ia = 0usize;
             let mut ib = 0usize;
             while ia < list_a.len() || ib < list_b.len() {
@@ -369,15 +348,8 @@ impl<'a> KfxPackager<'a> {
                     }
                     (None, None) => break,
                 };
-                let sec = &section_data[idx];
-                if let Some(&target) = self
-                    .anchor_targets
-                    .get(&(sec.raw_id.clone(), anchor.clone()))
-                    .or_else(|| self.anchor_targets.get(&(sec.name.clone(), anchor.clone())))
-                    .or_else(|| {
-                        self.anchor_targets
-                            .get(&(index.norm_raw_ids[idx].clone(), anchor.clone()))
-                    })
+                if let Some(target) =
+                    self.lookup_section_anchor(&section_data[idx], &index.norm_raw_ids[idx], anchor)
                 {
                     return Some(target);
                 }
@@ -389,16 +361,11 @@ impl<'a> KfxPackager<'a> {
                     .get(&stripped_sec_file.to_ascii_lowercase())
             {
                 for &idx in siblings {
-                    let sec = &section_data[idx];
-                    if let Some(&target) = self
-                        .anchor_targets
-                        .get(&(sec.raw_id.clone(), anchor.clone()))
-                        .or_else(|| self.anchor_targets.get(&(sec.name.clone(), anchor.clone())))
-                        .or_else(|| {
-                            self.anchor_targets
-                                .get(&(index.norm_raw_ids[idx].clone(), anchor.clone()))
-                        })
-                    {
+                    if let Some(target) = self.lookup_section_anchor(
+                        &section_data[idx],
+                        &index.norm_raw_ids[idx],
+                        anchor,
+                    ) {
                         return Some(target);
                     }
                 }
@@ -436,18 +403,65 @@ impl<'a> KfxPackager<'a> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn make_nav_unit(
+        label: String,
+        target_eid: u32,
+        target_off: usize,
+        landmark_type: Option<u32>,
+        children: Vec<IonValue>,
+    ) -> IonValue {
+        let mut fields = Vec::with_capacity(4);
+        if let Some(lm_sym) = landmark_type {
+            fields.push((KfxSymbol::LandmarkType as u32, IonValue::Symbol(lm_sym)));
+        }
+        fields.push((
+            KfxSymbol::Representation as u32,
+            IonValue::Struct(vec![(KfxSymbol::Label as u32, IonValue::String(label))]),
+        ));
+        fields.push((
+            KfxSymbol::TargetPosition as u32,
+            IonValue::Struct(vec![
+                (KfxSymbol::Id as u32, IonValue::Int(target_eid as i64)),
+                (KfxSymbol::Offset as u32, IonValue::Int(target_off as i64)),
+            ]),
+        ));
+        if !children.is_empty() {
+            fields.push((KfxSymbol::Entries as u32, IonValue::List(children)));
+        }
+        IonValue::Annotated(
+            vec![KfxSymbol::NavUnit as u32],
+            Box::new(IonValue::Struct(fields)),
+        )
+    }
+
+    fn emit_nav_container(
+        &mut self,
+        symbols: &mut LocalSymbols,
+        base_name: &str,
+        nav_type: u32,
+        entries: Vec<IonValue>,
+    ) -> u32 {
+        let container_sym = allocate_preferred_symbol(symbols, base_name);
+        let container_val = IonValue::Struct(vec![
+            (KfxSymbol::NavType as u32, IonValue::Symbol(nav_type)),
+            (
+                KfxSymbol::NavContainerName as u32,
+                IonValue::Symbol(container_sym),
+            ),
+            (KfxSymbol::Entries as u32, IonValue::List(entries)),
+        ]);
+        self.push_ion_entity(
+            KfxSymbol::NavContainer as u32,
+            container_sym,
+            &container_val,
+        );
+        container_sym
+    }
+
     fn build_toc_entries_recursive(
         &self,
         items: &[crate::ir::TocItem],
         section_data: &[SectionPackData],
-        sym_nav_unit: u32,
-        sym_representation: u32,
-        sym_label: u32,
-        sym_target_position: u32,
-        sym_id: u32,
-        sym_offset: u32,
-        sym_entries: u32,
         depth: usize,
     ) -> Vec<IonValue> {
         if depth > 64 {
@@ -462,42 +476,17 @@ impl<'a> KfxPackager<'a> {
             ) else {
                 continue;
             };
-
-            let mut fields = vec![
-                (
-                    sym_representation,
-                    IonValue::Struct(vec![(sym_label, IonValue::String(item.title.clone()))]),
-                ),
-                (
-                    sym_target_position,
-                    IonValue::Struct(vec![
-                        (sym_id, IonValue::Int(target_eid as i64)),
-                        (sym_offset, IonValue::Int(target_off as i64)),
-                    ]),
-                ),
-            ];
-
-            if !item.children.is_empty() {
-                let child_entries = self.build_toc_entries_recursive(
-                    &item.children,
-                    section_data,
-                    sym_nav_unit,
-                    sym_representation,
-                    sym_label,
-                    sym_target_position,
-                    sym_id,
-                    sym_offset,
-                    sym_entries,
-                    depth + 1,
-                );
-                if !child_entries.is_empty() {
-                    fields.push((sym_entries, IonValue::List(child_entries)));
-                }
-            }
-
-            out.push(IonValue::Annotated(
-                vec![sym_nav_unit],
-                Box::new(IonValue::Struct(fields)),
+            let children = if item.children.is_empty() {
+                Vec::new()
+            } else {
+                self.build_toc_entries_recursive(&item.children, section_data, depth + 1)
+            };
+            out.push(Self::make_nav_unit(
+                item.title.clone(),
+                target_eid,
+                target_off,
+                None,
+                children,
             ));
         }
         out
@@ -518,62 +507,15 @@ impl<'a> KfxPackager<'a> {
             return;
         }
 
-        let sym_book_navigation = KfxSymbol::BookNavigation as u32;
-        let sym_nav_container = KfxSymbol::NavContainer as u32;
-        let sym_nav_unit = KfxSymbol::NavUnit as u32;
-        let sym_toc = KfxSymbol::Toc as u32;
-        let sym_page_list = KfxSymbol::PageList as u32;
-        let sym_landmarks = KfxSymbol::Landmarks as u32;
-        let sym_landmark_type = KfxSymbol::LandmarkType as u32;
-        let sym_cover_page = KfxSymbol::CoverPage as u32;
-        let sym_index = KfxSymbol::Index as u32;
-        let sym_nav_type = KfxSymbol::NavType as u32;
-        let sym_nav_container_name = KfxSymbol::NavContainerName as u32;
-        let sym_nav_containers = KfxSymbol::NavContainers as u32;
-        let sym_entries = KfxSymbol::Entries as u32;
-        let sym_representation = KfxSymbol::Representation as u32;
-        let sym_label = KfxSymbol::Label as u32;
-        let sym_target_position = KfxSymbol::TargetPosition as u32;
-        let sym_id = KfxSymbol::Id as u32;
-        let sym_offset = KfxSymbol::Offset as u32;
-
-        let sym_reading_order_name = KfxSymbol::ReadingOrderName as u32;
-        let sym_default = KfxSymbol::Default as u32;
-
         let mut nav_container_syms = Vec::new();
 
         // 1. Primary TOC navigation container ($391) - Must be index 0 per Kindle Yellowjacket navigation spec
         if !self.toc.is_empty() {
-            let entries = self.build_toc_entries_recursive(
-                &self.toc,
-                section_data,
-                sym_nav_unit,
-                sym_representation,
-                sym_label,
-                sym_target_position,
-                sym_id,
-                sym_offset,
-                sym_entries,
-                0,
-            );
-
+            let entries = self.build_toc_entries_recursive(&self.toc, section_data, 0);
             if !entries.is_empty() {
-                let container_sym = allocate_preferred_symbol(symbols, "toc_nav");
-                let container_val = IonValue::Struct(vec![
-                    (sym_nav_type, IonValue::Symbol(sym_toc)),
-                    (sym_nav_container_name, IonValue::Symbol(container_sym)),
-                    (sym_entries, IonValue::List(entries)),
-                ]);
-
-                let mut container_writer = IonWriter::new();
-                container_writer.write_bvm();
-                container_writer.write_value(&container_val);
-                self.entities.push(KfxEntity {
-                    entity_id: container_sym,
-                    chunk_type: sym_nav_container,
-                    data: container_writer.into_bytes(),
-                });
-                nav_container_syms.push(IonValue::Symbol(container_sym));
+                let sym =
+                    self.emit_nav_container(symbols, "toc_nav", KfxSymbol::Toc as u32, entries);
+                nav_container_syms.push(IonValue::Symbol(sym));
             }
         }
 
@@ -624,157 +566,83 @@ impl<'a> KfxPackager<'a> {
             } else {
                 lm.title.trim().to_string()
             };
-            landmark_entries.push(IonValue::Annotated(
-                vec![sym_nav_unit],
-                Box::new(IonValue::Struct(vec![
-                    (sym_landmark_type, IonValue::Symbol(lm_sym)),
-                    (
-                        sym_representation,
-                        IonValue::Struct(vec![(sym_label, IonValue::String(label))]),
-                    ),
-                    (
-                        sym_target_position,
-                        IonValue::Struct(vec![
-                            (sym_id, IonValue::Int(target_eid as i64)),
-                            (sym_offset, IonValue::Int(target_off as i64)),
-                        ]),
-                    ),
-                ])),
+            landmark_entries.push(Self::make_nav_unit(
+                label,
+                target_eid,
+                target_off,
+                Some(lm_sym),
+                Vec::new(),
             ));
         }
 
         if landmark_entries.is_empty() {
-            if has_cover_resource && let Some(first_sec) = section_data.first() {
-                let target_pos = first_sec
-                    .block_info
+            let sec_target = |s: &SectionPackData| {
+                s.block_info
                     .first()
                     .map(|&(eid, _)| eid)
-                    .unwrap_or(first_sec.sec_eid);
-
-                landmark_entries.push(IonValue::Annotated(
-                    vec![sym_nav_unit],
-                    Box::new(IonValue::Struct(vec![
-                        (sym_landmark_type, IonValue::Symbol(sym_cover_page)),
-                        (
-                            sym_representation,
-                            IonValue::Struct(vec![(
-                                sym_label,
-                                IonValue::String("Cover".to_string()),
-                            )]),
-                        ),
-                        (
-                            sym_target_position,
-                            IonValue::Struct(vec![
-                                (sym_id, IonValue::Int(target_pos as i64)),
-                                (sym_offset, IonValue::Int(0)),
-                            ]),
-                        ),
-                    ])),
+                    .unwrap_or(s.sec_eid)
+            };
+            if has_cover_resource && let Some(first_sec) = section_data.first() {
+                landmark_entries.push(Self::make_nav_unit(
+                    "Cover".to_string(),
+                    sec_target(first_sec),
+                    0,
+                    Some(KfxSymbol::CoverPage as u32),
+                    Vec::new(),
                 ));
             }
-
             if let Some(index_sec) = section_data.iter().find(|s| {
                 s.raw_id.eq_ignore_ascii_case("index")
                     || s.raw_id.to_ascii_lowercase().ends_with("/index")
             }) {
-                let target_pos = index_sec
-                    .block_info
-                    .first()
-                    .map(|&(eid, _)| eid)
-                    .unwrap_or(index_sec.sec_eid);
-                landmark_entries.push(IonValue::Annotated(
-                    vec![sym_nav_unit],
-                    Box::new(IonValue::Struct(vec![
-                        (sym_landmark_type, IonValue::Symbol(sym_index)),
-                        (
-                            sym_representation,
-                            IonValue::Struct(vec![(
-                                sym_label,
-                                IonValue::String("Index".to_string()),
-                            )]),
-                        ),
-                        (
-                            sym_target_position,
-                            IonValue::Struct(vec![
-                                (sym_id, IonValue::Int(target_pos as i64)),
-                                (sym_offset, IonValue::Int(0)),
-                            ]),
-                        ),
-                    ])),
+                landmark_entries.push(Self::make_nav_unit(
+                    "Index".to_string(),
+                    sec_target(index_sec),
+                    0,
+                    Some(KfxSymbol::Index as u32),
+                    Vec::new(),
                 ));
             }
         }
 
         if !landmark_entries.is_empty() {
-            let landmarks_sym = allocate_preferred_symbol(symbols, "landmarks_nav");
-            let landmarks_val = IonValue::Struct(vec![
-                (sym_nav_type, IonValue::Symbol(sym_landmarks)),
-                (sym_nav_container_name, IonValue::Symbol(landmarks_sym)),
-                (sym_entries, IonValue::List(landmark_entries)),
-            ]);
-
-            let mut landmarks_writer = IonWriter::new();
-            landmarks_writer.write_bvm();
-            landmarks_writer.write_value(&landmarks_val);
-            self.entities.push(KfxEntity {
-                entity_id: landmarks_sym,
-                chunk_type: sym_nav_container,
-                data: landmarks_writer.into_bytes(),
-            });
-            nav_container_syms.push(IonValue::Symbol(landmarks_sym));
+            let sym = self.emit_nav_container(
+                symbols,
+                "landmarks_nav",
+                KfxSymbol::Landmarks as u32,
+                landmark_entries,
+            );
+            nav_container_syms.push(IonValue::Symbol(sym));
         }
 
         if !self.page_list.is_empty() {
-            let mut page_entries = Vec::new();
-
-            for page in &self.page_list {
-                let Some((target_eid, _target_pid, target_off)) = self.resolve_nav_target(
-                    section_data,
-                    &page.target_section,
-                    page.target_anchor.as_deref(),
-                ) else {
-                    continue;
-                };
-
-                let entry_val = IonValue::Annotated(
-                    vec![sym_nav_unit],
-                    Box::new(IonValue::Struct(vec![
-                        (
-                            sym_representation,
-                            IonValue::Struct(vec![(
-                                sym_label,
-                                IonValue::String(page.page_number.clone()),
-                            )]),
-                        ),
-                        (
-                            sym_target_position,
-                            IonValue::Struct(vec![
-                                (sym_id, IonValue::Int(target_eid as i64)),
-                                (sym_offset, IonValue::Int(target_off as i64)),
-                            ]),
-                        ),
-                    ])),
-                );
-                page_entries.push(entry_val);
-            }
+            let page_entries: Vec<IonValue> = self
+                .page_list
+                .iter()
+                .filter_map(|page| {
+                    let (target_eid, _target_pid, target_off) = self.resolve_nav_target(
+                        section_data,
+                        &page.target_section,
+                        page.target_anchor.as_deref(),
+                    )?;
+                    Some(Self::make_nav_unit(
+                        page.page_number.clone(),
+                        target_eid,
+                        target_off,
+                        None,
+                        Vec::new(),
+                    ))
+                })
+                .collect();
 
             if !page_entries.is_empty() {
-                let page_container_sym = allocate_preferred_symbol(symbols, "page_list_nav");
-                let page_container_val = IonValue::Struct(vec![
-                    (sym_nav_type, IonValue::Symbol(sym_page_list)),
-                    (sym_nav_container_name, IonValue::Symbol(page_container_sym)),
-                    (sym_entries, IonValue::List(page_entries)),
-                ]);
-
-                let mut page_writer = IonWriter::new();
-                page_writer.write_bvm();
-                page_writer.write_value(&page_container_val);
-                self.entities.push(KfxEntity {
-                    entity_id: page_container_sym,
-                    chunk_type: sym_nav_container,
-                    data: page_writer.into_bytes(),
-                });
-                nav_container_syms.push(IonValue::Symbol(page_container_sym));
+                let sym = self.emit_nav_container(
+                    symbols,
+                    "page_list_nav",
+                    KfxSymbol::PageList as u32,
+                    page_entries,
+                );
+                nav_container_syms.push(IonValue::Symbol(sym));
             }
         }
 
@@ -783,20 +651,21 @@ impl<'a> KfxPackager<'a> {
         }
 
         // Build book_navigation ($389) as singleton list of reading orders referencing container symbols
-        let nav_order = IonValue::Struct(vec![
-            (sym_reading_order_name, IonValue::Symbol(sym_default)),
-            (sym_nav_containers, IonValue::List(nav_container_syms)),
-        ]);
-        let book_nav_val = IonValue::List(vec![nav_order]);
-
-        let mut nav_writer = IonWriter::new();
-        nav_writer.write_bvm();
-        nav_writer.write_value(&book_nav_val);
-        self.entities.push(KfxEntity {
-            entity_id: SINGLETON_ID,
-            chunk_type: sym_book_navigation,
-            data: nav_writer.into_bytes(),
-        });
+        let book_nav_val = IonValue::List(vec![IonValue::Struct(vec![
+            (
+                KfxSymbol::ReadingOrderName as u32,
+                IonValue::Symbol(KfxSymbol::Default as u32),
+            ),
+            (
+                KfxSymbol::NavContainers as u32,
+                IonValue::List(nav_container_syms),
+            ),
+        ])]);
+        self.push_ion_entity(
+            KfxSymbol::BookNavigation as u32,
+            SINGLETON_ID,
+            &book_nav_val,
+        );
     }
 }
 

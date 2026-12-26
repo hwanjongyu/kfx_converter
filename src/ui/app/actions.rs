@@ -10,8 +10,8 @@ use crate::state::{
     DeviceStatus, EpubSortField, KindleFile, LocalEpubItem, LocalEpubStatus, ScanProgressState,
     SortDirection, StudioTab, TaskOrigin, TaskStatus, apply_conversion_outcome_to_state,
     collect_incoming_epub_paths, convert_epub_file, delete_device_file, detect_kindle_device,
-    eject_kindle_device, format_file_size, format_task_error, load_device_files,
-    resolve_output_folder_target, scan_local_epub_directory_with_progress,
+    eject_kindle_device, epub_stem_keys, format_file_size, format_task_error, load_device_files,
+    lock_unpoisoned, resolve_output_folder_target, scan_local_epub_directory_with_progress,
 };
 use gpui::*;
 
@@ -49,15 +49,10 @@ impl SharedConversionProgress {
         } else {
             0.0
         };
-        let mut guard = match self.latest.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        *guard = Some(ConversionProgressUpdate {
+        *lock_unpoisoned(&self.latest) = Some(ConversionProgressUpdate {
             progress,
             stage: stage.to_string(),
         });
-        drop(guard);
         self.dirty.store(true, Ordering::Release);
     }
 
@@ -65,11 +60,7 @@ impl SharedConversionProgress {
         if !self.dirty.swap(false, Ordering::AcqRel) {
             return None;
         }
-        let mut guard = match self.latest.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        guard.take()
+        lock_unpoisoned(&self.latest).take()
     }
 
     pub(super) fn mark_done(&self) {
@@ -89,297 +80,136 @@ impl Drop for ProgressDoneGuard {
     }
 }
 
-struct BatchWorkerGuard {
-    entity: WeakEntity<KindleStudio>,
-    generation: u64,
-    cx: AsyncApp,
-    armed: bool,
-}
-
-impl BatchWorkerGuard {
-    fn new(entity: WeakEntity<KindleStudio>, generation: u64, cx: AsyncApp) -> Self {
-        Self {
-            entity,
-            generation,
-            cx,
-            armed: true,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for BatchWorkerGuard {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let generation = self.generation;
-        let _ = self.entity.update(&mut self.cx, |this, cx| {
-            this.finish_batch_worker(generation, cx);
-        });
-    }
-}
-
-struct DropWorkerGuard {
-    entity: WeakEntity<KindleStudio>,
-    cx: AsyncApp,
-    armed: bool,
-}
-
-impl DropWorkerGuard {
-    fn new(entity: WeakEntity<KindleStudio>, cx: AsyncApp) -> Self {
-        Self {
-            entity,
-            cx,
-            armed: true,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for DropWorkerGuard {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let _ = self.entity.update(&mut self.cx, |this, cx| {
-            this.finish_drop_worker(cx);
-        });
-    }
-}
-
-struct ActiveTaskGuard {
-    entity: WeakEntity<KindleStudio>,
-    generation: u64,
-    task_id: u64,
-    path: PathBuf,
-    cx: AsyncApp,
-    armed: bool,
-}
-
-impl ActiveTaskGuard {
-    fn new(
-        entity: WeakEntity<KindleStudio>,
-        generation: u64,
-        task_id: u64,
-        path: PathBuf,
-        cx: AsyncApp,
-    ) -> Self {
-        Self {
-            entity,
-            generation,
-            task_id,
-            path,
-            cx,
-            armed: true,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for ActiveTaskGuard {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let generation = self.generation;
-        let task_id = self.task_id;
-        let path = self.path.clone();
-        let _ = self.entity.update(&mut self.cx, |this, cx| {
-            this.finish_active_batch_task(
-                generation,
-                task_id,
-                &path,
-                ConversionOutcome::Cancelled,
-                cx,
-            );
-        });
-    }
-}
-
-struct DropJobGuard {
-    entity: WeakEntity<KindleStudio>,
-    task_id: u64,
-    path: PathBuf,
-    cx: AsyncApp,
-    armed: bool,
-}
-
-impl DropJobGuard {
-    fn new(entity: WeakEntity<KindleStudio>, task_id: u64, path: PathBuf, cx: AsyncApp) -> Self {
-        Self {
-            entity,
-            task_id,
-            path,
-            cx,
-            armed: true,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for DropJobGuard {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let task_id = self.task_id;
-        let path = self.path.clone();
-        let _ = self.entity.update(&mut self.cx, |this, cx| {
-            this.apply_conversion_outcome(task_id, &path, None, ConversionOutcome::Cancelled);
-            cx.notify();
-        });
-    }
-}
-
-struct DeleteGuard {
-    entity: WeakEntity<KindleStudio>,
-    cx: AsyncApp,
-    armed: bool,
-}
-
-impl DeleteGuard {
-    fn new(entity: WeakEntity<KindleStudio>, cx: AsyncApp) -> Self {
-        Self {
-            entity,
-            cx,
-            armed: true,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for DeleteGuard {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let _ = self.entity.update(&mut self.cx, |this, cx| {
-            this.delete_in_progress = false;
-            cx.notify();
-        });
-    }
-}
-
 enum GuardTarget {
     Live(WeakEntity<KindleStudio>, AsyncApp),
     #[cfg(test)]
     Test(std::rc::Rc<std::cell::RefCell<KindleStudio>>),
 }
 
-struct DeviceRefreshGuard {
+struct ArmedUiGuard<F: FnOnce(&mut KindleStudio, Option<&mut Context<KindleStudio>>)> {
     target: GuardTarget,
-    generation: u64,
-    armed: bool,
+    on_drop: Option<F>,
 }
 
-impl DeviceRefreshGuard {
-    fn new(entity: WeakEntity<KindleStudio>, cx: AsyncApp, generation: u64) -> Self {
+impl<F: FnOnce(&mut KindleStudio, Option<&mut Context<KindleStudio>>)> ArmedUiGuard<F> {
+    fn new(entity: WeakEntity<KindleStudio>, cx: AsyncApp, on_drop: F) -> Self {
         Self {
             target: GuardTarget::Live(entity, cx),
-            generation,
-            armed: true,
+            on_drop: Some(on_drop),
         }
     }
 
     #[cfg(test)]
+    fn new_for_test(studio: std::rc::Rc<std::cell::RefCell<KindleStudio>>, on_drop: F) -> Self {
+        Self {
+            target: GuardTarget::Test(studio),
+            on_drop: Some(on_drop),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.on_drop = None;
+    }
+}
+
+impl<F: FnOnce(&mut KindleStudio, Option<&mut Context<KindleStudio>>)> Drop for ArmedUiGuard<F> {
+    fn drop(&mut self) {
+        let Some(on_drop) = self.on_drop.take() else {
+            return;
+        };
+        match &mut self.target {
+            GuardTarget::Live(entity, cx) => {
+                let _ = entity.update(cx, |this, cx| on_drop(this, Some(cx)));
+            }
+            #[cfg(test)]
+            GuardTarget::Test(studio) => on_drop(&mut studio.borrow_mut(), None),
+        }
+    }
+}
+
+#[cfg(test)]
+type TestGuardCallback = Box<dyn FnOnce(&mut KindleStudio, Option<&mut Context<KindleStudio>>)>;
+
+#[cfg(test)]
+pub(super) struct DeviceRefreshGuard(ArmedUiGuard<TestGuardCallback>);
+
+#[cfg(test)]
+impl DeviceRefreshGuard {
     pub(super) fn new_for_test(
         studio: std::rc::Rc<std::cell::RefCell<KindleStudio>>,
         generation: u64,
     ) -> Self {
-        Self {
-            target: GuardTarget::Test(studio),
-            generation,
-            armed: true,
-        }
-    }
-
-    pub(super) fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for DeviceRefreshGuard {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let generation = self.generation;
-        match &mut self.target {
-            GuardTarget::Live(entity, cx) => {
-                let _ = entity.update(cx, |this, cx| {
-                    if this.rollback_refresh_guard(generation) {
-                        cx.notify();
-                    }
-                });
-            }
-            #[cfg(test)]
-            GuardTarget::Test(studio) => {
-                studio.borrow_mut().rollback_refresh_guard(generation);
-            }
-        }
-    }
-}
-
-struct EjectGuard {
-    target: GuardTarget,
-    armed: bool,
-}
-
-impl EjectGuard {
-    fn new(entity: WeakEntity<KindleStudio>, cx: AsyncApp) -> Self {
-        Self {
-            target: GuardTarget::Live(entity, cx),
-            armed: true,
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn new_for_test(studio: std::rc::Rc<std::cell::RefCell<KindleStudio>>) -> Self {
-        Self {
-            target: GuardTarget::Test(studio),
-            armed: true,
-        }
-    }
-
-    pub(super) fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for EjectGuard {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        match &mut self.target {
-            GuardTarget::Live(entity, cx) => {
-                let _ = entity.update(cx, |this, cx| {
-                    this.rollback_eject_guard();
+        Self(ArmedUiGuard::new_for_test(
+            studio,
+            Box::new(move |this, cx| {
+                if this.rollback_refresh_guard(generation)
+                    && let Some(cx) = cx
+                {
                     cx.notify();
-                });
-            }
-            #[cfg(test)]
-            GuardTarget::Test(studio) => {
-                studio.borrow_mut().rollback_eject_guard();
+                }
+            }),
+        ))
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.0.disarm();
+    }
+}
+
+#[cfg(test)]
+pub(super) struct EjectGuard(ArmedUiGuard<TestGuardCallback>);
+
+#[cfg(test)]
+impl EjectGuard {
+    pub(super) fn new_for_test(studio: std::rc::Rc<std::cell::RefCell<KindleStudio>>) -> Self {
+        Self(ArmedUiGuard::new_for_test(
+            studio,
+            Box::new(|this, cx| {
+                this.rollback_eject_guard();
+                if let Some(cx) = cx {
+                    cx.notify();
+                }
+            }),
+        ))
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.0.disarm();
+    }
+}
+
+fn spawn_conversion_progress_poller(
+    this: WeakEntity<KindleStudio>,
+    progress: SharedConversionProgress,
+    task_id: u64,
+    poll_path: PathBuf,
+    batch_generation: Option<u64>,
+    cx: &AsyncApp,
+) -> Task<()> {
+    cx.spawn(async move |cx| {
+        while !progress.is_done() {
+            cx.background_executor()
+                .timer(Duration::from_millis(60))
+                .await;
+            if let Some(update) = progress.take_if_dirty()
+                && this
+                    .update(cx, |this, cx| {
+                        if this.apply_conversion_progress(
+                            task_id,
+                            &poll_path,
+                            batch_generation,
+                            update.progress,
+                            &update.stage,
+                        ) {
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+            {
+                break;
             }
         }
-    }
+    })
 }
 
 pub(super) fn should_continue_scan_poll(
@@ -513,9 +343,7 @@ fn spawn_file_manager(dir: &Path) -> Result<(), String> {
         .stderr(Stdio::null());
 
     {
-        let mut children = FILE_MANAGER_CHILDREN
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut children = lock_unpoisoned(&FILE_MANAGER_CHILDREN);
         children.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
         if children.len() >= MAX_PENDING_FILE_MANAGER_CHILDREN {
             return Err("Too many file manager windows already launching.".to_string());
@@ -530,9 +358,7 @@ fn spawn_file_manager(dir: &Path) -> Result<(), String> {
         )
     })?;
 
-    let mut children = FILE_MANAGER_CHILDREN
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let mut children = lock_unpoisoned(&FILE_MANAGER_CHILDREN);
     children.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
     if children.len() < MAX_PENDING_FILE_MANAGER_CHILDREN {
         children.push(child);
@@ -556,11 +382,7 @@ impl KindleStudio {
     }
 
     fn drop_queue_len(&self) -> usize {
-        let guard = match self.drop_queue.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        guard.len()
+        lock_unpoisoned(&self.drop_queue).len()
     }
 
     fn drop_queue_is_empty(&self) -> bool {
@@ -953,7 +775,13 @@ impl KindleStudio {
         };
 
         cx.spawn(async move |this, cx| {
-            let mut refresh_guard = DeviceRefreshGuard::new(this.clone(), cx.clone(), generation);
+            let mut refresh_guard = ArmedUiGuard::new(this.clone(), cx.clone(), move |this, cx| {
+                if this.rollback_refresh_guard(generation)
+                    && let Some(cx) = cx
+                {
+                    cx.notify();
+                }
+            });
             let (device, files) = cx
                 .background_executor()
                 .spawn(async move {
@@ -1019,7 +847,12 @@ impl KindleStudio {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let mut eject_guard = EjectGuard::new(this.clone(), cx.clone());
+            let mut eject_guard = ArmedUiGuard::new(this.clone(), cx.clone(), |this, cx| {
+                this.rollback_eject_guard();
+                if let Some(cx) = cx {
+                    cx.notify();
+                }
+            });
             let res = cx
                 .background_executor()
                 .spawn(async move { eject_kindle_device(&device) })
@@ -1103,12 +936,8 @@ impl KindleStudio {
         deleted_stem_lower: &str,
         deleted_sanitized_lower: &str,
     ) -> bool {
-        let raw_stem = item.path.file_stem().unwrap_or_default().to_string_lossy();
-        let raw_stem_lower = raw_stem.to_lowercase();
-        let sanitized_stem_lower =
-            kfx_converter::KindleSync::sanitize_filename(&raw_stem).to_lowercase();
-        let sanitized_title_lower =
-            kfx_converter::KindleSync::sanitize_filename(&item.title).to_lowercase();
+        let (raw_stem_lower, sanitized_stem_lower, sanitized_title_lower) =
+            epub_stem_keys(&item.path, &item.title);
         raw_stem_lower == deleted_stem_lower
             || sanitized_stem_lower == deleted_stem_lower
             || sanitized_title_lower == deleted_stem_lower
@@ -1200,7 +1029,12 @@ impl KindleStudio {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let mut delete_guard = DeleteGuard::new(this.clone(), cx.clone());
+            let mut delete_guard = ArmedUiGuard::new(this.clone(), cx.clone(), |this, cx| {
+                this.delete_in_progress = false;
+                if let Some(cx) = cx {
+                    cx.notify();
+                }
+            });
             let (del_res, new_device, existing_local_kfx) = cx
                 .background_executor()
                 .spawn(async move {
@@ -1386,10 +1220,7 @@ impl KindleStudio {
                     return;
                 }
 
-                let snapshot = match shared_progress.lock() {
-                    Ok(g) => g.clone(),
-                    Err(p) => p.into_inner().clone(),
-                };
+                let snapshot = lock_unpoisoned(&shared_progress).clone();
 
                 let changed = last_snapshot.as_ref() != Some(&snapshot);
                 let mut generation_matches = true;
@@ -1418,10 +1249,7 @@ impl KindleStudio {
                 return;
             }
 
-            let items = match result_slot.lock() {
-                Ok(mut g) => g.take().unwrap_or_default(),
-                Err(p) => p.into_inner().take().unwrap_or_default(),
-            };
+            let items = lock_unpoisoned(&result_slot).take().unwrap_or_default();
 
             this.update(cx, |this, cx| {
                 if this.folder_state.scan_generation != generation {
@@ -1500,15 +1328,11 @@ impl KindleStudio {
         }
         let active_gen = self.batch_generation;
 
-        let drained: Vec<(u64, PathBuf)> = if let Some(ref queue) = self.batch_queue {
-            let mut guard = match queue.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            guard.drain(..).collect()
-        } else {
-            Vec::new()
-        };
+        let drained: Vec<(u64, PathBuf)> = self
+            .batch_queue
+            .as_ref()
+            .map(|queue| lock_unpoisoned(queue).drain(..).collect())
+            .unwrap_or_default();
 
         for (task_id, path_buf) in drained {
             self.apply_conversion_outcome(
@@ -1736,21 +1560,17 @@ impl KindleStudio {
 
             cx.spawn(async move |this, cx| {
                 let mut worker_guard =
-                    BatchWorkerGuard::new(this.clone(), run_generation, cx.clone());
+                    ArmedUiGuard::new(this.clone(), cx.clone(), move |this, cx| {
+                        if let Some(cx) = cx {
+                            this.finish_batch_worker(run_generation, cx);
+                        }
+                    });
                 loop {
                     if cancel.load(Ordering::SeqCst) {
                         break;
                     }
 
-                    let next = {
-                        let mut guard = match q.lock() {
-                            Ok(g) => g,
-                            Err(poisoned) => poisoned.into_inner(),
-                        };
-                        guard.pop_front()
-                    };
-
-                    let Some((task_id, path_buf)) = next else {
+                    let Some((task_id, path_buf)) = lock_unpoisoned(&q).pop_front() else {
                         break;
                     };
 
@@ -1776,27 +1596,11 @@ impl KindleStudio {
                                 return;
                             }
                             should_run = true;
-                            if let Some(t) = this.tasks.iter_mut().find(|t| t.id == task_id) {
-                                t.status = TaskStatus::Converting;
-                                t.progress = 0.05;
-                            }
+                            this.mark_drop_job_started_state(task_id, &path_buf);
                             if let Some(ref mut bp) = this.folder_state.batch_progress {
                                 bp.active_tasks += 1;
                                 bp.current_filename = filename.clone();
                                 bp.current_stage = "Starting...".into();
-                            }
-                            let norm_opt = this.active_canonical_by_raw.get(&path_buf).cloned();
-                            let indices =
-                                this.matching_folder_item_indices(&path_buf, norm_opt.as_deref());
-                            if !indices.is_empty() {
-                                for idx in indices {
-                                    this.folder_state.items[idx].status =
-                                        LocalEpubStatus::Processing {
-                                            stage: "Starting...".into(),
-                                            progress: 5,
-                                        };
-                                }
-                                this.mark_folder_items_dirty();
                             }
                             cx.notify();
                         })
@@ -1809,42 +1613,29 @@ impl KindleStudio {
                         break;
                     }
 
-                    let mut active_task_guard = ActiveTaskGuard::new(
-                        this.clone(),
-                        run_generation,
-                        task_id,
-                        path_buf.clone(),
-                        cx.clone(),
-                    );
+                    let task_path = path_buf.clone();
+                    let mut active_task_guard =
+                        ArmedUiGuard::new(this.clone(), cx.clone(), move |this, cx| {
+                            if let Some(cx) = cx {
+                                this.finish_active_batch_task(
+                                    run_generation,
+                                    task_id,
+                                    &task_path,
+                                    ConversionOutcome::Cancelled,
+                                    cx,
+                                );
+                            }
+                        });
 
                     let shared_progress = SharedConversionProgress::new();
-                    let progress_for_poll = shared_progress.clone();
-                    let poll_path = path_buf.clone();
-                    let poll_this = this.clone();
-                    let progress_poller = cx.spawn(async move |cx| {
-                        while !progress_for_poll.is_done() {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(60))
-                                .await;
-                            if let Some(update) = progress_for_poll.take_if_dirty()
-                                && poll_this
-                                    .update(cx, |this, cx| {
-                                        if this.apply_conversion_progress(
-                                            task_id,
-                                            &poll_path,
-                                            Some(run_generation),
-                                            update.progress,
-                                            &update.stage,
-                                        ) {
-                                            cx.notify();
-                                        }
-                                    })
-                                    .is_err()
-                            {
-                                break;
-                            }
-                        }
-                    });
+                    let progress_poller = spawn_conversion_progress_poller(
+                        this.clone(),
+                        shared_progress.clone(),
+                        task_id,
+                        path_buf.clone(),
+                        Some(run_generation),
+                        cx,
+                    );
 
                     let target_path = path_buf.clone();
                     let s = s_clone.clone();
@@ -2100,11 +1891,7 @@ impl KindleStudio {
         }
 
         let queue_len = {
-            let queue = self.drop_queue.clone();
-            let mut guard = match queue.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
+            let mut guard = lock_unpoisoned(&self.drop_queue);
             guard.extend(prepared);
             guard.len()
         };
@@ -2196,17 +1983,13 @@ impl KindleStudio {
         for _ in 0..count {
             let q = self.drop_queue.clone();
             cx.spawn(async move |this, cx| {
-                let mut worker_guard = DropWorkerGuard::new(this.clone(), cx.clone());
+                let mut worker_guard = ArmedUiGuard::new(this.clone(), cx.clone(), |this, cx| {
+                    if let Some(cx) = cx {
+                        this.finish_drop_worker(cx);
+                    }
+                });
                 loop {
-                    let next_job = {
-                        let mut guard = match q.lock() {
-                            Ok(g) => g,
-                            Err(poisoned) => poisoned.into_inner(),
-                        };
-                        guard.pop_front()
-                    };
-
-                    let Some(job) = next_job else {
+                    let Some(job) = lock_unpoisoned(&q).pop_front() else {
                         break;
                     };
 
@@ -2224,38 +2007,30 @@ impl KindleStudio {
                         break;
                     }
 
+                    let guard_task_id = job.task_id;
+                    let guard_path = job.path.clone();
                     let mut drop_job_guard =
-                        DropJobGuard::new(this.clone(), job.task_id, job.path.clone(), cx.clone());
+                        ArmedUiGuard::new(this.clone(), cx.clone(), move |this, cx| {
+                            this.apply_conversion_outcome(
+                                guard_task_id,
+                                &guard_path,
+                                None,
+                                ConversionOutcome::Cancelled,
+                            );
+                            if let Some(cx) = cx {
+                                cx.notify();
+                            }
+                        });
 
                     let shared_progress = SharedConversionProgress::new();
-                    let progress_for_poll = shared_progress.clone();
-                    let poll_task_id = job.task_id;
-                    let poll_path = job.path.clone();
-                    let poll_this = this.clone();
-                    let progress_poller = cx.spawn(async move |cx| {
-                        while !progress_for_poll.is_done() {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(60))
-                                .await;
-                            if let Some(update) = progress_for_poll.take_if_dirty()
-                                && poll_this
-                                    .update(cx, |this, cx| {
-                                        if this.apply_conversion_progress(
-                                            poll_task_id,
-                                            &poll_path,
-                                            None,
-                                            update.progress,
-                                            &update.stage,
-                                        ) {
-                                            cx.notify();
-                                        }
-                                    })
-                                    .is_err()
-                            {
-                                break;
-                            }
-                        }
-                    });
+                    let progress_poller = spawn_conversion_progress_poller(
+                        this.clone(),
+                        shared_progress.clone(),
+                        job.task_id,
+                        job.path.clone(),
+                        None,
+                        cx,
+                    );
 
                     let bg_path = job.path.clone();
                     let bg_settings = job.settings.clone();

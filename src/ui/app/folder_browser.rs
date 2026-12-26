@@ -2,6 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use super::KindleStudio;
+use super::components::{render_progress_bar, render_toolbar_btn};
 use crate::state::{
     BatchProgressState, EpubSortField, LocalEpubItem, LocalEpubStatus, ScanPhase, ScanProgressState,
 };
@@ -301,12 +302,7 @@ fn compute_folder_toolbar_state(
 
 impl KindleStudio {
     /// Renders the Local Folder EPUB Browser View (Path selector, Filter/Selection bar, Table, Batch actions).
-    pub(super) fn render_folder_browser_view(
-        &self,
-        cx: &mut Context<Self>,
-        in_split: bool,
-    ) -> impl IntoElement {
-        let _ = in_split;
+    pub(super) fn render_folder_browser_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let selected_count = self
             .folder_state
             .items
@@ -428,73 +424,28 @@ impl KindleStudio {
                             .items_center()
                             .gap_2()
                             .child(
-                                div()
-                                    .id("btn_select_all")
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(Theme::bg_card_hover())
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(Theme::text_muted())
-                                    .cursor_pointer()
-                                    .child("✓ Select All")
+                                render_toolbar_btn("btn_select_all", "✓ Select All", Theme::text_muted(), false)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.toggle_select_all(true, cx);
                                     })),
                             )
                             .child(
-                                div()
-                                    .id("btn_deselect_all")
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(Theme::bg_card_hover())
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(Theme::text_muted())
-                                    .cursor_pointer()
-                                    .child("Deselect All")
+                                render_toolbar_btn("btn_deselect_all", "Deselect All", Theme::text_muted(), false)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.toggle_select_all(false, cx);
                                     })),
                             )
                             .child(
-                                div()
-                                    .id("btn_select_unconverted")
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(Theme::bg_card_hover())
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(Theme::accent_amber())
-                                    .cursor_pointer()
-                                    .child("⭐ Unconverted Only")
+                                render_toolbar_btn("btn_select_unconverted", "⭐ Unconverted Only", Theme::accent_amber(), true)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.select_unconverted_only(cx);
                                     })),
                             )
+                            .child(div().w(px(1.0)).h(px(16.0)).bg(Theme::border()))
                             .child(
-                                div()
-                                    .w(px(1.0))
-                                    .h(px(16.0))
-                                    .bg(Theme::border())
-                            )
-                            .child(
-                                div()
-                                    .id("folder_toggle_content_type")
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .bg(Theme::bg_card_hover())
+                                render_toolbar_btn("folder_toggle_content_type", format!("Format: {}", self.settings.content_type), Theme::text_primary(), true)
                                     .border_1()
                                     .border_color(Theme::border())
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(Theme::text_primary())
-                                    .child(format!("Format: {}", self.settings.content_type))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.settings.content_type = if this.settings.content_type == "PDOC" {
                                             "EBOK".into()
@@ -505,65 +456,44 @@ impl KindleStudio {
                                     })),
                             )
                             .child(
-                                div()
-                                    .id("folder_toggle_word_wise")
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .bg(if self.settings.word_wise { Theme::accent_purple() } else { Theme::bg_card_hover() })
-                                    .border_1()
-                                    .border_color(if self.settings.word_wise { Theme::accent_purple() } else { Theme::border() })
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(if self.settings.word_wise { Theme::text_primary() } else { Theme::text_muted() })
-                                    .child(if self.settings.word_wise { "🟣 Word Wise ON" } else { "⚪ Word Wise OFF" })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.settings.word_wise = !this.settings.word_wise;
-                                        cx.notify();
-                                    })),
+                                render_toolbar_btn(
+                                    "folder_toggle_word_wise",
+                                    if self.settings.word_wise { "🟣 Word Wise ON" } else { "⚪ Word Wise OFF" },
+                                    if self.settings.word_wise { Theme::text_primary() } else { Theme::text_muted() },
+                                    true,
+                                )
+                                .bg(if self.settings.word_wise { Theme::accent_purple() } else { Theme::bg_card_hover() })
+                                .border_1()
+                                .border_color(if self.settings.word_wise { Theme::accent_purple() } else { Theme::border() })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.settings.word_wise = !this.settings.word_wise;
+                                    cx.notify();
+                                })),
                             ),
                     )
                     .child(
                         if let Some(ref bp) = self.folder_state.batch_progress {
                             let counts = batch_toolbar_counts(bp);
+                            let badges = [
+                                (format!("✓ {} done", counts.completed), Theme::accent_green(), FontWeight::BOLD),
+                                (format!("⚡ {} active", counts.active), Theme::accent_amber(), FontWeight::BOLD),
+                                (format!("⏳ {} waiting", counts.waiting), Theme::text_muted(), FontWeight::SEMIBOLD),
+                            ];
                             div()
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .child(
+                                .children(badges.into_iter().map(|(label, color, weight)| {
                                     div()
                                         .px_2p5()
                                         .py_1()
                                         .rounded_md()
                                         .bg(Theme::bg_card_hover())
                                         .text_xs()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(Theme::accent_green())
-                                        .child(format!("✓ {} done", counts.completed)),
-                                )
-                                .child(
-                                    div()
-                                        .px_2p5()
-                                        .py_1()
-                                        .rounded_md()
-                                        .bg(Theme::bg_card_hover())
-                                        .text_xs()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(Theme::accent_amber())
-                                        .child(format!("⚡ {} active", counts.active)),
-                                )
-                                .child(
-                                    div()
-                                        .px_2p5()
-                                        .py_1()
-                                        .rounded_md()
-                                        .bg(Theme::bg_card_hover())
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(Theme::text_muted())
-                                        .child(format!("⏳ {} waiting", counts.waiting)),
-                                )
+                                        .font_weight(weight)
+                                        .text_color(color)
+                                        .child(label)
+                                }))
                                 .into_any_element()
                         } else {
                             div()
@@ -681,53 +611,34 @@ impl KindleStudio {
                 if let Some(ref bp) = self.folder_state.batch_progress {
                     self.render_batch_progress_bar(bp, cx)
                 } else {
-                    let can_batch_convert = toolbar.can_batch_convert;
-                    let can_batch_sync = toolbar.can_batch_sync;
-
+                    let actions = [
+                        ("btn_batch_convert", toolbar.can_batch_convert, Theme::accent_amber(), toolbar.convert_button_label, false),
+                        ("btn_batch_convert_sync", toolbar.can_batch_sync, Theme::accent_green(), toolbar.sync_button_label, true),
+                    ];
                     div()
                         .flex()
                         .gap_3()
                         .pt_2()
-                        .child(
+                        .children(actions.into_iter().map(|(id, enabled, active_bg, label, sync)| {
                             div()
-                                .id("btn_batch_convert")
+                                .id(id)
                                 .flex_1()
                                 .py_2p5()
                                 .rounded_xl()
-                                .bg(if can_batch_convert { Theme::accent_amber() } else { Theme::bg_card_hover() })
+                                .bg(if enabled { active_bg } else { Theme::bg_card_hover() })
                                 .text_sm()
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(if can_batch_convert { Theme::bg_root() } else { Theme::text_muted() })
+                                .text_color(if enabled { Theme::bg_root() } else { Theme::text_muted() })
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(toolbar.convert_button_label)
-                                .when(can_batch_convert, |el| {
-                                    el.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
-                                        this.convert_selected_epubs(false, cx);
+                                .child(label)
+                                .when(enabled, |el| {
+                                    el.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                                        this.convert_selected_epubs(sync, cx);
                                     }))
-                                }),
-                        )
-                        .child(
-                            div()
-                                .id("btn_batch_convert_sync")
-                                .flex_1()
-                                .py_2p5()
-                                .rounded_xl()
-                                .bg(if can_batch_sync { Theme::accent_green() } else { Theme::bg_card_hover() })
-                                .text_sm()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(if can_batch_sync { Theme::bg_root() } else { Theme::text_muted() })
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(toolbar.sync_button_label)
-                                .when(can_batch_sync, |el| {
-                                    el.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
-                                        this.convert_selected_epubs(true, cx);
-                                    }))
-                                }),
-                        )
+                                })
+                        }))
                         .into_any_element()
                 }
             )
@@ -741,11 +652,18 @@ impl KindleStudio {
             .size_full()
             .overflow_hidden()
             .p_6()
-            .child(self.render_folder_browser_view(cx, false))
+            .child(self.render_folder_browser_view(cx))
     }
 
     /// Renders sortable column headers for the EPUB library table view (Option B).
     pub(super) fn render_table_column_headers(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        const COLS: [(&str, EpubSortField, Option<f32>); 5] = [
+            ("Title", EpubSortField::Title, None),
+            ("Author", EpubSortField::Author, Some(140.0)),
+            ("Size", EpubSortField::FileSize, Some(70.0)),
+            ("Date", EpubSortField::DateModified, Some(85.0)),
+            ("Status", EpubSortField::Status, Some(160.0)),
+        ];
         div()
             .flex()
             .items_center()
@@ -769,41 +687,13 @@ impl KindleStudio {
                     .text_color(Theme::text_muted())
                     .child("☐"),
             )
-            // 1. Title Column Header
-            .child(self.render_sort_column_cell(
-                "Title",
-                EpubSortField::Title,
-                div().flex_1().min_w_0(),
-                cx,
-            ))
-            // 2. Author Column Header
-            .child(self.render_sort_column_cell(
-                "Author",
-                EpubSortField::Author,
-                div().w(px(140.0)).flex_shrink_0().min_w_0(),
-                cx,
-            ))
-            // 3. Size Column Header
-            .child(self.render_sort_column_cell(
-                "Size",
-                EpubSortField::FileSize,
-                div().w(px(70.0)).flex_shrink_0(),
-                cx,
-            ))
-            // 4. Date Column Header
-            .child(self.render_sort_column_cell(
-                "Date",
-                EpubSortField::DateModified,
-                div().w(px(85.0)).flex_shrink_0(),
-                cx,
-            ))
-            // 5. Status Column Header
-            .child(self.render_sort_column_cell(
-                "Status",
-                EpubSortField::Status,
-                div().w(px(160.0)).flex_shrink_0(),
-                cx,
-            ))
+            .children(COLS.into_iter().map(|(label, field, width)| {
+                let cell = match width {
+                    Some(w) => div().w(px(w)).flex_shrink_0().min_w_0(),
+                    None => div().flex_1().min_w_0(),
+                };
+                self.render_sort_column_cell(label, field, cell, cx)
+            }))
             // Scrollbar spacer (14px)
             .child(div().w(px(14.0)).flex_shrink_0())
     }
@@ -1050,16 +940,12 @@ impl KindleStudio {
             .into_any_element()
     }
 
-    fn scan_progress_summary(sp: &ScanProgressState) -> (&'static str, String, String, f32) {
-        scan_progress_summary(sp)
-    }
-
     fn render_scan_progress_card(
         &self,
         sp: &ScanProgressState,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (icon, detail, badge, frac) = Self::scan_progress_summary(sp);
+        let (icon, detail, badge, frac) = scan_progress_summary(sp);
 
         div()
             .size_full()
@@ -1110,21 +996,13 @@ impl KindleStudio {
                                     .child(badge),
                             ),
                     )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(8.0))
-                            .rounded_full()
-                            .bg(Theme::bg_root())
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .h_full()
-                                    .rounded_full()
-                                    .bg(Theme::accent_amber())
-                                    .w(DefiniteLength::Fraction(frac)),
-                            ),
-                    )
+                    .child(render_progress_bar(
+                        None,
+                        px(8.0),
+                        Theme::bg_root(),
+                        Theme::accent_amber(),
+                        frac,
+                    ))
                     .child(
                         div()
                             .flex()
@@ -1166,7 +1044,7 @@ impl KindleStudio {
         sp: &ScanProgressState,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (icon, detail, badge, frac) = Self::scan_progress_summary(sp);
+        let (icon, detail, badge, frac) = scan_progress_summary(sp);
 
         div()
             .relative()

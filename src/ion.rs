@@ -397,9 +397,8 @@ impl IonWriter {
         self.buf.extend_from_slice(&ION_BVM);
     }
 
-    /// Serializes an `IonValue` into binary Ion in a single forward pass with exact
-    /// container headers (zero intermediate `copy_within` shifts).
-    pub fn write_value(&mut self, val: &IonValue) {
+    #[inline]
+    fn write_scalar_value(&mut self, val: &IonValue) -> bool {
         match val {
             IonValue::Null => self.buf.push(0x0F),
             IonValue::Bool(b) => self.buf.push(if *b { 0x11 } else { 0x10 }),
@@ -415,8 +414,20 @@ impl IonWriter {
             IonValue::String(s) => self.write_string(s),
             IonValue::Symbol(sid) => self.write_symbol(*sid),
             IonValue::Blob(b) => self.write_blob(b),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Serializes an `IonValue` into binary Ion in a single forward pass with exact
+    /// container headers (zero intermediate `copy_within` shifts).
+    pub fn write_value(&mut self, val: &IonValue) {
+        if self.write_scalar_value(val) {
+            return;
+        }
+        match val {
             IonValue::Annotated(ann, inner) if ann.is_empty() => self.write_value(inner),
-            IonValue::List(_) | IonValue::Struct(_) | IonValue::Annotated(_, _) => {
+            _ => {
                 let mut sizes = Vec::new();
                 let total_len = collect_container_sizes(val, &mut sizes);
                 self.buf.reserve(total_len);
@@ -428,21 +439,10 @@ impl IonWriter {
     }
 
     fn write_value_with_sizes(&mut self, val: &IonValue, sizes: &[usize], size_idx: &mut usize) {
+        if self.write_scalar_value(val) {
+            return;
+        }
         match val {
-            IonValue::Null => self.buf.push(0x0F),
-            IonValue::Bool(b) => self.buf.push(if *b { 0x11 } else { 0x10 }),
-            IonValue::Int(n) => {
-                if *n >= 0 {
-                    self.write_posint(*n as u64);
-                } else {
-                    self.write_negint(n.unsigned_abs());
-                }
-            }
-            IonValue::Float(f) => self.write_float(*f),
-            IonValue::Decimal(s) => self.write_decimal(s),
-            IonValue::String(s) => self.write_string(s),
-            IonValue::Symbol(sid) => self.write_symbol(*sid),
-            IonValue::Blob(b) => self.write_blob(b),
             IonValue::List(items) => {
                 let payload_len = sizes[*size_idx];
                 *size_idx += 1;
@@ -470,6 +470,7 @@ impl IonWriter {
                     self.write_annotated_with_sizes(ann, inner, payload_len, sizes, size_idx);
                 }
             }
+            _ => unreachable!("scalar IonValue handled by write_scalar_value"),
         }
     }
 
@@ -938,34 +939,18 @@ impl<'a> IonReader<'a> {
                     IonValue::Bool(len_nibble == 1)
                 }
             }
-            0x2 => {
-                if content_len > 8 {
-                    return Err(IonError::MalformedIon(format!(
-                        "Integer payload exceeds 64 bits (length {})",
-                        content_len
-                    )));
-                }
-                let mut int_val: u64 = 0;
-                for i in 0..content_len {
-                    int_val = (int_val << 8) | u64::from(self.buf[payload_start + i]);
-                }
-                self.offset = payload_end;
-                let signed = i64::try_from(int_val).map_err(|_| {
-                    IonError::MalformedIon(format!(
-                        "Positive integer {} overflows i64::MAX",
-                        int_val
-                    ))
-                })?;
-                IonValue::Int(signed)
-            }
-            0x3 => {
-                if content_len == 0 {
+            0x2 | 0x3 => {
+                if type_code == 0x3 && content_len == 0 {
                     return Err(IonError::InvalidTypeDescriptor(td, start_offset));
                 }
                 if content_len > 8 {
+                    let kind = if type_code == 0x2 {
+                        "Integer"
+                    } else {
+                        "Negative integer"
+                    };
                     return Err(IonError::MalformedIon(format!(
-                        "Negative integer payload exceeds 64 bits (length {})",
-                        content_len
+                        "{kind} payload exceeds 64 bits (length {content_len})"
                     )));
                 }
                 let mut int_val: u64 = 0;
@@ -973,13 +958,18 @@ impl<'a> IonReader<'a> {
                     int_val = (int_val << 8) | u64::from(self.buf[payload_start + i]);
                 }
                 self.offset = payload_end;
-                let signed = if int_val == (i64::MAX as u64) + 1 {
+                let signed = if type_code == 0x2 {
+                    i64::try_from(int_val).map_err(|_| {
+                        IonError::MalformedIon(format!(
+                            "Positive integer {int_val} overflows i64::MAX"
+                        ))
+                    })?
+                } else if int_val == (i64::MAX as u64) + 1 {
                     i64::MIN
                 } else {
                     let pos = i64::try_from(int_val).map_err(|_| {
                         IonError::MalformedIon(format!(
-                            "Negative integer -{} overflows i64::MIN",
-                            int_val
+                            "Negative integer -{int_val} overflows i64::MIN"
                         ))
                     })?;
                     pos.checked_neg().ok_or_else(|| {

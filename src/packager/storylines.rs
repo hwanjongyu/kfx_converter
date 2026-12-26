@@ -9,7 +9,7 @@ use super::{
     symbols::LocalSymbols,
 };
 use crate::container::KfxEntity;
-use crate::ion::{IonValue, IonWriter};
+use crate::ion::IonValue;
 use crate::ir::{Block, Section, TextSpan, UriKind, classify_uri};
 use crate::symbols::*;
 use std::collections::{HashMap, HashSet};
@@ -109,8 +109,6 @@ pub(crate) struct PendingLink {
 
 /// Staged storyline element awaiting Pass 2 link coalescing and `$259` serialization.
 pub(crate) struct PendingStoryElement {
-    #[allow(dead_code)]
-    pub(crate) block_eid: u32,
     pub(crate) elem_fields: Vec<(u32, IonValue)>,
     pub(crate) style_events: Vec<IonValue>,
     pub(crate) pending_links: Vec<PendingLink>,
@@ -146,94 +144,6 @@ struct ExtractedBlockRuns {
     pending_links: Vec<PendingLink>,
 }
 
-struct StorylineSymIds {
-    name: u32,
-    content: u32,
-    content_list: u32,
-    story_name: u32,
-    id: u32,
-    type_key: u32,
-    type_text: u32,
-    type_image: u32,
-    resource_name: u32,
-    alt_text: u32,
-    style: u32,
-    style_events: u32,
-    offset: u32,
-    length: u32,
-    index: u32,
-    section_name: u32,
-    page_templates: u32,
-    kfx_id: u32,
-    metadata: u32,
-    key: u32,
-    val: u32,
-    ruby_content: u32,
-    link_to: u32,
-    anchor_name: u32,
-    position: u32,
-    uri: u32,
-    link_visited_style: u32,
-    link_unvisited_style: u32,
-    style_name: u32,
-    text_color: u32,
-    underline: u32,
-    strikethrough: u32,
-    font_weight: u32,
-    font_style: u32,
-    bold: u32,
-    normal: u32,
-    italic: u32,
-    break_inside: u32,
-    avoid: u32,
-}
-
-impl StorylineSymIds {
-    const fn resolve() -> Self {
-        Self {
-            name: KfxSymbol::Name as u32,
-            content: SYM_CONTENT,
-            content_list: KfxSymbol::ContentList as u32,
-            story_name: KfxSymbol::StoryName as u32,
-            id: KfxSymbol::Id as u32,
-            type_key: KfxSymbol::Type as u32,
-            type_text: KfxSymbol::Text as u32,
-            type_image: KfxSymbol::Image as u32,
-            resource_name: KfxSymbol::ResourceName as u32,
-            alt_text: KfxSymbol::AltText as u32,
-            style: KfxSymbol::Style as u32,
-            style_events: KfxSymbol::StyleEvents as u32,
-            offset: KfxSymbol::Offset as u32,
-            length: KfxSymbol::Length as u32,
-            index: KfxSymbol::Index as u32,
-            section_name: KfxSymbol::SectionName as u32,
-            page_templates: KfxSymbol::PageTemplates as u32,
-            kfx_id: KfxSymbol::KfxId as u32,
-            metadata: KfxSymbol::Metadata as u32,
-            key: KfxSymbol::Key as u32,
-            val: KfxSymbol::Value as u32,
-            ruby_content: SYM_RUBY_CONTENT,
-            link_to: KfxSymbol::LinkTo as u32,
-            anchor_name: KfxSymbol::AnchorName as u32,
-            position: KfxSymbol::Position as u32,
-            uri: KfxSymbol::Uri as u32,
-            link_visited_style: KfxSymbol::LinkVisitedStyle as u32,
-            link_unvisited_style: KfxSymbol::LinkUnvisitedStyle as u32,
-            style_name: KfxSymbol::StyleName as u32,
-            text_color: KfxSymbol::TextColor as u32,
-            underline: KfxSymbol::Underline as u32,
-            strikethrough: KfxSymbol::Strikethrough as u32,
-            font_weight: KfxSymbol::FontWeight as u32,
-            font_style: KfxSymbol::FontStyle as u32,
-            bold: KfxSymbol::Bold as u32,
-            normal: KfxSymbol::Normal as u32,
-            italic: KfxSymbol::Italic as u32,
-            break_inside: KfxSymbol::BreakInside as u32,
-            avoid: KfxSymbol::Avoid as u32,
-        }
-    }
-}
-
 /// Deduplicated dynamic `$157 style` emitter for regular inline `text_color` ($19)
 /// and block-level `break_inside: avoid` ($135 / $353) overrides.
 struct DynamicTextStyles<'s> {
@@ -260,24 +170,16 @@ impl<'s> DynamicTextStyles<'s> {
         entities: &mut Vec<KfxEntity>,
         symbols: &mut LocalSymbols,
         rgb: u32,
-        syms: &StorylineSymIds,
     ) -> u32 {
         if let Some(&existing) = self.color_dedup.get(&rgb) {
             return existing;
         }
         let style_sym = allocate_unique_symbol(symbols, "style_color", &mut self.color_idx);
         let style_val = IonValue::Struct(vec![
-            (syms.style_name, IonValue::Symbol(style_sym)),
-            (syms.text_color, IonValue::Int(i64::from(rgb))),
+            (KfxSymbol::StyleName as u32, IonValue::Symbol(style_sym)),
+            (KfxSymbol::TextColor as u32, IonValue::Int(i64::from(rgb))),
         ]);
-        let mut w = IonWriter::new();
-        w.write_bvm();
-        w.write_value(&style_val);
-        entities.push(KfxEntity {
-            entity_id: style_sym,
-            chunk_type: SYM_STYLE,
-            data: w.into_bytes(),
-        });
+        KfxPackager::push_ion_entity_to(entities, SYM_STYLE, style_sym, &style_val);
         self.color_dedup.insert(rgb, style_sym);
         style_sym
     }
@@ -287,33 +189,26 @@ impl<'s> DynamicTextStyles<'s> {
         entities: &mut Vec<KfxEntity>,
         symbols: &mut LocalSymbols,
         base_style_sym: u32,
-        syms: &StorylineSymIds,
     ) -> u32 {
         if let Some(&existing) = self.break_inside_dedup.get(&base_style_sym) {
             return existing;
         }
         let style_sym =
             allocate_unique_symbol(symbols, "style_keep_together", &mut self.break_inside_idx);
-        let mut fields = vec![(syms.style_name, IonValue::Symbol(style_sym))];
+        let sym_style_name = KfxSymbol::StyleName as u32;
+        let sym_break_inside = KfxSymbol::BreakInside as u32;
+        let mut fields = vec![(sym_style_name, IonValue::Symbol(style_sym))];
         if let Some((_, IonValue::Struct(base_fields))) =
             self.style_defs.iter().find(|(s, _)| *s == base_style_sym)
         {
             for (k, v) in base_fields {
-                if *k != syms.style_name && *k != syms.break_inside {
+                if *k != sym_style_name && *k != sym_break_inside {
                     fields.push((*k, v.clone()));
                 }
             }
         }
-        fields.push((syms.break_inside, IonValue::Symbol(syms.avoid)));
-        let style_val = IonValue::Struct(fields);
-        let mut w = IonWriter::new();
-        w.write_bvm();
-        w.write_value(&style_val);
-        entities.push(KfxEntity {
-            entity_id: style_sym,
-            chunk_type: SYM_STYLE,
-            data: w.into_bytes(),
-        });
+        fields.push((sym_break_inside, IonValue::Symbol(KfxSymbol::Avoid as u32)));
+        KfxPackager::push_ion_entity_to(entities, SYM_STYLE, style_sym, &IonValue::Struct(fields));
         self.break_inside_dedup.insert(base_style_sym, style_sym);
         style_sym
     }
@@ -471,7 +366,6 @@ fn extract_style_events_with_base(
     inherited: &str,
     base_offset: usize,
     styles: &StyleSymMap,
-    syms: &StorylineSymIds,
     dyn_styles: &mut DynamicTextStyles<'_>,
     entities: &mut Vec<KfxEntity>,
     symbols: &mut LocalSymbols,
@@ -481,6 +375,9 @@ fn extract_style_events_with_base(
     let mut anchors = Vec::new();
     let mut pending_links = Vec::new();
     let mut offset = base_offset;
+    let sym_offset = KfxSymbol::Offset as u32;
+    let sym_length = KfxSymbol::Length as u32;
+    let sym_style = KfxSymbol::Style as u32;
     let inh = if inherited.is_empty() {
         InlineStyleFlags::default()
     } else {
@@ -502,48 +399,30 @@ fn extract_style_events_with_base(
                 _ => InlineStyleFlags::default(),
             };
 
-            let has_bold = sp.bold_override.unwrap_or(inh.has_bold_tok);
-            let has_italic = sp.italic_override.unwrap_or(inh.has_italic_tok);
-            let has_underline = sp.underline || inh.underline;
-            let has_strike = sp.strike || inh.strike;
-            let has_sup = sp.sup || inh.sup;
-            let has_sub = sp.sub || inh.sub;
-            let has_code = sp.code || inh.code;
-            let has_small_caps = sp.small_caps || inh.small_caps;
-            let has_uppercase = sp.uppercase || inh.uppercase;
-            let has_lowercase = sp.lowercase || inh.lowercase;
-
             let push_style_ev = |events: &mut Vec<IonValue>, style_sym: u32| {
                 events.push(IonValue::Struct(vec![
-                    (syms.offset, IonValue::Int(offset as i64)),
-                    (syms.length, IonValue::Int(span_len as i64)),
-                    (syms.style, IonValue::Symbol(style_sym)),
+                    (sym_offset, IonValue::Int(offset as i64)),
+                    (sym_length, IonValue::Int(span_len as i64)),
+                    (sym_style, IonValue::Symbol(style_sym)),
                 ]));
             };
 
-            if has_bold {
-                push_style_ev(&mut style_events, styles.bold);
-            }
-            if has_italic {
-                push_style_ev(&mut style_events, styles.italic);
-            }
-            if has_underline {
-                push_style_ev(&mut style_events, styles.underline);
-            }
-            if has_strike {
-                push_style_ev(&mut style_events, styles.strikethrough);
-            }
-            if has_sup {
-                push_style_ev(&mut style_events, styles.superscript);
-            }
-            if has_sub {
-                push_style_ev(&mut style_events, styles.subscript);
-            }
-            if has_code {
-                push_style_ev(&mut style_events, styles.code);
-            }
-            if has_small_caps {
-                push_style_ev(&mut style_events, styles.small_caps);
+            for (enabled, style_sym) in [
+                (sp.bold_override.unwrap_or(inh.has_bold_tok), styles.bold),
+                (
+                    sp.italic_override.unwrap_or(inh.has_italic_tok),
+                    styles.italic,
+                ),
+                (sp.underline || inh.underline, styles.underline),
+                (sp.strike || inh.strike, styles.strikethrough),
+                (sp.sup || inh.sup, styles.superscript),
+                (sp.sub || inh.sub, styles.subscript),
+                (sp.code || inh.code, styles.code),
+                (sp.small_caps || inh.small_caps, styles.small_caps),
+            ] {
+                if enabled {
+                    push_style_ev(&mut style_events, style_sym);
+                }
             }
             let is_dropcap = sp.dropcap || sp.dropcap_2 || sp.dropcap_l2;
             if is_dropcap {
@@ -570,14 +449,14 @@ fn extract_style_events_with_base(
                 };
                 push_style_ev(&mut style_events, target_style);
             }
-            if has_uppercase {
+            if sp.uppercase || inh.uppercase {
                 push_style_ev(&mut style_events, styles.uppercase);
             }
-            if has_lowercase {
+            if sp.lowercase || inh.lowercase {
                 push_style_ev(&mut style_events, styles.lowercase);
             }
             if let Some(rgb) = sp.text_color.or(inh.text_color) {
-                let color_sym = dyn_styles.get_or_emit_text_color(entities, symbols, rgb, syms);
+                let color_sym = dyn_styles.get_or_emit_text_color(entities, symbols, rgb);
                 push_style_ev(&mut style_events, color_sym);
             }
             if !is_dropcap && let Some(sz) = sp.font_size_sym.or(inh.font_size_sym) {
@@ -585,10 +464,10 @@ fn extract_style_events_with_base(
             }
             if let Some(ref rt) = span.ruby {
                 style_events.push(IonValue::Struct(vec![
-                    (syms.offset, IonValue::Int(offset as i64)),
-                    (syms.length, IonValue::Int(span_len as i64)),
-                    (syms.style, IonValue::Symbol(styles.ruby)),
-                    (syms.ruby_content, IonValue::String(rt.clone())),
+                    (sym_offset, IonValue::Int(offset as i64)),
+                    (sym_length, IonValue::Int(span_len as i64)),
+                    (sym_style, IonValue::Symbol(styles.ruby)),
+                    (SYM_RUBY_CONTENT, IonValue::String(rt.clone())),
                 ]));
             }
             if let Some(ref href) = span.href {
@@ -636,7 +515,6 @@ fn extract_table_block_with_base(
     cell_spans: &[Vec<Vec<TextSpan>>],
     base_offset: usize,
     styles: &StyleSymMap,
-    syms: &StorylineSymIds,
     dyn_styles: &mut DynamicTextStyles<'_>,
     entities: &mut Vec<KfxEntity>,
     symbols: &mut LocalSymbols,
@@ -669,7 +547,6 @@ fn extract_table_block_with_base(
                     "",
                     char_offset,
                     styles,
-                    syms,
                     dyn_styles,
                     entities,
                     symbols,
@@ -694,14 +571,103 @@ fn extract_table_block_with_base(
     }
 }
 
+/// Shared leaf handler for `Paragraph`, `Heading`, `HorizontalRule`, and `Table` inside list extraction.
+#[allow(clippy::too_many_arguments)]
+fn extract_list_leaf_block(
+    current: &Block,
+    full_text: &mut String,
+    char_offset: &mut usize,
+    style_events: &mut Vec<IonValue>,
+    anchors: &mut Vec<(String, usize)>,
+    pending_links: &mut Vec<PendingLink>,
+    need_sep: Option<&mut bool>,
+    styles: &StyleSymMap,
+    dyn_styles: &mut DynamicTextStyles<'_>,
+    entities: &mut Vec<KfxEntity>,
+    symbols: &mut LocalSymbols,
+) {
+    let push_sep = |has_text: bool, text: &mut String, off: &mut usize, sep: &Option<&mut bool>| {
+        if has_text && matches!(sep.as_deref(), Some(true)) {
+            text.push('\n');
+            *off += 1;
+        }
+    };
+
+    let extracted = match current {
+        Block::Paragraph { id, spans, style }
+        | Block::Heading {
+            id, spans, style, ..
+        } => {
+            let has_text = spans.iter().any(|s| !s.text.is_empty());
+            push_sep(has_text, full_text, char_offset, &need_sep);
+            if !id.is_empty() {
+                anchors.push((id.clone(), *char_offset));
+            }
+            let inherited =
+                inherited_text_tokens(style.as_deref(), matches!(current, Block::Paragraph { .. }));
+            extract_style_events_with_base(
+                spans,
+                &inherited,
+                *char_offset,
+                styles,
+                dyn_styles,
+                entities,
+                symbols,
+            )
+        }
+        Block::HorizontalRule => {
+            push_sep(true, full_text, char_offset, &need_sep);
+            full_text.push_str("---");
+            *char_offset += 3;
+            if let Some(sep) = need_sep {
+                *sep = true;
+            }
+            return;
+        }
+        Block::Table {
+            id,
+            rows,
+            cell_spans,
+        } => {
+            let has_text = rows.len() > 1
+                || rows
+                    .iter()
+                    .any(|r| r.len() > 1 || r.iter().any(|c| !c.is_empty()));
+            push_sep(has_text, full_text, char_offset, &need_sep);
+            let extracted = extract_table_block_with_base(
+                id,
+                rows,
+                cell_spans,
+                *char_offset,
+                styles,
+                dyn_styles,
+                entities,
+                symbols,
+            );
+            debug_assert!(need_sep.is_none() || has_text == !extracted.full_text.is_empty());
+            extracted
+        }
+        Block::List { .. } | Block::Image { .. } => return,
+    };
+
+    if !extracted.full_text.is_empty() {
+        full_text.push_str(&extracted.full_text);
+        *char_offset += crate::ir::str_utf16_len(&extracted.full_text);
+        if let Some(sep) = need_sep {
+            *sep = true;
+        }
+    }
+    style_events.extend(extracted.style_events);
+    anchors.extend(extracted.anchors);
+    pending_links.extend(extracted.pending_links);
+}
+
 /// Iteratively extracts text, style events, anchor offsets, and pending links from a
 /// `Block::List` containing no nested images in O(1) call-stack space, matching `Block::plain_text()`
 /// character-for-character and using UTF-16 code-unit offsets.
-#[allow(clippy::too_many_arguments)]
 fn extract_list_block(
     block: &Block,
     styles: &StyleSymMap,
-    syms: &StorylineSymIds,
     dyn_styles: &mut DynamicTextStyles<'_>,
     entities: &mut Vec<KfxEntity>,
     symbols: &mut LocalSymbols,
@@ -737,33 +703,6 @@ fn extract_list_block(
                         }
                     }
                 }
-                Block::Paragraph { id, spans, style }
-                | Block::Heading {
-                    id, spans, style, ..
-                } => {
-                    if !id.is_empty() {
-                        anchors.push((id.clone(), char_offset));
-                    }
-                    let inherited = inherited_text_tokens(
-                        style.as_deref(),
-                        matches!(current, Block::Paragraph { .. }),
-                    );
-                    let extracted = extract_style_events_with_base(
-                        spans,
-                        &inherited,
-                        char_offset,
-                        styles,
-                        syms,
-                        dyn_styles,
-                        entities,
-                        symbols,
-                    );
-                    full_text.push_str(&extracted.full_text);
-                    char_offset += crate::ir::str_utf16_len(&extracted.full_text);
-                    style_events.extend(extracted.style_events);
-                    anchors.extend(extracted.anchors);
-                    pending_links.extend(extracted.pending_links);
-                }
                 Block::Image { id, alt, href, .. } => {
                     if !id.is_empty() {
                         anchors.push((id.clone(), char_offset));
@@ -785,32 +724,19 @@ fn extract_list_block(
                         char_offset += alt_len;
                     }
                 }
-                Block::HorizontalRule => {
-                    full_text.push_str("---");
-                    char_offset += 3;
-                }
-                Block::Table {
-                    id,
-                    rows,
-                    cell_spans,
-                } => {
-                    let extracted = extract_table_block_with_base(
-                        id,
-                        rows,
-                        cell_spans,
-                        char_offset,
-                        styles,
-                        syms,
-                        dyn_styles,
-                        entities,
-                        symbols,
-                    );
-                    full_text.push_str(&extracted.full_text);
-                    char_offset += crate::ir::str_utf16_len(&extracted.full_text);
-                    style_events.extend(extracted.style_events);
-                    anchors.extend(extracted.anchors);
-                    pending_links.extend(extracted.pending_links);
-                }
+                leaf => extract_list_leaf_block(
+                    leaf,
+                    &mut full_text,
+                    &mut char_offset,
+                    &mut style_events,
+                    &mut anchors,
+                    &mut pending_links,
+                    None,
+                    styles,
+                    dyn_styles,
+                    entities,
+                    symbols,
+                ),
             },
         }
     }
@@ -835,18 +761,15 @@ enum ListSegment<'b> {
 /// Iteratively segments a `Block::List` containing nested `Block::Image`s in O(1) call-stack space,
 /// flushing accumulated text runs around each image so images render as real `$271 image` elements
 /// while maintaining exact 1:1 PID parity with `WordWiseBuilder`.
-#[allow(clippy::too_many_arguments)]
 fn extract_list_segments<'b>(
     block: &'b Block,
     styles: &StyleSymMap,
-    syms: &StorylineSymIds,
     dyn_styles: &mut DynamicTextStyles<'_>,
     entities: &mut Vec<KfxEntity>,
     symbols: &mut LocalSymbols,
 ) -> (Vec<ListSegment<'b>>, Vec<String>) {
     let mut stack = vec![block];
     let mut segments: Vec<ListSegment<'b>> = Vec::new();
-
     let mut full_text = String::new();
     let mut char_offset = 0usize;
     let mut style_events = Vec::new();
@@ -874,101 +797,35 @@ fn extract_list_segments<'b>(
                         anchors: std::mem::take(&mut anchors),
                         pending_links: std::mem::take(&mut pending_links),
                     }));
-                    char_offset = 0;
                     Vec::new()
                 } else {
                     style_events.clear();
                     pending_links.clear();
-                    char_offset = 0;
                     std::mem::take(&mut anchors)
                         .into_iter()
                         .map(|(a, _)| a)
                         .collect()
                 };
+                char_offset = 0;
                 need_sep = false;
                 segments.push(ListSegment::Image {
                     block: current,
                     leading_anchors,
                 });
             }
-            Block::Paragraph { id, spans, style }
-            | Block::Heading {
-                id, spans, style, ..
-            } => {
-                let has_text = spans.iter().any(|s| !s.text.is_empty());
-                if has_text && need_sep {
-                    full_text.push('\n');
-                    char_offset += 1;
-                }
-                if !id.is_empty() {
-                    anchors.push((id.clone(), char_offset));
-                }
-                let inherited = inherited_text_tokens(
-                    style.as_deref(),
-                    matches!(current, Block::Paragraph { .. }),
-                );
-                let extracted = extract_style_events_with_base(
-                    spans,
-                    &inherited,
-                    char_offset,
-                    styles,
-                    syms,
-                    dyn_styles,
-                    entities,
-                    symbols,
-                );
-                if !extracted.full_text.is_empty() {
-                    full_text.push_str(&extracted.full_text);
-                    char_offset += crate::ir::str_utf16_len(&extracted.full_text);
-                    need_sep = true;
-                }
-                style_events.extend(extracted.style_events);
-                anchors.extend(extracted.anchors);
-                pending_links.extend(extracted.pending_links);
-            }
-            Block::HorizontalRule => {
-                if need_sep {
-                    full_text.push('\n');
-                    char_offset += 1;
-                }
-                full_text.push_str("---");
-                char_offset += 3;
-                need_sep = true;
-            }
-            Block::Table {
-                id,
-                rows,
-                cell_spans,
-            } => {
-                let has_text = rows.len() > 1
-                    || rows
-                        .iter()
-                        .any(|r| r.len() > 1 || r.iter().any(|c| !c.is_empty()));
-                if has_text && need_sep {
-                    full_text.push('\n');
-                    char_offset += 1;
-                }
-                let extracted = extract_table_block_with_base(
-                    id,
-                    rows,
-                    cell_spans,
-                    char_offset,
-                    styles,
-                    syms,
-                    dyn_styles,
-                    entities,
-                    symbols,
-                );
-                debug_assert_eq!(has_text, !extracted.full_text.is_empty());
-                if !extracted.full_text.is_empty() {
-                    full_text.push_str(&extracted.full_text);
-                    char_offset += crate::ir::str_utf16_len(&extracted.full_text);
-                    need_sep = true;
-                }
-                style_events.extend(extracted.style_events);
-                anchors.extend(extracted.anchors);
-                pending_links.extend(extracted.pending_links);
-            }
+            leaf => extract_list_leaf_block(
+                leaf,
+                &mut full_text,
+                &mut char_offset,
+                &mut style_events,
+                &mut anchors,
+                &mut pending_links,
+                Some(&mut need_sep),
+                styles,
+                dyn_styles,
+                entities,
+                symbols,
+            ),
         }
     }
 
@@ -1010,32 +867,50 @@ impl<'a> KfxPackager<'a> {
             .or_insert(target);
     }
 
+    fn register_block_anchors(
+        &mut self,
+        section_keys: (&str, &str, &str),
+        block_eid: u32,
+        block_start_pid: usize,
+        anchors: &[(String, usize)],
+        block_id: Option<&str>,
+    ) {
+        for (anc, anc_off) in anchors {
+            Self::register_anchor_target(
+                &mut self.anchor_targets,
+                &mut self.global_anchor_targets,
+                section_keys,
+                anc,
+                (block_eid, block_start_pid + anc_off, *anc_off),
+            );
+        }
+        if let Some(id) = block_id
+            && !id.is_empty()
+            && !crate::ir::is_synthetic_block_id(id)
+        {
+            Self::register_anchor_target(
+                &mut self.anchor_targets,
+                &mut self.global_anchor_targets,
+                section_keys,
+                id,
+                (block_eid, block_start_pid, 0),
+            );
+        }
+    }
+
     fn any_sibling_has_anchor(
         &self,
         section_data: &[super::SectionPackData],
         indices: &[usize],
         anchor: &str,
     ) -> bool {
-        let anchor_str = anchor.to_string();
-        for &idx in indices {
+        indices.iter().any(|&idx| {
             let Some(sec) = section_data.get(idx) else {
-                continue;
+                return false;
             };
-            let norm_raw = self.section_target_index.norm_raw_id(idx);
-            if self
-                .anchor_targets
-                .contains_key(&(sec.raw_id.clone(), anchor_str.clone()))
-                || self
-                    .anchor_targets
-                    .contains_key(&(sec.name.clone(), anchor_str.clone()))
-                || self
-                    .anchor_targets
-                    .contains_key(&(norm_raw.to_string(), anchor_str.clone()))
-            {
-                return true;
-            }
-        }
-        false
+            self.lookup_section_anchor(sec, self.section_target_index.norm_raw_id(idx), anchor)
+                .is_some()
+        })
     }
 
     fn has_concrete_anchor_target(
@@ -1168,7 +1043,6 @@ impl<'a> KfxPackager<'a> {
         symbols: &mut LocalSymbols,
         content_chunk_syms: &mut HashMap<usize, u32>,
         content_sym_counter: &mut usize,
-        syms: &StorylineSymIds,
         text_acc: &mut TextAccumulator,
         used_styles: &mut HashSet<u32>,
         block_info: &mut Vec<(u32, usize)>,
@@ -1183,19 +1057,21 @@ impl<'a> KfxPackager<'a> {
         block_info.push((block_eid, pid_len));
         *running_pid += pid_len;
         used_styles.insert(base_style);
-        record_used_style_events(&style_events, used_styles, syms.style);
+        record_used_style_events(&style_events, used_styles, KfxSymbol::Style as u32);
 
         elements.push(PendingStoryElement {
-            block_eid,
             elem_fields: vec![
-                (syms.id, IonValue::Int(block_eid as i64)),
-                (syms.type_key, IonValue::Symbol(syms.type_text)),
-                (syms.style, IonValue::Symbol(base_style)),
+                (KfxSymbol::Id as u32, IonValue::Int(block_eid as i64)),
                 (
-                    syms.content,
+                    KfxSymbol::Type as u32,
+                    IonValue::Symbol(KfxSymbol::Text as u32),
+                ),
+                (KfxSymbol::Style as u32, IonValue::Symbol(base_style)),
+                (
+                    SYM_CONTENT,
                     IonValue::Struct(vec![
-                        (syms.name, IonValue::Symbol(chunk_sym_id)),
-                        (syms.index, IonValue::Int(chunk_idx as i64)),
+                        (KfxSymbol::Name as u32, IonValue::Symbol(chunk_sym_id)),
+                        (KfxSymbol::Index as u32, IonValue::Int(chunk_idx as i64)),
                     ]),
                 ),
             ],
@@ -1218,7 +1094,6 @@ impl<'a> KfxPackager<'a> {
         content_chunk_syms: &mut HashMap<usize, u32>,
         content_sym_counter: &mut usize,
         styles: &StyleSymMap,
-        syms: &StorylineSymIds,
         text_acc: &mut TextAccumulator,
         used_styles: &mut HashSet<u32>,
         used_resources: &mut Vec<u32>,
@@ -1230,9 +1105,8 @@ impl<'a> KfxPackager<'a> {
             id,
             resource_id,
             alt,
-            width: _,
-            height: _,
             href,
+            ..
         } = block
         else {
             return;
@@ -1247,15 +1121,7 @@ impl<'a> KfxPackager<'a> {
                 (block_eid, block_start_pid, 0),
             );
         }
-        if !id.is_empty() && !crate::ir::is_synthetic_block_id(id) {
-            Self::register_anchor_target(
-                &mut self.anchor_targets,
-                &mut self.global_anchor_targets,
-                section_keys,
-                id,
-                (block_eid, block_start_pid, 0),
-            );
-        }
+        self.register_block_anchors(section_keys, block_eid, block_start_pid, &[], Some(id));
 
         if let Some(resolved_res_id) = self.resolve_resource_key(resource_id) {
             let alt_text = alt.clone().unwrap_or_default();
@@ -1288,17 +1154,19 @@ impl<'a> KfxPackager<'a> {
             used_styles.insert(img_style);
 
             let mut img_fields = vec![
-                (syms.id, IonValue::Int(block_eid as i64)),
-                (syms.style, IonValue::Symbol(img_style)),
-                (syms.type_key, IonValue::Symbol(syms.type_image)),
-                (syms.resource_name, IonValue::Symbol(res_sym_id)),
+                (KfxSymbol::Id as u32, IonValue::Int(block_eid as i64)),
+                (KfxSymbol::Style as u32, IonValue::Symbol(img_style)),
+                (
+                    KfxSymbol::Type as u32,
+                    IonValue::Symbol(KfxSymbol::Image as u32),
+                ),
+                (KfxSymbol::ResourceName as u32, IonValue::Symbol(res_sym_id)),
             ];
             if !alt_text.is_empty() {
-                img_fields.push((syms.alt_text, IonValue::String(alt_text)));
+                img_fields.push((KfxSymbol::AltText as u32, IonValue::String(alt_text)));
             }
 
             elements.push(PendingStoryElement {
-                block_eid,
                 elem_fields: img_fields,
                 style_events: Vec::new(),
                 pending_links: Vec::new(),
@@ -1328,7 +1196,6 @@ impl<'a> KfxPackager<'a> {
                 symbols,
                 content_chunk_syms,
                 content_sym_counter,
-                syms,
                 text_acc,
                 used_styles,
                 block_info,
@@ -1348,7 +1215,6 @@ impl<'a> KfxPackager<'a> {
         content_chunk_syms: &mut HashMap<usize, u32>,
         content_sym_counter: &mut usize,
         styles: &StyleSymMap,
-        syms: &StorylineSymIds,
         dyn_styles: &mut DynamicTextStyles<'_>,
         text_acc: &mut TextAccumulator,
         used_styles: &mut HashSet<u32>,
@@ -1388,6 +1254,15 @@ impl<'a> KfxPackager<'a> {
         let mut elements = Vec::new();
         let mut used_resources = Vec::new();
         let norm_sec_path = Self::normalize_ir_path(&raw_name);
+        let sec_keys = (raw_name.as_str(), sec_name.as_str(), norm_sec_path.as_str());
+        fn last_align_tok(s: &str) -> Option<&str> {
+            s.split_whitespace().rfind(|t| {
+                matches!(
+                    *t,
+                    "align_left" | "align_center" | "align_right" | "align_justify"
+                )
+            })
+        }
 
         for block in &sec.blocks {
             let block_eid = self.alloc_eid();
@@ -1400,15 +1275,8 @@ impl<'a> KfxPackager<'a> {
                     spans,
                     style,
                 } => {
-                    let last_align = style.as_deref().and_then(|s| {
-                        s.split_whitespace().rfind(|t| {
-                            matches!(
-                                *t,
-                                "align_left" | "align_center" | "align_right" | "align_justify"
-                            )
-                        })
-                    });
-                    let centered = last_align == Some("align_center");
+                    let centered =
+                        style.as_deref().and_then(last_align_tok) == Some("align_center");
                     let base_style_sym = match (level, centered) {
                         (1, false) => styles.h1,
                         (2, false) => styles.h2,
@@ -1425,7 +1293,6 @@ impl<'a> KfxPackager<'a> {
                             &mut self.entities,
                             symbols,
                             base_style_sym,
-                            syms,
                         )
                     } else {
                         base_style_sym
@@ -1436,31 +1303,17 @@ impl<'a> KfxPackager<'a> {
                         &inherited,
                         0,
                         styles,
-                        syms,
                         dyn_styles,
                         &mut self.entities,
                         symbols,
                     );
-
-                    for (anc, anc_off) in extracted.anchors {
-                        Self::register_anchor_target(
-                            &mut self.anchor_targets,
-                            &mut self.global_anchor_targets,
-                            (&raw_name, &sec_name, &norm_sec_path),
-                            &anc,
-                            (block_eid, block_start_pid + anc_off, anc_off),
-                        );
-                    }
-                    if !id.is_empty() && !crate::ir::is_synthetic_block_id(id) {
-                        Self::register_anchor_target(
-                            &mut self.anchor_targets,
-                            &mut self.global_anchor_targets,
-                            (&raw_name, &sec_name, &norm_sec_path),
-                            id,
-                            (block_eid, block_start_pid, 0),
-                        );
-                    }
-
+                    self.register_block_anchors(
+                        sec_keys,
+                        block_eid,
+                        block_start_pid,
+                        &extracted.anchors,
+                        Some(id),
+                    );
                     Self::stage_text_element(
                         block_eid,
                         style_sym,
@@ -1470,7 +1323,6 @@ impl<'a> KfxPackager<'a> {
                         symbols,
                         content_chunk_syms,
                         content_sym_counter,
-                        syms,
                         text_acc,
                         used_styles,
                         &mut block_info,
@@ -1480,12 +1332,6 @@ impl<'a> KfxPackager<'a> {
                 }
                 Block::Paragraph { id, spans, style } => {
                     let base_style = if let Some(st) = style.as_deref() {
-                        let last_align = st.split_whitespace().rfind(|t| {
-                            matches!(
-                                *t,
-                                "align_left" | "align_center" | "align_right" | "align_justify"
-                            )
-                        });
                         let is_hanging = has_token(st, "hanging_indent");
                         let is_blockquote =
                             has_token(st, "blockquote") || has_token(st, "indented_block");
@@ -1495,7 +1341,7 @@ impl<'a> KfxPackager<'a> {
                             .rfind(|t| matches!(*t, "italic" | "font_style_normal"))
                             == Some("font_style_normal");
 
-                        match last_align {
+                        match last_align_tok(st) {
                             Some("align_center") => styles.align_center,
                             Some("align_right") => styles.align_right,
                             Some("align_justify") => {
@@ -1540,7 +1386,6 @@ impl<'a> KfxPackager<'a> {
                             &mut self.entities,
                             symbols,
                             base_style,
-                            syms,
                         )
                     } else {
                         base_style
@@ -1551,31 +1396,17 @@ impl<'a> KfxPackager<'a> {
                         &inherited,
                         0,
                         styles,
-                        syms,
                         dyn_styles,
                         &mut self.entities,
                         symbols,
                     );
-
-                    for (anc, anc_off) in extracted.anchors {
-                        Self::register_anchor_target(
-                            &mut self.anchor_targets,
-                            &mut self.global_anchor_targets,
-                            (&raw_name, &sec_name, &norm_sec_path),
-                            &anc,
-                            (block_eid, block_start_pid + anc_off, anc_off),
-                        );
-                    }
-                    if !id.is_empty() && !crate::ir::is_synthetic_block_id(id) {
-                        Self::register_anchor_target(
-                            &mut self.anchor_targets,
-                            &mut self.global_anchor_targets,
-                            (&raw_name, &sec_name, &norm_sec_path),
-                            id,
-                            (block_eid, block_start_pid, 0),
-                        );
-                    }
-
+                    self.register_block_anchors(
+                        sec_keys,
+                        block_eid,
+                        block_start_pid,
+                        &extracted.anchors,
+                        Some(id),
+                    );
                     Self::stage_text_element(
                         block_eid,
                         base_style,
@@ -1585,7 +1416,6 @@ impl<'a> KfxPackager<'a> {
                         symbols,
                         content_chunk_syms,
                         content_sym_counter,
-                        syms,
                         text_acc,
                         used_styles,
                         &mut block_info,
@@ -1605,13 +1435,12 @@ impl<'a> KfxPackager<'a> {
                         block_start_pid,
                         block,
                         &[],
-                        (&raw_name, &sec_name, &norm_sec_path),
+                        sec_keys,
                         is_cover,
                         symbols,
                         content_chunk_syms,
                         content_sym_counter,
                         styles,
-                        syms,
                         text_acc,
                         used_styles,
                         &mut used_resources,
@@ -1625,20 +1454,17 @@ impl<'a> KfxPackager<'a> {
                         let extracted = extract_list_block(
                             block,
                             styles,
-                            syms,
                             dyn_styles,
                             &mut self.entities,
                             symbols,
                         );
-                        for (anc, anc_off) in extracted.anchors {
-                            Self::register_anchor_target(
-                                &mut self.anchor_targets,
-                                &mut self.global_anchor_targets,
-                                (&raw_name, &sec_name, &norm_sec_path),
-                                &anc,
-                                (block_eid, block_start_pid + anc_off, anc_off),
-                            );
-                        }
+                        self.register_block_anchors(
+                            sec_keys,
+                            block_eid,
+                            block_start_pid,
+                            &extracted.anchors,
+                            None,
+                        );
                         Self::stage_text_element(
                             block_eid,
                             styles.p,
@@ -1648,7 +1474,6 @@ impl<'a> KfxPackager<'a> {
                             symbols,
                             content_chunk_syms,
                             content_sym_counter,
-                            syms,
                             text_acc,
                             used_styles,
                             &mut block_info,
@@ -1659,7 +1484,6 @@ impl<'a> KfxPackager<'a> {
                         let (segments, trailing_anchors) = extract_list_segments(
                             block,
                             styles,
-                            syms,
                             dyn_styles,
                             &mut self.entities,
                             symbols,
@@ -1674,15 +1498,13 @@ impl<'a> KfxPackager<'a> {
                             let seg_start_pid = *running_pid;
                             match seg {
                                 ListSegment::Text(extracted) => {
-                                    for (anc, anc_off) in extracted.anchors {
-                                        Self::register_anchor_target(
-                                            &mut self.anchor_targets,
-                                            &mut self.global_anchor_targets,
-                                            (&raw_name, &sec_name, &norm_sec_path),
-                                            &anc,
-                                            (seg_eid, seg_start_pid + anc_off, anc_off),
-                                        );
-                                    }
+                                    self.register_block_anchors(
+                                        sec_keys,
+                                        seg_eid,
+                                        seg_start_pid,
+                                        &extracted.anchors,
+                                        None,
+                                    );
                                     let seg_utf16_len =
                                         crate::ir::str_utf16_len(&extracted.full_text);
                                     Self::stage_text_element(
@@ -1694,7 +1516,6 @@ impl<'a> KfxPackager<'a> {
                                         symbols,
                                         content_chunk_syms,
                                         content_sym_counter,
-                                        syms,
                                         text_acc,
                                         used_styles,
                                         &mut block_info,
@@ -1716,13 +1537,12 @@ impl<'a> KfxPackager<'a> {
                                         seg_start_pid,
                                         img_block,
                                         &leading_anchors,
-                                        (&raw_name, &sec_name, &norm_sec_path),
+                                        sec_keys,
                                         is_cover,
                                         symbols,
                                         content_chunk_syms,
                                         content_sym_counter,
                                         styles,
-                                        syms,
                                         text_acc,
                                         used_styles,
                                         &mut used_resources,
@@ -1739,7 +1559,7 @@ impl<'a> KfxPackager<'a> {
                                 Self::register_anchor_target(
                                     &mut self.anchor_targets,
                                     &mut self.global_anchor_targets,
-                                    (&raw_name, &sec_name, &norm_sec_path),
+                                    sec_keys,
                                     &anc,
                                     target,
                                 );
@@ -1758,21 +1578,18 @@ impl<'a> KfxPackager<'a> {
                         cell_spans,
                         0,
                         styles,
-                        syms,
                         dyn_styles,
                         &mut self.entities,
                         symbols,
                     );
                     debug_assert_eq!(extracted.full_text, block.plain_text());
-                    for (anc, anc_off) in extracted.anchors {
-                        Self::register_anchor_target(
-                            &mut self.anchor_targets,
-                            &mut self.global_anchor_targets,
-                            (&raw_name, &sec_name, &norm_sec_path),
-                            &anc,
-                            (block_eid, block_start_pid + anc_off, anc_off),
-                        );
-                    }
+                    self.register_block_anchors(
+                        sec_keys,
+                        block_eid,
+                        block_start_pid,
+                        &extracted.anchors,
+                        None,
+                    );
                     Self::stage_text_element(
                         block_eid,
                         styles.p,
@@ -1782,7 +1599,6 @@ impl<'a> KfxPackager<'a> {
                         symbols,
                         content_chunk_syms,
                         content_sym_counter,
-                        syms,
                         text_acc,
                         used_styles,
                         &mut block_info,
@@ -1801,7 +1617,6 @@ impl<'a> KfxPackager<'a> {
                         symbols,
                         content_chunk_syms,
                         content_sym_counter,
-                        syms,
                         text_acc,
                         used_styles,
                         &mut block_info,
@@ -1823,7 +1638,6 @@ impl<'a> KfxPackager<'a> {
                 symbols,
                 content_chunk_syms,
                 content_sym_counter,
-                syms,
                 text_acc,
                 used_styles,
                 &mut block_info,
@@ -1833,11 +1647,16 @@ impl<'a> KfxPackager<'a> {
         }
 
         // Section entity ($260) with cover container/scale_fit template support
-        let page_template = if is_cover {
-            IonValue::Struct(vec![
-                (syms.id, IonValue::Int(section_eid as i64)),
-                (syms.story_name, IonValue::Symbol(story_sym_id)),
-                (syms.type_key, IonValue::Symbol(KfxSymbol::Container as u32)),
+        let mut tpl_fields = vec![
+            (KfxSymbol::Id as u32, IonValue::Int(section_eid as i64)),
+            (KfxSymbol::StoryName as u32, IonValue::Symbol(story_sym_id)),
+        ];
+        if is_cover {
+            tpl_fields.extend([
+                (
+                    KfxSymbol::Type as u32,
+                    IonValue::Symbol(KfxSymbol::Container as u32),
+                ),
                 (KfxSymbol::FixedWidth as u32, IonValue::Int(1400)),
                 (KfxSymbol::FixedHeight as u32, IonValue::Int(2100)),
                 (
@@ -1848,27 +1667,21 @@ impl<'a> KfxPackager<'a> {
                     KfxSymbol::Float as u32,
                     IonValue::Symbol(KfxSymbol::Center as u32),
                 ),
-            ])
+            ]);
         } else {
-            IonValue::Struct(vec![
-                (syms.id, IonValue::Int(section_eid as i64)),
-                (syms.story_name, IonValue::Symbol(story_sym_id)),
-                (syms.type_key, IonValue::Symbol(syms.type_text)),
-            ])
-        };
-
+            tpl_fields.push((
+                KfxSymbol::Type as u32,
+                IonValue::Symbol(KfxSymbol::Text as u32),
+            ));
+        }
         let sec_val = IonValue::Struct(vec![
-            (syms.section_name, IonValue::Symbol(sec_sym_id)),
-            (syms.page_templates, IonValue::List(vec![page_template])),
+            (KfxSymbol::SectionName as u32, IonValue::Symbol(sec_sym_id)),
+            (
+                KfxSymbol::PageTemplates as u32,
+                IonValue::List(vec![IonValue::Struct(tpl_fields)]),
+            ),
         ]);
-        let mut sec_writer = IonWriter::new();
-        sec_writer.write_bvm();
-        sec_writer.write_value(&sec_val);
-        self.entities.push(KfxEntity {
-            entity_id: sec_sym_id,
-            chunk_type: SYM_SECTION,
-            data: sec_writer.into_bytes(),
-        });
+        self.push_ion_entity(SYM_SECTION, sec_sym_id, &sec_val);
 
         section_data.push(SectionPackData {
             raw_id: raw_name.clone(),
@@ -1908,7 +1721,6 @@ impl<'a> KfxPackager<'a> {
         styles: &StyleSymMap,
         style_defs: &[(u32, IonValue)],
     ) -> (Vec<SectionPackData>, Vec<PendingStoryline>, HashSet<u32>) {
-        let syms = StorylineSymIds::resolve();
         let mut dyn_styles = DynamicTextStyles::new(style_defs);
         self.has_native_tables = false;
         let sections = std::mem::replace(&mut self.sections, std::borrow::Cow::Borrowed(&[]));
@@ -1932,7 +1744,6 @@ impl<'a> KfxPackager<'a> {
                 &mut content_chunk_syms,
                 &mut content_sym_counter,
                 styles,
-                &syms,
                 &mut dyn_styles,
                 &mut text_acc,
                 &mut used_styles,
@@ -2026,7 +1837,6 @@ impl<'a> KfxPackager<'a> {
                 &mut content_chunk_syms,
                 &mut content_sym_counter,
                 styles,
-                &syms,
                 &mut dyn_styles,
                 &mut text_acc,
                 &mut used_styles,
@@ -2047,20 +1857,13 @@ impl<'a> KfxPackager<'a> {
                 allocate_unique_symbol(symbols, "content", &mut content_sym_counter)
             });
             let content_val = IonValue::Struct(vec![
-                (syms.name, IonValue::Symbol(chunk_sym_id)),
+                (KfxSymbol::Name as u32, IonValue::Symbol(chunk_sym_id)),
                 (
-                    syms.content_list,
+                    KfxSymbol::ContentList as u32,
                     IonValue::List(segments.into_iter().map(IonValue::String).collect()),
                 ),
             ]);
-            let mut content_writer = IonWriter::new();
-            content_writer.write_bvm();
-            content_writer.write_value(&content_val);
-            self.entities.push(KfxEntity {
-                entity_id: chunk_sym_id,
-                chunk_type: syms.content,
-                data: content_writer.into_bytes(),
-            });
+            self.push_ion_entity(SYM_CONTENT, chunk_sym_id, &content_val);
         }
 
         (section_data, pending_storylines, used_styles)
@@ -2074,44 +1877,44 @@ impl<'a> KfxPackager<'a> {
         prefix_name: &str,
         dedup: &mut HashMap<LinkStateStyleSpec, u32>,
         counter: &mut usize,
-        syms: &StorylineSymIds,
     ) -> u32 {
         if let Some(&existing) = dedup.get(spec) {
             return existing;
         }
         let style_sym = allocate_unique_symbol(symbols, prefix_name, counter);
-        let mut fields = vec![(syms.style_name, IonValue::Symbol(style_sym))];
+        let sym_normal = KfxSymbol::Normal as u32;
+        let mut fields = vec![(KfxSymbol::StyleName as u32, IonValue::Symbol(style_sym))];
         if let Some(ul) = spec.underline {
-            fields.push((syms.underline, IonValue::Bool(ul)));
+            fields.push((KfxSymbol::Underline as u32, IonValue::Bool(ul)));
         }
         if spec.strikethrough {
-            fields.push((syms.strikethrough, IonValue::Bool(true)));
+            fields.push((KfxSymbol::Strikethrough as u32, IonValue::Bool(true)));
         }
         if let Some(is_bold) = spec.bold {
             fields.push((
-                syms.font_weight,
-                IonValue::Symbol(if is_bold { syms.bold } else { syms.normal }),
+                KfxSymbol::FontWeight as u32,
+                IonValue::Symbol(if is_bold {
+                    KfxSymbol::Bold as u32
+                } else {
+                    sym_normal
+                }),
             ));
         }
         if let Some(is_italic) = spec.italic {
             fields.push((
-                syms.font_style,
-                IonValue::Symbol(if is_italic { syms.italic } else { syms.normal }),
+                KfxSymbol::FontStyle as u32,
+                IonValue::Symbol(if is_italic {
+                    KfxSymbol::Italic as u32
+                } else {
+                    sym_normal
+                }),
             ));
         }
         if let Some(rgb) = spec.text_color {
-            fields.push((syms.text_color, IonValue::Int(i64::from(rgb))));
+            fields.push((KfxSymbol::TextColor as u32, IonValue::Int(i64::from(rgb))));
         }
 
-        let style_val = IonValue::Struct(fields);
-        let mut w = IonWriter::new();
-        w.write_bvm();
-        w.write_value(&style_val);
-        entities.push(KfxEntity {
-            entity_id: style_sym,
-            chunk_type: SYM_STYLE,
-            data: w.into_bytes(),
-        });
+        Self::push_ion_entity_to(entities, SYM_STYLE, style_sym, &IonValue::Struct(fields));
         dedup.insert(spec.clone(), style_sym);
         style_sym
     }
@@ -2126,36 +1929,17 @@ impl<'a> KfxPackager<'a> {
         source_raw_id: &str,
         raw_href: &str,
         is_noteref: bool,
-        syms: &StorylineSymIds,
         anchor_dedup: &mut HashMap<AnchorTargetKey, u32>,
         anchor_idx: &mut usize,
         pending_notes: &mut Vec<PendingNote>,
         seen_notes: &mut HashSet<(String, String)>,
     ) -> Option<u32> {
-        let anchor_sym = match classify_uri(raw_href) {
+        let (key, target_field) = match classify_uri(raw_href) {
             None | Some(UriKind::Blocked) => return None,
-            Some(UriKind::External(norm_uri)) => {
-                let key = AnchorTargetKey::Uri(norm_uri.clone());
-                if let Some(&existing) = anchor_dedup.get(&key) {
-                    existing
-                } else {
-                    let sym = allocate_unique_symbol(symbols, "a", anchor_idx);
-                    let anchor_val = IonValue::Struct(vec![
-                        (syms.anchor_name, IonValue::Symbol(sym)),
-                        (syms.uri, IonValue::String(norm_uri)),
-                    ]);
-                    let mut w = IonWriter::new();
-                    w.write_bvm();
-                    w.write_value(&anchor_val);
-                    self.entities.push(KfxEntity {
-                        entity_id: sym,
-                        chunk_type: SYM_ANCHOR,
-                        data: w.into_bytes(),
-                    });
-                    anchor_dedup.insert(key, sym);
-                    sym
-                }
-            }
+            Some(UriKind::External(norm_uri)) => (
+                AnchorTargetKey::Uri(norm_uri.clone()),
+                (KfxSymbol::Uri as u32, IonValue::String(norm_uri)),
+            ),
             Some(UriKind::InternalOrRelative) => {
                 let (target_eid, _target_pid, target_off) = self.resolve_target_internal(
                     section_data,
@@ -2163,46 +1947,38 @@ impl<'a> KfxPackager<'a> {
                     None,
                     TargetResolveMode::HyperlinkStrict { source_raw_id },
                 )?;
-
                 if let Some((fn_key, popup_text)) =
                     self.lookup_footnote_popup(source_raw_id, raw_href, is_noteref)
                     && seen_notes.insert((fn_key.clone(), popup_text.clone()))
                 {
                     pending_notes.push(PendingNote { fn_key, popup_text });
                 }
-
-                let key = AnchorTargetKey::Position {
-                    eid: target_eid,
-                    offset: target_off,
-                };
-                if let Some(&existing) = anchor_dedup.get(&key) {
-                    existing
-                } else {
-                    let sym = allocate_unique_symbol(symbols, "a", anchor_idx);
-                    let anchor_val = IonValue::Struct(vec![
-                        (syms.anchor_name, IonValue::Symbol(sym)),
-                        (
-                            syms.position,
-                            IonValue::Struct(vec![
-                                (syms.id, IonValue::Int(target_eid as i64)),
-                                (syms.offset, IonValue::Int(target_off as i64)),
-                            ]),
-                        ),
-                    ]);
-                    let mut w = IonWriter::new();
-                    w.write_bvm();
-                    w.write_value(&anchor_val);
-                    self.entities.push(KfxEntity {
-                        entity_id: sym,
-                        chunk_type: SYM_ANCHOR,
-                        data: w.into_bytes(),
-                    });
-                    anchor_dedup.insert(key, sym);
-                    sym
-                }
+                (
+                    AnchorTargetKey::Position {
+                        eid: target_eid,
+                        offset: target_off,
+                    },
+                    (
+                        KfxSymbol::Position as u32,
+                        IonValue::Struct(vec![
+                            (KfxSymbol::Id as u32, IonValue::Int(target_eid as i64)),
+                            (KfxSymbol::Offset as u32, IonValue::Int(target_off as i64)),
+                        ]),
+                    ),
+                )
             }
         };
-        Some(anchor_sym)
+        if let Some(&existing) = anchor_dedup.get(&key) {
+            return Some(existing);
+        }
+        let sym = allocate_unique_symbol(symbols, "a", anchor_idx);
+        let anchor_val = IonValue::Struct(vec![
+            (KfxSymbol::AnchorName as u32, IonValue::Symbol(sym)),
+            target_field,
+        ]);
+        self.push_ion_entity(SYM_ANCHOR, sym, &anchor_val);
+        anchor_dedup.insert(key, sym);
+        Some(sym)
     }
 
     /// Pass 2: resolves staged links against complete anchor/section maps, emits deduplicated
@@ -2225,9 +2001,14 @@ impl<'a> KfxPackager<'a> {
             visited_style_sym: Option<u32>,
         }
 
-        let syms = StorylineSymIds::resolve();
+        let sym_type = KfxSymbol::Type as u32;
         let sym_table = KfxSymbol::Table as u32;
         let sym_table_row = KfxSymbol::TableRow as u32;
+        let sym_offset = KfxSymbol::Offset as u32;
+        let sym_length = KfxSymbol::Length as u32;
+        let sym_style = KfxSymbol::Style as u32;
+        let sym_link_to = KfxSymbol::LinkTo as u32;
+        let sym_key = KfxSymbol::Key as u32;
         let mut anchor_dedup: HashMap<AnchorTargetKey, u32> = HashMap::new();
         let mut anchor_idx: usize = 1;
         let mut note_idx: usize = 1;
@@ -2253,7 +2034,6 @@ impl<'a> KfxPackager<'a> {
                         &story.raw_id,
                         &link.raw_href,
                         link.is_noteref,
-                        &syms,
                         &mut anchor_dedup,
                         &mut anchor_idx,
                         &mut pending_notes,
@@ -2278,7 +2058,6 @@ impl<'a> KfxPackager<'a> {
                                 "style_link_unvisited",
                                 &mut unvisited_style_dedup,
                                 &mut unvisited_style_idx,
-                                &syms,
                             )
                         });
                     let visited_style_sym = link
@@ -2293,7 +2072,6 @@ impl<'a> KfxPackager<'a> {
                                 "style_link_visited",
                                 &mut visited_style_dedup,
                                 &mut visited_style_idx,
-                                &syms,
                             )
                         });
 
@@ -2313,7 +2091,6 @@ impl<'a> KfxPackager<'a> {
                         &story.raw_id,
                         raw_href,
                         false,
-                        &syms,
                         &mut anchor_dedup,
                         &mut anchor_idx,
                         &mut pending_notes,
@@ -2321,7 +2098,7 @@ impl<'a> KfxPackager<'a> {
                     )
                 {
                     elem.elem_fields
-                        .push((syms.link_to, IonValue::Symbol(anchor_sym)));
+                        .push((sym_link_to, IonValue::Symbol(anchor_sym)));
                     if seen_outbound.insert(anchor_sym) {
                         outbound_anchors.push(anchor_sym);
                     }
@@ -2345,31 +2122,35 @@ impl<'a> KfxPackager<'a> {
                 for run in coalesced {
                     used_styles.insert(styles.link);
                     let mut ev_fields = vec![
-                        (syms.offset, IonValue::Int(run.offset as i64)),
-                        (syms.length, IonValue::Int(run.length as i64)),
-                        (syms.style, IonValue::Symbol(styles.link)),
-                        (syms.link_to, IonValue::Symbol(run.anchor_sym)),
+                        (sym_offset, IonValue::Int(run.offset as i64)),
+                        (sym_length, IonValue::Int(run.length as i64)),
+                        (sym_style, IonValue::Symbol(styles.link)),
+                        (sym_link_to, IonValue::Symbol(run.anchor_sym)),
                     ];
                     if let Some(u_sym) = run.unvisited_style_sym {
-                        ev_fields.push((syms.link_unvisited_style, IonValue::Symbol(u_sym)));
+                        ev_fields.push((
+                            KfxSymbol::LinkUnvisitedStyle as u32,
+                            IonValue::Symbol(u_sym),
+                        ));
                     }
                     if let Some(v_sym) = run.visited_style_sym {
-                        ev_fields.push((syms.link_visited_style, IonValue::Symbol(v_sym)));
+                        ev_fields
+                            .push((KfxSymbol::LinkVisitedStyle as u32, IonValue::Symbol(v_sym)));
                     }
                     elem.style_events.push(IonValue::Struct(ev_fields));
                 }
 
                 if !elem.style_events.is_empty() {
                     elem.style_events
-                        .sort_by_key(|ev| extract_event_offset_len(ev, syms.offset, syms.length));
+                        .sort_by_key(|ev| extract_event_offset_len(ev, sym_offset, sym_length));
                     elem.elem_fields.push((
-                        syms.style_events,
+                        KfxSymbol::StyleEvents as u32,
                         IonValue::List(std::mem::take(&mut elem.style_events)),
                     ));
                 }
                 if !self.has_native_tables
                     && elem.elem_fields.iter().any(|(k, v)| {
-                        *k == syms.type_key
+                        *k == sym_type
                             && matches!(v, IonValue::Symbol(s) if *s == sym_table || *s == sym_table_row)
                     })
                 {
@@ -2380,26 +2161,25 @@ impl<'a> KfxPackager<'a> {
 
             // 1. Storyline entity ($259)
             let story_val = IonValue::Struct(vec![
-                (syms.story_name, IonValue::Symbol(story.story_sym_id)),
-                (syms.content_list, IonValue::List(story_elements)),
+                (
+                    KfxSymbol::StoryName as u32,
+                    IonValue::Symbol(story.story_sym_id),
+                ),
+                (
+                    KfxSymbol::ContentList as u32,
+                    IonValue::List(story_elements),
+                ),
             ]);
-            let mut story_writer = IonWriter::new();
-            story_writer.write_bvm();
-            story_writer.write_value(&story_val);
-            self.entities.push(KfxEntity {
-                entity_id: story.story_sym_id,
-                chunk_type: SYM_STORYLINE,
-                data: story_writer.into_bytes(),
-            });
+            self.push_ion_entity(SYM_STORYLINE, story.story_sym_id, &story_val);
 
             // 2. Auxiliary Data entity ($597) IS_TARGET_SECTION + $617 yj.note popups
             let mut ad_fields = vec![
-                (syms.kfx_id, IonValue::Symbol(story.ad_sym_id)),
+                (KfxSymbol::KfxId as u32, IonValue::Symbol(story.ad_sym_id)),
                 (
-                    syms.metadata,
+                    KfxSymbol::Metadata as u32,
                     IonValue::List(vec![IonValue::Struct(vec![
-                        (syms.key, IonValue::String("IS_TARGET_SECTION".to_string())),
-                        (syms.val, IonValue::Bool(true)),
+                        (sym_key, IonValue::String("IS_TARGET_SECTION".to_string())),
+                        (KfxSymbol::Value as u32, IonValue::Bool(true)),
                     ])]),
                 ),
             ];
@@ -2408,9 +2188,9 @@ impl<'a> KfxPackager<'a> {
                 for note in pending_notes {
                     let note_sym = allocate_unique_symbol(symbols, "note", &mut note_idx);
                     note_structs.push(IonValue::Struct(vec![
-                        (syms.id, IonValue::Symbol(note_sym)),
-                        (syms.key, IonValue::String(note.fn_key)),
-                        (syms.type_key, IonValue::Symbol(SYM_FOOTNOTE)),
+                        (KfxSymbol::Id as u32, IonValue::Symbol(note_sym)),
+                        (sym_key, IonValue::String(note.fn_key)),
+                        (sym_type, IonValue::Symbol(SYM_FOOTNOTE)),
                         (SYM_POPUP, IonValue::Bool(true)),
                         (SYM_POPUP_TEXT, IonValue::String(note.popup_text)),
                     ]));
@@ -2418,15 +2198,11 @@ impl<'a> KfxPackager<'a> {
                 ad_fields.push((SYM_YJ_NOTE, IonValue::List(note_structs)));
             }
 
-            let ad_val = IonValue::Struct(ad_fields);
-            let mut ad_writer = IonWriter::new();
-            ad_writer.write_bvm();
-            ad_writer.write_value(&ad_val);
-            self.entities.push(KfxEntity {
-                entity_id: story.ad_sym_id,
-                chunk_type: SYM_AUXILIARY_DATA,
-                data: ad_writer.into_bytes(),
-            });
+            self.push_ion_entity(
+                SYM_AUXILIARY_DATA,
+                story.ad_sym_id,
+                &IonValue::Struct(ad_fields),
+            );
 
             if let Some(sec_pack) = section_data.get_mut(sec_idx) {
                 debug_assert_eq!(sec_pack.sec_sym_id, story.sec_sym_id);

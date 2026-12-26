@@ -719,7 +719,6 @@ pub fn get_storage_stats(_path: &Path) -> Option<(f32, f32)> {
 
 /// Checks if a device or directory name corresponds to a Kindle device.
 #[inline]
-#[allow(dead_code)]
 pub fn is_kindle_name(name: &str) -> bool {
     let n = name.to_lowercase();
     n.contains("kindle")
@@ -835,43 +834,33 @@ pub fn resolve_model_name(root: &Path, hint: &str) -> String {
             }
 
             // Known Kindle serial number prefixes (first 4 or 6 chars)
-            if content.contains("G092") {
-                return "Kindle Scribe".to_string();
-            }
-            if content.contains("G0028") {
-                return "Kindle Colorsoft".to_string();
-            }
-            let oasis_prefixes = [
-                "G0B0", "G000P8", "G000SA", "G000WL", "G000WM", "G000WN", "G0011L",
+            const SERIAL_PREFIXES: &[(&[&str], &str)] = &[
+                (&["G092"], "Kindle Scribe"),
+                (&["G0028"], "Kindle Colorsoft"),
+                (
+                    &[
+                        "G0B0", "G000P8", "G000SA", "G000WL", "G000WM", "G000WN", "G0011L",
+                    ],
+                    "Kindle Oasis",
+                ),
+                (&["B013", "B054", "9013", "9054"], "Kindle Voyage"),
+                (
+                    &[
+                        "B012", "B024", "9024", "B0D4", "90D4", "B05A", "G090G1", "G090KB",
+                        "G090LK", "B017", "B060", "B061", "B062", "G000PP", "G000T6", "G000T1",
+                        "G001LG", "G001PX",
+                    ],
+                    "Kindle Paperwhite",
+                ),
+                (&["G090VB", "G090VC", "G090WF", "G090WH"], "Kindle Basic"),
+                (&["B006", "B008", "B00A"], "Kindle Keyboard"),
+                (&["B004", "B005", "B009"], "Kindle DX"),
+                (&["B011"], "Kindle Touch"),
             ];
-            if oasis_prefixes.iter().any(|&p| content.contains(p)) {
-                return "Kindle Oasis".to_string();
-            }
-            let voyage_prefixes = ["B013", "B054", "9013", "9054"];
-            if voyage_prefixes.iter().any(|&p| content.contains(p)) {
-                return "Kindle Voyage".to_string();
-            }
-            let pw_prefixes = [
-                "B012", "B024", "9024", "B0D4", "90D4", "B05A", "G090G1", "G090KB", "G090LK",
-                "B017", "B060", "B061", "B062", "G000PP", "G000T6", "G000T1", "G001LG", "G001PX",
-            ];
-            if pw_prefixes.iter().any(|&p| content.contains(p)) {
-                return "Kindle Paperwhite".to_string();
-            }
-            let basic_prefixes = ["G090VB", "G090VC", "G090WF", "G090WH"];
-            if basic_prefixes.iter().any(|&p| content.contains(p)) {
-                return "Kindle Basic".to_string();
-            }
-            let kbd_prefixes = ["B006", "B008", "B00A"];
-            if kbd_prefixes.iter().any(|&p| content.contains(p)) {
-                return "Kindle Keyboard".to_string();
-            }
-            let dx_prefixes = ["B004", "B005", "B009"];
-            if dx_prefixes.iter().any(|&p| content.contains(p)) {
-                return "Kindle DX".to_string();
-            }
-            if content.contains("B011") {
-                return "Kindle Touch".to_string();
+            for &(prefixes, model) in SERIAL_PREFIXES {
+                if prefixes.iter().any(|&p| content.contains(p)) {
+                    return model.to_string();
+                }
             }
         }
     }
@@ -943,8 +932,9 @@ pub(crate) fn is_mounted_kindle_root(path: &Path) -> bool {
         return true;
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
+        #[cfg(target_os = "linux")]
         if let Ok(mounts) = std::fs::read_to_string("/proc/mounts") {
             let canon_target = std::fs::canonicalize(path).ok();
             for line in mounts.lines() {
@@ -963,20 +953,6 @@ pub(crate) fn is_mounted_kindle_root(path: &Path) -> bool {
                 }
             }
         }
-        use std::os::unix::fs::MetadataExt;
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
-            && let Ok(meta) = std::fs::symlink_metadata(path)
-            && !meta.file_type().is_symlink()
-            && meta.file_type().is_dir()
-            && let Ok(parent_meta) = std::fs::metadata(parent)
-        {
-            return meta.dev() != parent_meta.dev();
-        }
-        false
-    }
-
-    #[cfg(all(unix, not(target_os = "linux")))]
-    {
         use std::os::unix::fs::MetadataExt;
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
             && let Ok(meta) = std::fs::symlink_metadata(path)
@@ -1317,7 +1293,7 @@ pub fn detect_kindle_root() -> Option<PathBuf> {
 
 /// Safely flushes dirty filesystem caches and unmounts the connected Kindle device.
 pub fn eject_device(root: &Path) -> Result<(), SyncError> {
-    let _sync_lock = DEVICE_SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _sync_lock = crate::util::lock_unpoisoned(&DEVICE_SYNC_LOCK);
 
     #[cfg(windows)]
     {

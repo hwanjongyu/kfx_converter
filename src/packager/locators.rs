@@ -1,8 +1,7 @@
 //! Locator suites, position maps, and container entity map indexing for KFX.
 
 use super::{KfxPackager, SINGLETON_ID, SectionPackData, symbols::LocalSymbols};
-use crate::container::KfxEntity;
-use crate::ion::{IonValue, IonWriter};
+use crate::ion::IonValue;
 use crate::ir::Block;
 use crate::symbols::*;
 
@@ -10,26 +9,14 @@ impl<'a> KfxPackager<'a> {
     pub(crate) fn build_position_maps(&mut self, section_data: &[SectionPackData]) {
         let sym_section_name = KfxSymbol::SectionName as u32;
         let sym_contains = KfxSymbol::Contains as u32;
-        let sym_pid = KfxSymbol::Pid as u32;
-        let sym_length = KfxSymbol::Length as u32;
-        let sym_id = KfxSymbol::Id as u32;
-        let sym_offset = KfxSymbol::Offset as u32;
         let sym_locations = KfxSymbol::Locations as u32;
-
-        let sym_spidm = SYM_SECTION_POSITION_ID_MAP; // 609
-        let sym_pos_map = KfxSymbol::PositionMap as u32;
-        let sym_pos_id_map = KfxSymbol::PositionIdMap as u32;
-        let sym_loc_map = KfxSymbol::LocationMap as u32;
-        let sym_loc_pid_map = SYM_YJ_LOCATION_PID_MAP; // 621
 
         // 1. section_position_id_map ($609) for each section
         for sec in section_data {
-            let mut contains = Vec::new();
-            // Offset 0 template: [0, sec_eid]
-            contains.push(IonValue::List(vec![
+            let mut contains = vec![IonValue::List(vec![
                 IonValue::Int(0),
                 IonValue::Int(sec.sec_eid as i64),
-            ]));
+            ])];
 
             let mut prev_eid = sec.sec_eid;
             let mut prev_len = 1usize;
@@ -56,38 +43,26 @@ impl<'a> KfxPackager<'a> {
                 (sym_section_name, IonValue::Symbol(sec.sec_sym_id)),
                 (sym_contains, IonValue::List(contains)),
             ]);
-
-            let mut writer = IonWriter::new();
-            writer.write_bvm();
-            writer.write_value(&val);
-            self.entities.push(KfxEntity {
-                entity_id: sec.sec_sym_id,
-                chunk_type: sym_spidm,
-                data: writer.into_bytes(),
-            });
+            self.push_ion_entity(SYM_SECTION_POSITION_ID_MAP, sec.sec_sym_id, &val);
         }
 
         // 2. position_map ($264)
-        let mut pos_entries = Vec::new();
-        for sec in section_data {
-            let mut eid_list = vec![IonValue::Int(sec.sec_eid as i64)];
-            for &(p_eid, _) in &sec.block_info {
-                eid_list.push(IonValue::Int(p_eid as i64));
-            }
-            pos_entries.push(IonValue::Struct(vec![
-                (sym_section_name, IonValue::Symbol(sec.sec_sym_id)),
-                (sym_contains, IonValue::List(eid_list)),
-            ]));
-        }
-
-        let mut pos_writer = IonWriter::new();
-        pos_writer.write_bvm();
-        pos_writer.write_value(&IonValue::List(pos_entries));
-        self.entities.push(KfxEntity {
-            entity_id: SINGLETON_ID,
-            chunk_type: sym_pos_map,
-            data: pos_writer.into_bytes(),
-        });
+        let pos_entries = section_data
+            .iter()
+            .map(|sec| {
+                let mut eid_list = vec![IonValue::Int(sec.sec_eid as i64)];
+                eid_list.extend(sec.block_info.iter().map(|&(e, _)| IonValue::Int(e as i64)));
+                IonValue::Struct(vec![
+                    (sym_section_name, IonValue::Symbol(sec.sec_sym_id)),
+                    (sym_contains, IonValue::List(eid_list)),
+                ])
+            })
+            .collect();
+        self.push_ion_entity(
+            KfxSymbol::PositionMap as u32,
+            SINGLETON_ID,
+            &IonValue::List(pos_entries),
+        );
 
         // 3. position_id_map ($265)
         let mut contains_entries = Vec::new();
@@ -96,20 +71,13 @@ impl<'a> KfxPackager<'a> {
             let sec_len = 1 + sec.block_info.iter().map(|(_, len)| *len).sum::<usize>() as i64;
             contains_entries.push(IonValue::Struct(vec![
                 (sym_section_name, IonValue::Symbol(sec.sec_sym_id)),
-                (sym_pid, IonValue::Int(pid)),
-                (sym_length, IonValue::Int(sec_len)),
+                (KfxSymbol::Pid as u32, IonValue::Int(pid)),
+                (KfxSymbol::Length as u32, IonValue::Int(sec_len)),
             ]));
             pid += sec_len;
         }
         let pos_id_val = IonValue::Struct(vec![(sym_contains, IonValue::List(contains_entries))]);
-        let mut pos_id_writer = IonWriter::new();
-        pos_id_writer.write_bvm();
-        pos_id_writer.write_value(&pos_id_val);
-        self.entities.push(KfxEntity {
-            entity_id: SINGLETON_ID,
-            chunk_type: sym_pos_id_map,
-            data: pos_id_writer.into_bytes(),
-        });
+        self.push_ion_entity(KfxSymbol::PositionIdMap as u32, SINGLETON_ID, &pos_id_val);
 
         // 4. location_map ($550) - continuous running 350-PID calibration across sections/blocks
         let kfx_positions_per_location = 350i64;
@@ -121,8 +89,8 @@ impl<'a> KfxPackager<'a> {
         for sec in section_data {
             if next_loc_pid <= running_pid {
                 loc_entries.push(IonValue::Struct(vec![
-                    (sym_id, IonValue::Int(sec.sec_eid as i64)),
-                    (sym_offset, IonValue::Int(0)),
+                    (KfxSymbol::Id as u32, IonValue::Int(sec.sec_eid as i64)),
+                    (KfxSymbol::Offset as u32, IonValue::Int(0)),
                 ]));
                 loc_pids.push(IonValue::Int(running_pid));
                 while next_loc_pid <= running_pid {
@@ -140,8 +108,8 @@ impl<'a> KfxPackager<'a> {
                     let raw_off = (next_loc_pid - running_pid).max(0);
                     let emitted_off = if is_image { 0 } else { raw_off };
                     loc_entries.push(IonValue::Struct(vec![
-                        (sym_id, IonValue::Int(p_eid as i64)),
-                        (sym_offset, IonValue::Int(emitted_off)),
+                        (KfxSymbol::Id as u32, IonValue::Int(p_eid as i64)),
+                        (KfxSymbol::Offset as u32, IonValue::Int(emitted_off)),
                     ]));
                     loc_pids.push(IonValue::Int(next_loc_pid));
                     next_loc_pid += kfx_positions_per_location;
@@ -154,28 +122,14 @@ impl<'a> KfxPackager<'a> {
             sym_locations,
             IonValue::List(loc_entries),
         )])]);
-        let mut loc_writer = IonWriter::new();
-        loc_writer.write_bvm();
-        loc_writer.write_value(&loc_val);
-        self.entities.push(KfxEntity {
-            entity_id: SINGLETON_ID,
-            chunk_type: sym_loc_map,
-            data: loc_writer.into_bytes(),
-        });
+        self.push_ion_entity(KfxSymbol::LocationMap as u32, SINGLETON_ID, &loc_val);
 
         // 5. yj.location_pid_map ($621)
         let loc_pid_val = IonValue::List(vec![IonValue::Struct(vec![(
             sym_locations,
             IonValue::List(loc_pids),
         )])]);
-        let mut loc_pid_writer = IonWriter::new();
-        loc_pid_writer.write_bvm();
-        loc_pid_writer.write_value(&loc_pid_val);
-        self.entities.push(KfxEntity {
-            entity_id: SINGLETON_ID,
-            chunk_type: sym_loc_pid_map,
-            data: loc_pid_writer.into_bytes(),
-        });
+        self.push_ion_entity(SYM_YJ_LOCATION_PID_MAP, SINGLETON_ID, &loc_pid_val);
     }
 
     pub(crate) fn build_container_entity_map(
@@ -321,17 +275,8 @@ impl<'a> KfxPackager<'a> {
         }
 
         let cem_struct = IonValue::Struct(cem_fields);
-
         let annotated_cem = IonValue::Annotated(vec![sym_cem], Box::new(cem_struct));
-        let mut cem_writer = IonWriter::new();
-        cem_writer.write_bvm();
-        cem_writer.write_value(&annotated_cem);
-
-        self.entities.push(KfxEntity {
-            entity_id: SINGLETON_ID,
-            chunk_type: sym_cem,
-            data: cem_writer.into_bytes(),
-        });
+        self.push_ion_entity(sym_cem, SINGLETON_ID, &annotated_cem);
     }
 }
 

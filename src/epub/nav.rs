@@ -29,19 +29,24 @@ pub fn extract_navigation_with_budget<R: Read + std::io::Seek>(
     sections: &[Section],
     budget: &mut DecompressionBudget,
 ) -> Result<(Vec<TocItem>, Vec<PageEntry>), EpubError> {
-    extract_navigation_with_budget_and_lc(
+    let (toc, page_list, _landmarks) = extract_navigation_full_with_budget_counted(
         archive,
+        None,
         opf_dir,
         manifest,
         href_to_section,
         None,
         sections,
+        &[],
         budget,
-    )
+        None,
+    )?;
+    Ok((toc, page_list))
 }
 
 /// Context-aware navigation extractor that resolves relative hrefs against each navigation
 /// document's directory (`nav_dir`) and supports case-insensitive fallback via `href_lc_to_section`.
+#[cfg(test)]
 pub(crate) fn extract_navigation_with_budget_and_lc<R: Read + std::io::Seek>(
     archive: &mut ZipArchive<R>,
     opf_dir: &str,
@@ -51,57 +56,9 @@ pub(crate) fn extract_navigation_with_budget_and_lc<R: Read + std::io::Seek>(
     sections: &[Section],
     budget: &mut DecompressionBudget,
 ) -> Result<(Vec<TocItem>, Vec<PageEntry>), EpubError> {
-    extract_navigation_with_budget_indexed(
-        archive,
-        None,
-        opf_dir,
-        manifest,
-        href_to_section,
-        href_lc_to_section,
-        sections,
-        budget,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn extract_navigation_with_budget_indexed<R: Read + std::io::Seek>(
-    archive: &mut ZipArchive<R>,
-    zip_index: Option<&ZipEntryIndex>,
-    opf_dir: &str,
-    manifest: &HashMap<String, ManifestItem>,
-    href_to_section: &HashMap<String, String>,
-    href_lc_to_section: Option<&HashMap<String, String>>,
-    sections: &[Section],
-    budget: &mut DecompressionBudget,
-) -> Result<(Vec<TocItem>, Vec<PageEntry>), EpubError> {
-    extract_navigation_with_budget_counted(
-        archive,
-        zip_index,
-        opf_dir,
-        manifest,
-        href_to_section,
-        href_lc_to_section,
-        sections,
-        budget,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn extract_navigation_with_budget_counted<R: Read + std::io::Seek>(
-    archive: &mut ZipArchive<R>,
-    zip_index: Option<&ZipEntryIndex>,
-    opf_dir: &str,
-    manifest: &HashMap<String, ManifestItem>,
-    href_to_section: &HashMap<String, String>,
-    href_lc_to_section: Option<&HashMap<String, String>>,
-    sections: &[Section],
-    budget: &mut DecompressionBudget,
-    stream_counter: Option<&AtomicU64>,
-) -> Result<(Vec<TocItem>, Vec<PageEntry>), EpubError> {
     let (toc, page_list, _landmarks) = extract_navigation_full_with_budget_counted(
         archive,
-        zip_index,
+        None,
         opf_dir,
         manifest,
         href_to_section,
@@ -109,9 +66,48 @@ pub(crate) fn extract_navigation_with_budget_counted<R: Read + std::io::Seek>(
         sections,
         &[],
         budget,
-        stream_counter,
+        None,
     )?;
     Ok((toc, page_list))
+}
+
+fn read_manifest_nav_item<R: Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
+    zip_index: Option<&ZipEntryIndex>,
+    opf_dir: &str,
+    href: &str,
+    budget: &mut DecompressionBudget,
+    stream_counter: Option<&AtomicU64>,
+) -> Result<Option<(String, String)>, EpubError> {
+    let full_path = resolve_zip_path(opf_dir, &decode_percent(href));
+    let nav_dir = Path::new(&full_path)
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    let entry_res = match zip_index {
+        Some(idx) => open_zip_entry_indexed(archive, idx, &full_path),
+        None => open_zip_entry(archive, &full_path),
+    };
+    let Ok(mut entry) = entry_res else {
+        return Ok(None);
+    };
+    match read_entry_string_counted(&mut entry, MAX_METADATA_BYTES, budget, stream_counter) {
+        Ok(s) => Ok(Some((nav_dir, s))),
+        Err(e @ EpubError::Security(_)) => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+#[inline]
+fn extract_event_text(ev: &Event<'_>) -> Option<std::borrow::Cow<'static, str>> {
+    match ev {
+        Event::Text(e) => Some(std::borrow::Cow::Owned(crate::epub::unescape_xml_or_html(
+            e,
+        ))),
+        Event::GeneralRef(e) => Some(std::borrow::Cow::Owned(crate::epub::decode_general_ref(e))),
+        Event::CData(e) => Some(std::borrow::Cow::Owned(e.html_content().into_owned())),
+        _ => None,
+    }
 }
 
 pub(crate) type ExtractedNavigation = (Vec<TocItem>, Vec<PageEntry>, Vec<LandmarkItem>);
@@ -143,50 +139,35 @@ pub(crate) fn extract_navigation_full_with_budget_counted<R: Read + std::io::See
             .is_some_and(|p| p.split_whitespace().any(|t| t == "nav"))
             || item.id == "nav"
             || item.href.to_ascii_lowercase().ends_with("nav.xhtml");
-        if is_nav && (item.media_type.contains("xml") || item.media_type.contains("html")) {
-            let full_path = resolve_zip_path(opf_dir, &decode_percent(&item.href));
-            let nav_dir = Path::new(&full_path)
-                .parent()
-                .map(|p| p.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_default();
-            let entry_res = match zip_index {
-                Some(idx) => open_zip_entry_indexed(archive, idx, &full_path),
-                None => open_zip_entry(archive, &full_path),
-            };
-            if let Ok(mut entry) = entry_res {
-                match read_entry_string_counted(
-                    &mut entry,
-                    MAX_METADATA_BYTES,
-                    budget,
-                    stream_counter,
-                ) {
-                    Ok(s) => {
-                        let (toc, page_list, landmarks) = parse_nav_xhtml_full_with_context(
-                            &s,
-                            &nav_dir,
-                            href_to_section,
-                            href_lc_to_section,
-                        );
-                        if !toc.is_empty() || !page_list.is_empty() || !landmarks.is_empty() {
-                            if nav_toc.is_empty() {
-                                nav_toc = toc;
-                            }
-                            if nav_page_list.is_empty() {
-                                nav_page_list = page_list;
-                            }
-                            if nav_landmarks.is_empty() {
-                                nav_landmarks = landmarks;
-                            }
-                            if !nav_toc.is_empty()
-                                && !nav_page_list.is_empty()
-                                && !nav_landmarks.is_empty()
-                            {
-                                return Ok((nav_toc, nav_page_list, nav_landmarks));
-                            }
-                        }
-                    }
-                    Err(e @ EpubError::Security(_)) => return Err(e),
-                    Err(_) => {}
+        if is_nav
+            && (item.media_type.contains("xml") || item.media_type.contains("html"))
+            && let Some((nav_dir, s)) = read_manifest_nav_item(
+                archive,
+                zip_index,
+                opf_dir,
+                &item.href,
+                budget,
+                stream_counter,
+            )?
+        {
+            let (toc, page_list, landmarks) = parse_nav_xhtml_full_with_context(
+                &s,
+                &nav_dir,
+                href_to_section,
+                href_lc_to_section,
+            );
+            if !toc.is_empty() || !page_list.is_empty() || !landmarks.is_empty() {
+                if nav_toc.is_empty() {
+                    nav_toc = toc;
+                }
+                if nav_page_list.is_empty() {
+                    nav_page_list = page_list;
+                }
+                if nav_landmarks.is_empty() {
+                    nav_landmarks = landmarks;
+                }
+                if !nav_toc.is_empty() && !nav_page_list.is_empty() && !nav_landmarks.is_empty() {
+                    return Ok((nav_toc, nav_page_list, nav_landmarks));
                 }
             }
         }
@@ -227,43 +208,26 @@ pub(crate) fn extract_navigation_full_with_budget_counted<R: Read + std::io::See
             let is_ncx = item.media_type == "application/x-dtbncx+xml"
                 || item.id == "ncx"
                 || item.href.to_ascii_lowercase().ends_with(".ncx");
-            if is_ncx {
-                let full_path = resolve_zip_path(opf_dir, &decode_percent(&item.href));
-                let nav_dir = Path::new(&full_path)
-                    .parent()
-                    .map(|p| p.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_default();
-                let entry_res = match zip_index {
-                    Some(idx) => open_zip_entry_indexed(archive, idx, &full_path),
-                    None => open_zip_entry(archive, &full_path),
-                };
-                if let Ok(mut entry) = entry_res {
-                    match read_entry_string_counted(
-                        &mut entry,
-                        MAX_METADATA_BYTES,
-                        budget,
-                        stream_counter,
-                    ) {
-                        Ok(s) => {
-                            let (ncx_toc, ncx_page_list) = parse_ncx_with_context(
-                                &s,
-                                &nav_dir,
-                                href_to_section,
-                                href_lc_to_section,
-                            );
-                            if nav_toc.is_empty() && !ncx_toc.is_empty() {
-                                nav_toc = ncx_toc;
-                            }
-                            if nav_page_list.is_empty() && !ncx_page_list.is_empty() {
-                                nav_page_list = ncx_page_list;
-                            }
-                            if !nav_toc.is_empty() {
-                                return Ok((nav_toc, nav_page_list, nav_landmarks));
-                            }
-                        }
-                        Err(e @ EpubError::Security(_)) => return Err(e),
-                        Err(_) => {}
-                    }
+            if is_ncx
+                && let Some((nav_dir, s)) = read_manifest_nav_item(
+                    archive,
+                    zip_index,
+                    opf_dir,
+                    &item.href,
+                    budget,
+                    stream_counter,
+                )?
+            {
+                let (ncx_toc, ncx_page_list) =
+                    parse_ncx_with_context(&s, &nav_dir, href_to_section, href_lc_to_section);
+                if nav_toc.is_empty() && !ncx_toc.is_empty() {
+                    nav_toc = ncx_toc;
+                }
+                if nav_page_list.is_empty() && !ncx_page_list.is_empty() {
+                    nav_page_list = ncx_page_list;
+                }
+                if !nav_toc.is_empty() {
+                    return Ok((nav_toc, nav_page_list, nav_landmarks));
                 }
             }
         }
@@ -455,28 +419,13 @@ pub(crate) fn parse_ncx_with_context(
                     }
                 }
             }
-            Ok(Event::Text(ref e)) if in_text => {
-                let txt = crate::epub::unescape_xml_or_html(e);
-                if in_page_target {
-                    page_title.push_str(&txt);
-                } else if let Some(top) = nav_stack.last_mut() {
-                    top.title.push_str(&txt);
-                }
-            }
-            Ok(Event::GeneralRef(ref e)) if in_text => {
-                let txt = crate::epub::decode_general_ref(e);
-                if in_page_target {
-                    page_title.push_str(&txt);
-                } else if let Some(top) = nav_stack.last_mut() {
-                    top.title.push_str(&txt);
-                }
-            }
-            Ok(Event::CData(ref e)) if in_text => {
-                let txt = e.html_content();
-                if in_page_target {
-                    page_title.push_str(&txt);
-                } else if let Some(top) = nav_stack.last_mut() {
-                    top.title.push_str(&txt);
+            Ok(ref ev @ (Event::Text(_) | Event::GeneralRef(_) | Event::CData(_))) if in_text => {
+                if let Some(txt) = extract_event_text(ev) {
+                    if in_page_target {
+                        page_title.push_str(&txt);
+                    } else if let Some(top) = nav_stack.last_mut() {
+                        top.title.push_str(&txt);
+                    }
                 }
             }
             Ok(Event::End(ref e)) => {
@@ -788,37 +737,18 @@ pub(crate) fn parse_nav_xhtml_full_with_context(
                     }
                 }
             }
-            Ok(Event::Text(ref e)) if hidden_depth == 0 => {
-                let txt = crate::epub::unescape_xml_or_html(e);
-                if in_a {
-                    current_text.push_str(&txt);
-                } else if span_depth > 0
-                    && let Some(top_li) = li_stack.last_mut()
-                    && top_li.item.is_none()
-                {
-                    top_li.span_title.push_str(&txt);
-                }
-            }
-            Ok(Event::GeneralRef(ref e)) if hidden_depth == 0 => {
-                let txt = crate::epub::decode_general_ref(e);
-                if in_a {
-                    current_text.push_str(&txt);
-                } else if span_depth > 0
-                    && let Some(top_li) = li_stack.last_mut()
-                    && top_li.item.is_none()
-                {
-                    top_li.span_title.push_str(&txt);
-                }
-            }
-            Ok(Event::CData(ref e)) if hidden_depth == 0 => {
-                let txt = e.html_content();
-                if in_a {
-                    current_text.push_str(&txt);
-                } else if span_depth > 0
-                    && let Some(top_li) = li_stack.last_mut()
-                    && top_li.item.is_none()
-                {
-                    top_li.span_title.push_str(&txt);
+            Ok(ref ev @ (Event::Text(_) | Event::GeneralRef(_) | Event::CData(_)))
+                if hidden_depth == 0 =>
+            {
+                if let Some(txt) = extract_event_text(ev) {
+                    if in_a {
+                        current_text.push_str(&txt);
+                    } else if span_depth > 0
+                        && let Some(top_li) = li_stack.last_mut()
+                        && top_li.item.is_none()
+                    {
+                        top_li.span_title.push_str(&txt);
+                    }
                 }
             }
             Ok(Event::End(ref e)) => {

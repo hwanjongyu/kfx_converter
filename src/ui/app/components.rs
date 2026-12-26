@@ -124,6 +124,66 @@ pub(super) fn compute_thumb_bounds(
     })
 }
 
+pub(super) fn render_pill_badge(label: impl Into<SharedString>, bg: Hsla, fg: Hsla) -> Div {
+    div()
+        .px_1p5()
+        .py_0p5()
+        .rounded_sm()
+        .bg(bg)
+        .text_xs()
+        .font_weight(FontWeight::BOLD)
+        .text_color(fg)
+        .child(label.into())
+}
+
+pub(super) fn render_progress_bar(
+    width: Option<Pixels>,
+    height: Pixels,
+    track_bg: Hsla,
+    fill_bg: Hsla,
+    fraction: f32,
+) -> Div {
+    let track = div()
+        .h(height)
+        .rounded_full()
+        .bg(track_bg)
+        .overflow_hidden();
+    let track = match width {
+        Some(w) => track.w(w),
+        None => track.w_full(),
+    };
+    track.child(
+        div()
+            .h_full()
+            .rounded_full()
+            .bg(fill_bg)
+            .w(DefiniteLength::Fraction(fraction)),
+    )
+}
+
+pub(super) fn render_toolbar_btn(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    fg: Hsla,
+    bold: bool,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px_2p5()
+        .py_1()
+        .rounded_md()
+        .bg(Theme::bg_card_hover())
+        .text_xs()
+        .font_weight(if bold {
+            FontWeight::BOLD
+        } else {
+            FontWeight::SEMIBOLD
+        })
+        .text_color(fg)
+        .cursor_pointer()
+        .child(label.into())
+}
+
 impl KindleStudio {
     pub(super) fn render_sort_column_cell_with_scope(
         &self,

@@ -306,85 +306,87 @@ pub(crate) fn read_entry_string_lossy_fallback_counted<R: Read + ?Sized>(
     }
 }
 
-fn resolve_zip_entry_index<R: Read + std::io::Seek>(
-    archive: &ZipArchive<R>,
+fn resolve_zip_path_with(
     raw_path: &str,
+    mut lookup: impl FnMut(&str) -> Option<usize>,
+    fallback: impl FnOnce(&[&str]) -> Option<usize>,
 ) -> Option<usize> {
     if raw_path.is_empty() {
         return None;
     }
-
-    // 1. Exact path match
-    if let Some(idx) = archive.index_for_name(raw_path) {
+    if let Some(idx) = lookup(raw_path) {
         return Some(idx);
     }
-
-    // 2. Backslash-to-slash & stripped leading '/'
     let norm = raw_path.replace('\\', "/");
     let trimmed = norm.trim_start_matches('/');
     if !trimmed.is_empty()
-        && let Some(idx) = archive.index_for_name(trimmed)
+        && let Some(idx) = lookup(trimmed)
     {
         return Some(idx);
     }
-
-    // 3. Collapsed '.' / '..' segments
     let collapsed = collapse_zip_path(trimmed);
     if !collapsed.is_empty()
-        && let Some(idx) = archive.index_for_name(&collapsed)
+        && let Some(idx) = lookup(&collapsed)
     {
         return Some(idx);
     }
-
-    // 4. Percent-decoded variants
     let decoded_raw = decode_percent(raw_path);
     if !decoded_raw.is_empty()
-        && let Some(idx) = archive.index_for_name(&decoded_raw)
+        && let Some(idx) = lookup(&decoded_raw)
     {
         return Some(idx);
     }
     let decoded_norm = decode_percent(trimmed).replace('\\', "/");
     let decoded_trimmed = decoded_norm.trim_start_matches('/');
     if !decoded_trimmed.is_empty()
-        && let Some(idx) = archive.index_for_name(decoded_trimmed)
+        && let Some(idx) = lookup(decoded_trimmed)
     {
         return Some(idx);
     }
     let decoded_collapsed = collapse_zip_path(decoded_trimmed);
     if !decoded_collapsed.is_empty()
-        && let Some(idx) = archive.index_for_name(&decoded_collapsed)
+        && let Some(idx) = lookup(&decoded_collapsed)
     {
         return Some(idx);
     }
+    fallback(&[trimmed, &collapsed, decoded_trimmed, &decoded_collapsed])
+}
 
-    // 5. Case-insensitive fallback scan over archive entry names
-    let mut lc_candidates: Vec<String> = Vec::with_capacity(4);
-    for cand in [trimmed, &collapsed, decoded_trimmed, &decoded_collapsed] {
-        if !cand.is_empty() {
-            let lc = cand.to_lowercase();
-            if !lc_candidates.contains(&lc) {
-                lc_candidates.push(lc);
+fn resolve_zip_entry_index<R: Read + std::io::Seek>(
+    archive: &ZipArchive<R>,
+    raw_path: &str,
+) -> Option<usize> {
+    resolve_zip_path_with(
+        raw_path,
+        |cand| archive.index_for_name(cand),
+        |cands| {
+            let mut lc_candidates: Vec<String> = Vec::with_capacity(4);
+            for &cand in cands {
+                if !cand.is_empty() {
+                    let lc = cand.to_lowercase();
+                    if !lc_candidates.contains(&lc) {
+                        lc_candidates.push(lc);
+                    }
+                }
             }
-        }
-    }
-    if lc_candidates.is_empty() {
-        return None;
-    }
-
-    let matched_name = archive
-        .file_names()
-        .flatten()
-        .find(|name| {
-            let entry_norm = name.replace('\\', "/");
-            let entry_trimmed = entry_norm.trim_start_matches('/');
-            let entry_collapsed = collapse_zip_path(entry_trimmed);
-            let e1 = entry_trimmed.to_lowercase();
-            let e2 = entry_collapsed.to_lowercase();
-            lc_candidates.iter().any(|c| c == &e1 || c == &e2)
-        })
-        .map(std::borrow::Cow::into_owned)?;
-
-    archive.index_for_name(&matched_name)
+            if lc_candidates.is_empty() {
+                return None;
+            }
+            let matched_name = archive
+                .file_names()
+                .flatten()
+                .find(|name| {
+                    let entry_norm = name.replace('\\', "/");
+                    let entry_trimmed = entry_norm.trim_start_matches('/');
+                    let entry_collapsed = collapse_zip_path(entry_trimmed);
+                    let e1 = entry_trimmed.to_lowercase();
+                    let e2 = entry_collapsed.to_lowercase();
+                    lc_candidates.iter().any(|c| c == &e1 || c == &e2)
+                })
+                .map(std::borrow::Cow::into_owned)?;
+            archive.index_for_name(&matched_name)
+        },
+    )
 }
 
 /// Pre-built O(1) lookup index for ZIP archive entry names, matching `resolve_zip_entry_index`
@@ -424,57 +426,21 @@ impl ZipEntryIndex {
     }
 
     pub(crate) fn resolve(&self, raw_path: &str) -> Option<usize> {
-        if raw_path.is_empty() {
-            return None;
-        }
-        if let Some(&idx) = self.exact.get(raw_path) {
-            return Some(idx);
-        }
-
-        let norm = raw_path.replace('\\', "/");
-        let trimmed = norm.trim_start_matches('/');
-        if !trimmed.is_empty()
-            && let Some(&idx) = self.exact.get(trimmed)
-        {
-            return Some(idx);
-        }
-
-        let collapsed = collapse_zip_path(trimmed);
-        if !collapsed.is_empty()
-            && let Some(&idx) = self.exact.get(&collapsed)
-        {
-            return Some(idx);
-        }
-
-        let decoded_raw = decode_percent(raw_path);
-        if !decoded_raw.is_empty()
-            && let Some(&idx) = self.exact.get(&decoded_raw)
-        {
-            return Some(idx);
-        }
-        let decoded_norm = decode_percent(trimmed).replace('\\', "/");
-        let decoded_trimmed = decoded_norm.trim_start_matches('/');
-        if !decoded_trimmed.is_empty()
-            && let Some(&idx) = self.exact.get(decoded_trimmed)
-        {
-            return Some(idx);
-        }
-        let decoded_collapsed = collapse_zip_path(decoded_trimmed);
-        if !decoded_collapsed.is_empty()
-            && let Some(&idx) = self.exact.get(&decoded_collapsed)
-        {
-            return Some(idx);
-        }
-
-        let mut best_idx: Option<usize> = None;
-        for cand in [trimmed, &collapsed, decoded_trimmed, &decoded_collapsed] {
-            if !cand.is_empty()
-                && let Some(&idx) = self.lc_normalized.get(&cand.to_lowercase())
-            {
-                best_idx = Some(best_idx.map_or(idx, |b| b.min(idx)));
-            }
-        }
-        best_idx
+        resolve_zip_path_with(
+            raw_path,
+            |cand| self.exact.get(cand).copied(),
+            |cands| {
+                let mut best_idx: Option<usize> = None;
+                for &cand in cands {
+                    if !cand.is_empty()
+                        && let Some(&idx) = self.lc_normalized.get(&cand.to_lowercase())
+                    {
+                        best_idx = Some(best_idx.map_or(idx, |b| b.min(idx)));
+                    }
+                }
+                best_idx
+            },
+        )
     }
 }
 

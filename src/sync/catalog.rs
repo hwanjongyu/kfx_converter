@@ -7,31 +7,77 @@ use super::DEVICE_SYNC_LOCK;
 use super::sanitize::collect_sidecar_stems;
 use super::types::{KindleBookFile, SyncError};
 use crate::storage::{
-    GioEntryKind, encode_gio_uri_segment, join_path_or_gio_uri, parse_gio_list_line,
-    remove_dir_all_non_symlink, validate_gio_uri_prefix, validate_gio_uri_segment_raw,
+    GioEntryKind, encode_gio_uri_segment, gio_uri_utf8, ignore_not_found, io_denied,
+    join_path_or_gio_uri, parse_gio_list_line, remove_dir_all_non_symlink, validate_gio_uri_prefix,
+    validate_gio_uri_segment_raw,
 };
-use crate::util::{format_file_size as format_size_bytes, format_relative_time};
+use crate::util::{format_file_size as format_size_bytes, format_relative_time, lock_unpoisoned};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-fn derive_title_author_from_rel(rel_parts: &[&str], file_stem: &str) -> (String, String) {
-    if rel_parts.len() > 1 {
-        let first_dir = rel_parts[0];
-        if first_dir.eq_ignore_ascii_case("downloads") || first_dir.eq_ignore_ascii_case("system") {
-            if let Some((t, a)) = file_stem.split_once(" - ") {
-                (t.trim().to_string(), a.trim().to_string())
-            } else {
-                (file_stem.to_string(), "Unknown".to_string())
-            }
-        } else {
-            (file_stem.to_string(), first_dir.to_string())
-        }
-    } else if let Some((t, a)) = file_stem.split_once(" - ") {
+fn split_title_author_stem(file_stem: &str) -> (String, String) {
+    if let Some((t, a)) = file_stem.split_once(" - ") {
         (t.trim().to_string(), a.trim().to_string())
     } else {
         (file_stem.to_string(), "Unknown".to_string())
     }
+}
+
+fn derive_title_author_from_rel(rel_parts: &[&str], file_stem: &str) -> (String, String) {
+    if let Some(&first_dir) = rel_parts.first()
+        && rel_parts.len() > 1
+        && !first_dir.eq_ignore_ascii_case("downloads")
+        && !first_dir.eq_ignore_ascii_case("system")
+    {
+        return (file_stem.to_string(), first_dir.to_string());
+    }
+    split_title_author_stem(file_stem)
+}
+
+#[inline]
+fn is_kll_name(name: &str) -> bool {
+    name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".kll")
+}
+
+fn is_stale_or_orphaned_sdr_file(
+    entry_name: &str,
+    valid_stems: &HashSet<String>,
+    purge_word_wise: bool,
+) -> bool {
+    const STALE_EXTS: [&str; 10] = [
+        ".han", ".tan", ".pdr", ".mbp1", ".phl", ".bdr", ".ea", ".yjf", ".yjr", ".part",
+    ];
+    let fname_lower = entry_name.to_lowercase();
+    if fname_lower.contains(".bad_file")
+        || STALE_EXTS.iter().any(|ext| fname_lower.ends_with(ext))
+        || (purge_word_wise && fname_lower.ends_with(".kll"))
+    {
+        return true;
+    }
+    if (fname_lower.ends_with(".kll") || fname_lower.ends_with(".asc")) && !valid_stems.is_empty() {
+        let stem_id = Path::new(entry_name)
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .and_then(|s| s.rsplit('.').next())
+            .map(str::to_lowercase);
+        return !stem_id.is_some_and(|id| valid_stems.contains(&id));
+    }
+    false
+}
+
+fn ensure_within_canon_root(
+    target: &Path,
+    canon_root: &Path,
+    label: &str,
+) -> std::io::Result<PathBuf> {
+    let canon = target.canonicalize()?;
+    if !canon.starts_with(canon_root) {
+        return Err(io_denied(format!(
+            "{label} {target:?} is outside allowed directory {canon_root:?}"
+        )));
+    }
+    Ok(canon)
 }
 
 fn resolve_gio_sdr_uri(
@@ -113,23 +159,20 @@ fn scan_gio_uri_recursive(
 
                 let sdr_uri_opt = resolve_gio_sdr_uri(base_trimmed, file_stem, &dir_names_by_lower);
                 let has_sdr = sdr_uri_opt.is_some();
-                let mut has_word_wise = false;
-                if let Some(sdr_uri) = sdr_uri_opt
-                    && let Ok(sdr_listing) = crate::storage::run_gio_list_long_with_timeout(
+                let has_word_wise = sdr_uri_opt.is_some_and(|sdr_uri| {
+                    crate::storage::run_gio_list_long_with_timeout(
                         Path::new(&sdr_uri),
                         Duration::from_secs(10),
                     )
-                {
-                    for sdr_line in sdr_listing.lines() {
-                        if let Some((sdr_entry, _, GioEntryKind::Regular)) =
-                            parse_gio_list_line(sdr_line)
-                            && sdr_entry.to_lowercase().ends_with(".kll")
-                        {
-                            has_word_wise = true;
-                            break;
-                        }
-                    }
-                }
+                    .is_ok_and(|sdr_listing| {
+                        sdr_listing.lines().any(|sdr_line| {
+                            matches!(
+                                parse_gio_list_line(sdr_line),
+                                Some((sdr_entry, _, GioEntryKind::Regular)) if is_kll_name(&sdr_entry)
+                            )
+                        })
+                    })
+                });
 
                 files.push(KindleBookFile {
                     name,
@@ -237,20 +280,15 @@ pub fn scan_device_files(doc_path: &Path) -> Vec<KindleBookFile> {
                         let sdr_path = parent.join(format!("{}.sdr", file_stem));
                         let has_sdr = std::fs::symlink_metadata(&sdr_path)
                             .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
-                        let mut has_word_wise = false;
-                        if has_sdr && let Ok(sdr_entries) = std::fs::read_dir(&sdr_path) {
-                            for sdr_entry in sdr_entries.flatten() {
-                                let sdr_name =
-                                    sdr_entry.file_name().to_string_lossy().to_lowercase();
-                                if sdr_name.ends_with(".kll")
-                                    && std::fs::symlink_metadata(sdr_entry.path())
-                                        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
-                                {
-                                    has_word_wise = true;
-                                    break;
-                                }
-                            }
-                        }
+                        let has_word_wise = has_sdr
+                            && std::fs::read_dir(&sdr_path).is_ok_and(|sdr_entries| {
+                                sdr_entries.flatten().any(|sdr_entry| {
+                                    is_kll_name(&sdr_entry.file_name().to_string_lossy())
+                                        && std::fs::symlink_metadata(sdr_entry.path()).is_ok_and(
+                                            |m| !m.file_type().is_symlink() && m.is_file(),
+                                        )
+                                })
+                            });
 
                         files.push(KindleBookFile {
                             name,
@@ -280,13 +318,10 @@ fn verify_non_symlink_parent(raw_parent: &Path) -> std::io::Result<()> {
     crate::storage::reject_symlink_ancestors_chain(raw_parent)?;
     let meta = std::fs::symlink_metadata(raw_parent)?;
     if meta.file_type().is_symlink() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!(
-                "Refusing to delete inside symlinked parent directory {:?}",
-                raw_parent
-            ),
-        ));
+        return Err(io_denied(format!(
+            "Refusing to delete inside symlinked parent directory {:?}",
+            raw_parent
+        )));
     }
     if !meta.file_type().is_dir() {
         return Err(std::io::Error::new(
@@ -301,30 +336,17 @@ fn validate_gio_delete_target(
     allowed_root: Option<&Path>,
     full_path: &Path,
 ) -> Result<(String, String, String), std::io::Error> {
-    let full_str = full_path.to_str().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("GIO URI {:?} is not valid UTF-8", full_path),
-        )
-    })?;
+    let full_str = gio_uri_utf8(full_path)?;
     validate_gio_uri_prefix(full_str, true)?;
 
     if let Some(root) = allowed_root {
         if !crate::storage::is_gio_uri(root) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!(
-                    "Allowed root {:?} is not a GIO URI for target {:?}",
-                    root, full_path
-                ),
-            ));
+            return Err(io_denied(format!(
+                "Allowed root {:?} is not a GIO URI for target {:?}",
+                root, full_path
+            )));
         }
-        let root_str = root.to_str().ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("Allowed root {:?} is not valid UTF-8", root),
-            )
-        })?;
+        let root_str = gio_uri_utf8(root)?;
         if root_str
             .chars()
             .any(|c| c == '\0' || c.is_control() || matches!(c, '?' | '#' | '\\'))
@@ -338,22 +360,16 @@ fn validate_gio_delete_target(
         validate_gio_uri_prefix(root_prefix, false)?;
         let boundary = format!("{root_prefix}/");
         let Some(rel_after_root) = full_str.strip_prefix(&boundary) else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!(
-                    "Target GIO URI {:?} is outside allowed directory {:?}",
-                    full_path, root
-                ),
-            ));
+            return Err(io_denied(format!(
+                "Target GIO URI {:?} is outside allowed directory {:?}",
+                full_path, root
+            )));
         };
         if rel_after_root.is_empty() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!(
-                    "Target GIO URI {:?} equals allowed root {:?}",
-                    full_path, root
-                ),
-            ));
+            return Err(io_denied(format!(
+                "Target GIO URI {:?} equals allowed root {:?}",
+                full_path, root
+            )));
         }
         for seg in rel_after_root.split('/') {
             validate_gio_uri_segment_raw(seg)?;
@@ -409,25 +425,17 @@ fn remove_gio_dir_recursive_inner(dir_uri: &str, max_depth: usize) -> std::io::R
                 remove_gio_dir_recursive_inner(&child_uri, max_depth - 1)?;
             }
         } else {
-            match crate::storage::run_gio_remove_with_timeout(
+            ignore_not_found(crate::storage::run_gio_remove_with_timeout(
                 Path::new(&child_uri),
                 Duration::from_secs(15),
-            ) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
+            ))?;
         }
     }
 
-    match crate::storage::run_gio_remove_with_timeout(
+    ignore_not_found(crate::storage::run_gio_remove_with_timeout(
         Path::new(dir_trimmed),
         Duration::from_secs(15),
-    ) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
+    ))
 }
 
 fn remove_gio_dir_recursive_safe(dir_uri: &str, max_depth: usize) -> std::io::Result<()> {
@@ -435,13 +443,10 @@ fn remove_gio_dir_recursive_safe(dir_uri: &str, max_depth: usize) -> std::io::Re
     validate_gio_uri_prefix(dir_trimmed, true)?;
     let lower = dir_trimmed.to_ascii_lowercase();
     if !lower.ends_with(".sdr") && !dir_trimmed.ends_with("/.pagination.cache") {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!(
-                "Refusing recursive GIO removal for non-sidecar directory {:?}",
-                dir_uri
-            ),
-        ));
+        return Err(io_denied(format!(
+            "Refusing recursive GIO removal for non-sidecar directory {:?}",
+            dir_uri
+        )));
     }
     remove_gio_dir_recursive_inner(dir_trimmed, max_depth)
 }
@@ -456,7 +461,7 @@ pub fn delete_book_file_safe(
     allowed_root: Option<&Path>,
     full_path: &Path,
 ) -> Result<(), std::io::Error> {
-    let _sync_lock = DEVICE_SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _sync_lock = lock_unpoisoned(&DEVICE_SYNC_LOCK);
 
     let ext = full_path
         .extension()
@@ -492,14 +497,10 @@ pub fn delete_book_file_safe(
         }
 
         let part_uri = format!("{full_str}.part");
-        match crate::storage::run_gio_remove_with_timeout(
+        ignore_not_found(crate::storage::run_gio_remove_with_timeout(
             Path::new(&part_uri),
             Duration::from_secs(15),
-        ) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
+        ))?;
 
         let sdr_uri_opt = match crate::storage::run_gio_list_long_with_timeout(
             Path::new(&parent_uri),
@@ -568,23 +569,14 @@ pub fn delete_book_file_safe(
             crate::storage::reject_symlink_ancestors_under(root, full_path)?;
         }
         let canon_root = root.canonicalize()?;
-        let canon_parent = raw_parent.canonicalize()?;
-        if !canon_parent.starts_with(&canon_root) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!(
-                    "Target parent {:?} is outside allowed directory {:?}",
-                    raw_parent, root
-                ),
-            ));
-        }
+        let canon_parent = ensure_within_canon_root(raw_parent, &canon_root, "Target parent")?;
         let target_path = canon_parent.join(file_name);
         let re_meta = std::fs::symlink_metadata(&target_path)?;
         if re_meta.file_type().is_symlink() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("Refusing to delete symlink target {:?}", target_path),
-            ));
+            return Err(io_denied(format!(
+                "Refusing to delete symlink target {:?}",
+                target_path
+            )));
         }
         if !re_meta.file_type().is_file() {
             return Err(std::io::Error::new(
@@ -592,16 +584,7 @@ pub fn delete_book_file_safe(
                 format!("Refusing to delete non-regular target {:?}", target_path),
             ));
         }
-        let canon_target = target_path.canonicalize()?;
-        if !canon_target.starts_with(&canon_root) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!(
-                    "Target path {:?} is outside allowed directory {:?}",
-                    full_path, root
-                ),
-            ));
-        }
+        ensure_within_canon_root(&target_path, &canon_root, "Target path")?;
         (target_path, canon_parent, Some(canon_root))
     } else {
         verify_non_symlink_parent(raw_parent)?;
@@ -621,36 +604,19 @@ pub fn delete_book_file_safe(
             verify_non_symlink_parent(&effective_parent)?;
         }
         crate::storage::prepare_writable_non_symlink(&target_path)?;
-        match std::fs::remove_file(&target_path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
+        ignore_not_found(std::fs::remove_file(&target_path))?;
     }
 
     if let Ok(part_meta) = std::fs::symlink_metadata(&part_path)
         && part_meta.file_type().is_file()
     {
         if let Some(ref canon_root) = canon_root_opt {
-            let canon_part = part_path.canonicalize()?;
-            if !canon_part.starts_with(canon_root) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!(
-                        "Part path {:?} is outside allowed directory {:?}",
-                        part_path, canon_root
-                    ),
-                ));
-            }
+            ensure_within_canon_root(&part_path, canon_root, "Part path")?;
         } else {
             verify_non_symlink_parent(&effective_parent)?;
         }
         crate::storage::prepare_writable_non_symlink(&part_path)?;
-        match std::fs::remove_file(&part_path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
+        ignore_not_found(std::fs::remove_file(&part_path))?;
     }
 
     if let Ok(sdr_meta) = std::fs::symlink_metadata(&sdr_path)
@@ -658,16 +624,7 @@ pub fn delete_book_file_safe(
         && sdr_path.extension() == Some(std::ffi::OsStr::new("sdr"))
     {
         if let Some(ref canon_root) = canon_root_opt {
-            let canon_sdr = sdr_path.canonicalize()?;
-            if !canon_sdr.starts_with(canon_root) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!(
-                        "SDR path {:?} is outside allowed directory {:?}",
-                        sdr_path, canon_root
-                    ),
-                ));
-            }
+            ensure_within_canon_root(&sdr_path, canon_root, "SDR path")?;
         } else {
             verify_non_symlink_parent(&effective_parent)?;
         }
@@ -690,6 +647,11 @@ pub(crate) fn clean_stale_sdr_files_unlocked(
     current_content_id: Option<&str>,
     purge_word_wise: bool,
 ) -> Result<(), SyncError> {
+    let valid_stems: HashSet<String> = collect_sidecar_stems(current_asin, current_content_id)
+        .into_iter()
+        .map(|s| s.to_lowercase())
+        .collect();
+
     if crate::storage::is_gio_uri(sdr_dir) {
         let sdr_uri = sdr_dir.to_string_lossy();
         let sdr_base = sdr_uri.trim_end_matches('/');
@@ -702,14 +664,6 @@ pub(crate) fn clean_stale_sdr_files_unlocked(
             Err(e) => return Err(SyncError::GioFailed(e.to_string())),
         };
 
-        let stale_exts = [
-            ".han", ".tan", ".pdr", ".mbp1", ".phl", ".bdr", ".ea", ".yjf", ".yjr", ".part",
-        ];
-        let valid_stems: HashSet<String> = collect_sidecar_stems(current_asin, current_content_id)
-            .into_iter()
-            .map(|s| s.to_lowercase())
-            .collect();
-
         for line in listing.lines() {
             let Some((entry_name, _, kind)) = parse_gio_list_line(line) else {
                 continue;
@@ -719,29 +673,11 @@ pub(crate) fn clean_stale_sdr_files_unlocked(
             };
             let child_uri = format!("{sdr_base}/{encoded}");
             if kind == GioEntryKind::Regular {
-                let fname_lower = entry_name.to_lowercase();
-                if fname_lower.contains(".bad_file")
-                    || stale_exts.iter().any(|ext| fname_lower.ends_with(ext))
-                    || (purge_word_wise && fname_lower.ends_with(".kll"))
-                {
+                if is_stale_or_orphaned_sdr_file(&entry_name, &valid_stems, purge_word_wise) {
                     let _ = crate::storage::run_gio_remove_with_timeout(
                         Path::new(&child_uri),
                         Duration::from_secs(15),
                     );
-                } else if (fname_lower.ends_with(".kll") || fname_lower.ends_with(".asc"))
-                    && !valid_stems.is_empty()
-                {
-                    let stem_id = Path::new(&entry_name)
-                        .file_stem()
-                        .and_then(|n| n.to_str())
-                        .and_then(|s| s.rsplit('.').next())
-                        .map(|s| s.to_lowercase());
-                    if !stem_id.is_some_and(|id| valid_stems.contains(&id)) {
-                        let _ = crate::storage::run_gio_remove_with_timeout(
-                            Path::new(&child_uri),
-                            Duration::from_secs(15),
-                        );
-                    }
                 }
             } else if kind == GioEntryKind::Directory
                 && entry_name == "data"
@@ -762,14 +698,6 @@ pub(crate) fn clean_stale_sdr_files_unlocked(
         return Ok(());
     }
 
-    let stale_exts = [
-        ".han", ".tan", ".pdr", ".mbp1", ".phl", ".bdr", ".ea", ".yjf", ".yjr", ".part",
-    ];
-    let valid_stems: HashSet<String> = collect_sidecar_stems(current_asin, current_content_id)
-        .into_iter()
-        .map(|s| s.to_lowercase())
-        .collect();
-
     for entry in std::fs::read_dir(sdr_dir)?.flatten() {
         let path = entry.path();
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
@@ -779,29 +707,11 @@ pub(crate) fn clean_stale_sdr_files_unlocked(
             continue;
         }
         if meta.is_file() {
-            let fname_lower = path
+            let entry_name = path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .map(|s| s.to_lowercase())
                 .unwrap_or_default();
-
-            let is_stale = fname_lower.contains(".bad_file")
-                || stale_exts.iter().any(|ext| fname_lower.ends_with(ext))
-                || (purge_word_wise && fname_lower.ends_with(".kll"));
-
-            let is_orphaned_sidecar = !is_stale
-                && (fname_lower.ends_with(".kll") || fname_lower.ends_with(".asc"))
-                && !valid_stems.is_empty()
-                && {
-                    let stem_id = path
-                        .file_stem()
-                        .and_then(|n| n.to_str())
-                        .and_then(|s| s.rsplit('.').next())
-                        .map(|s| s.to_lowercase());
-                    !stem_id.is_some_and(|id| valid_stems.contains(&id))
-                };
-
-            if (is_stale || is_orphaned_sidecar)
+            if is_stale_or_orphaned_sdr_file(entry_name, &valid_stems, purge_word_wise)
                 && crate::storage::prepare_writable_non_symlink(&path).is_ok()
             {
                 let _ = std::fs::remove_file(&path);
@@ -829,7 +739,7 @@ pub fn clean_stale_sdr_files_with_content_id(
     current_content_id: Option<&str>,
     purge_word_wise: bool,
 ) -> Result<(), SyncError> {
-    let _sync_lock = DEVICE_SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _sync_lock = lock_unpoisoned(&DEVICE_SYNC_LOCK);
     clean_stale_sdr_files_unlocked(sdr_dir, current_asin, current_content_id, purge_word_wise)
 }
 

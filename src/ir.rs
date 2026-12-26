@@ -1040,60 +1040,55 @@ impl BookIR {
             return;
         }
 
-        // Update TOC references
-        fn update_toc_items(
-            items: &mut [TocItem],
+        fn remap_section_target(
+            target_section: &mut String,
+            target_anchor: Option<&str>,
             anchor_map: &HashMap<(String, String), String>,
             section_map: &HashMap<String, String>,
         ) {
-            let mut stack: Vec<&mut TocItem> = items.iter_mut().rev().collect();
-            while let Some(item) = stack.pop() {
-                if let Some(ref anchor) = item.target_anchor {
-                    if let Some(part_id) =
-                        anchor_map.get(&(item.target_section.clone(), anchor.clone()))
-                    {
-                        item.target_section = part_id.clone();
-                    } else if let Some(first_part) = section_map.get(&item.target_section) {
-                        item.target_section = first_part.clone();
-                    }
-                } else if let Some(first_part) = section_map.get(&item.target_section) {
-                    item.target_section = first_part.clone();
-                }
-                for child in item.children.iter_mut().rev() {
-                    stack.push(child);
-                }
+            if let Some(anchor) = target_anchor
+                && let Some(part_id) = anchor_map.get(&(target_section.clone(), anchor.to_string()))
+            {
+                *target_section = part_id.clone();
+                return;
+            }
+            if let Some(first_part) = section_map.get(target_section) {
+                *target_section = first_part.clone();
             }
         }
-        update_toc_items(&mut self.toc, &anchor_part_map, &section_first_part_map);
+
+        // Update TOC references
+        let mut toc_stack: Vec<&mut TocItem> = self.toc.iter_mut().rev().collect();
+        while let Some(item) = toc_stack.pop() {
+            remap_section_target(
+                &mut item.target_section,
+                item.target_anchor.as_deref(),
+                &anchor_part_map,
+                &section_first_part_map,
+            );
+            for child in item.children.iter_mut().rev() {
+                toc_stack.push(child);
+            }
+        }
 
         // Update Page List references
         for page in &mut self.page_list {
-            if let Some(ref anchor) = page.target_anchor {
-                if let Some(part_id) =
-                    anchor_part_map.get(&(page.target_section.clone(), anchor.clone()))
-                {
-                    page.target_section = part_id.clone();
-                } else if let Some(first_part) = section_first_part_map.get(&page.target_section) {
-                    page.target_section = first_part.clone();
-                }
-            } else if let Some(first_part) = section_first_part_map.get(&page.target_section) {
-                page.target_section = first_part.clone();
-            }
+            remap_section_target(
+                &mut page.target_section,
+                page.target_anchor.as_deref(),
+                &anchor_part_map,
+                &section_first_part_map,
+            );
         }
 
         // Update Landmark references
         for lm in &mut self.landmarks {
-            if let Some(ref anchor) = lm.target_anchor {
-                if let Some(part_id) =
-                    anchor_part_map.get(&(lm.target_section_id.clone(), anchor.clone()))
-                {
-                    lm.target_section_id = part_id.clone();
-                } else if let Some(first_part) = section_first_part_map.get(&lm.target_section_id) {
-                    lm.target_section_id = first_part.clone();
-                }
-            } else if let Some(first_part) = section_first_part_map.get(&lm.target_section_id) {
-                lm.target_section_id = first_part.clone();
-            }
+            remap_section_target(
+                &mut lm.target_section_id,
+                lm.target_anchor.as_deref(),
+                &anchor_part_map,
+                &section_first_part_map,
+            );
         }
 
         // Iteratively remap internal TextSpan.href and Block::Image.href targets across fragmented sections

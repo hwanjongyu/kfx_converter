@@ -1,4 +1,5 @@
 use super::KindleStudio;
+use super::components::render_progress_bar;
 use crate::state::StudioTab;
 use crate::theme::Theme;
 use gpui::prelude::FluentBuilder;
@@ -89,24 +90,17 @@ impl KindleStudio {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(
-                                div()
-                                    .w_16()
-                                    .h_1p5()
-                                    .rounded_full()
-                                    .bg(Theme::border())
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .rounded_full()
-                                            .bg(if used_fraction > 0.85 {
-                                                Theme::accent_red()
-                                            } else {
-                                                Theme::accent_green()
-                                            })
-                                            .w(DefiniteLength::Fraction(used_fraction)),
-                                    ),
-                            )
+                            .child(render_progress_bar(
+                                Some(px(64.0)),
+                                px(6.0),
+                                Theme::border(),
+                                if used_fraction > 0.85 {
+                                    Theme::accent_red()
+                                } else {
+                                    Theme::accent_green()
+                                },
+                                used_fraction,
+                            ))
                             .child(
                                 div()
                                     .text_xs()
@@ -173,10 +167,12 @@ impl KindleStudio {
     }
 
     pub(super) fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let is_dual = self.tab == StudioTab::DualPane;
-        let is_convert = self.tab == StudioTab::Convert;
-        let is_folder = self.tab == StudioTab::LocalFolder;
-        let is_explorer = self.tab == StudioTab::Explorer;
+        const TABS: [(&str, StudioTab, &str); 4] = [
+            ("tab_dual", StudioTab::DualPane, "⚡ Dual-Pane"),
+            ("tab_convert", StudioTab::Convert, "📥 Converter Queue"),
+            ("tab_folder", StudioTab::LocalFolder, "📂 Local Folder"),
+            ("tab_explorer", StudioTab::Explorer, "📚 Kindle Explorer"),
+        ];
 
         div()
             .flex()
@@ -186,101 +182,30 @@ impl KindleStudio {
             .bg(Theme::bg_root())
             .border_b_1()
             .border_color(Theme::border())
-            .child(
+            .children(TABS.into_iter().map(|(id, tab, label)| {
+                let active = self.tab == tab;
                 div()
-                    .id("tab_dual")
+                    .id(id)
                     .px_4()
                     .py_1p5()
                     .rounded_md()
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
                     .cursor_pointer()
-                    .bg(if is_dual {
+                    .bg(if active {
                         Theme::bg_card()
                     } else {
                         hsla(0.0, 0.0, 0.0, 0.0)
                     })
-                    .text_color(if is_dual {
+                    .text_color(if active {
                         Theme::accent_amber()
                     } else {
                         Theme::text_muted()
                     })
-                    .child("⚡ Dual-Pane")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.switch_tab(StudioTab::DualPane, cx);
-                    })),
-            )
-            .child(
-                div()
-                    .id("tab_convert")
-                    .px_4()
-                    .py_1p5()
-                    .rounded_md()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .cursor_pointer()
-                    .bg(if is_convert {
-                        Theme::bg_card()
-                    } else {
-                        hsla(0.0, 0.0, 0.0, 0.0)
-                    })
-                    .text_color(if is_convert {
-                        Theme::accent_amber()
-                    } else {
-                        Theme::text_muted()
-                    })
-                    .child("📥 Converter Queue")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.switch_tab(StudioTab::Convert, cx);
-                    })),
-            )
-            .child(
-                div()
-                    .id("tab_folder")
-                    .px_4()
-                    .py_1p5()
-                    .rounded_md()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .cursor_pointer()
-                    .bg(if is_folder {
-                        Theme::bg_card()
-                    } else {
-                        hsla(0.0, 0.0, 0.0, 0.0)
-                    })
-                    .text_color(if is_folder {
-                        Theme::accent_amber()
-                    } else {
-                        Theme::text_muted()
-                    })
-                    .child("📂 Local Folder")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.switch_tab(StudioTab::LocalFolder, cx);
-                    })),
-            )
-            .child(
-                div()
-                    .id("tab_explorer")
-                    .px_4()
-                    .py_1p5()
-                    .rounded_md()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .cursor_pointer()
-                    .bg(if is_explorer {
-                        Theme::bg_card()
-                    } else {
-                        hsla(0.0, 0.0, 0.0, 0.0)
-                    })
-                    .text_color(if is_explorer {
-                        Theme::accent_amber()
-                    } else {
-                        Theme::text_muted()
-                    })
-                    .child("📚 Kindle Explorer")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.switch_tab(StudioTab::Explorer, cx);
-                    })),
-            )
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.switch_tab(tab, cx);
+                    }))
+            }))
     }
 }

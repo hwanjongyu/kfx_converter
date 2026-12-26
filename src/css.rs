@@ -948,6 +948,29 @@ impl<'a> CssCascade<'a> {
         matched
     }
 
+    #[inline]
+    fn for_each_layered_decl(
+        matched: &[MatchedRule<'a>],
+        mut emit: impl FnMut(&Cow<'static, str>, &str),
+    ) {
+        // Emit all normal declarations sorted by (specificity, tier, order), then all !important
+        // declarations sorted by (specificity, tier, order) so !important wins in last-wins cascade.
+        for (_, _, _, r) in matched {
+            for (p, v, imp) in r.decls.iter() {
+                if !*imp {
+                    emit(p, v);
+                }
+            }
+        }
+        for (_, _, _, r) in matched {
+            for (p, v, imp) in r.decls.iter() {
+                if *imp {
+                    emit(p, v);
+                }
+            }
+        }
+    }
+
     fn resolve_layered(
         &self,
         tag: &str,
@@ -959,46 +982,19 @@ impl<'a> CssCascade<'a> {
         if matched.is_empty() {
             return String::new();
         }
-
         let total_len: usize = matched
             .iter()
             .flat_map(|(_, _, _, r)| r.decls.iter())
             .map(|(p, v, _)| p.len() + v.len() + 2)
             .sum();
         let mut out = String::with_capacity(total_len);
-        // Emit all normal declarations sorted by (specificity, tier, order), then all !important
-        // declarations sorted by (specificity, tier, order) so !important wins in last-wins cascade.
-        for (_, _, _, r) in &matched {
-            for (p, v, imp) in r.decls.iter() {
-                if !*imp {
-                    out.push_str(p);
-                    out.push(':');
-                    out.push_str(v);
-                    out.push(';');
-                }
-            }
-        }
-        for (_, _, _, r) in &matched {
-            for (p, v, imp) in r.decls.iter() {
-                if *imp {
-                    out.push_str(p);
-                    out.push(':');
-                    out.push_str(v);
-                    out.push(';');
-                }
-            }
-        }
+        Self::for_each_layered_decl(&matched, |p, v| {
+            out.push_str(p);
+            out.push(':');
+            out.push_str(v);
+            out.push(';');
+        });
         out
-    }
-
-    fn resolve_decls_layered(
-        &self,
-        tag: &str,
-        class_attr: Option<&str>,
-        id_attr: Option<&str>,
-        pseudo: SelectorPseudo,
-    ) -> Vec<(Cow<'static, str>, String)> {
-        self.resolve_decls_layered_with_ancestors(tag, class_attr, id_attr, &[], pseudo)
     }
 
     fn resolve_decls_layered_with_ancestors(
@@ -1016,26 +1012,8 @@ impl<'a> CssCascade<'a> {
         }
         let total_decls: usize = matched.iter().map(|(_, _, _, r)| r.decls.len()).sum();
         let mut out = Vec::with_capacity(total_decls);
-        for (_, _, _, r) in &matched {
-            for (p, v, imp) in r.decls.iter() {
-                if !*imp {
-                    out.push((p.clone(), v.clone()));
-                }
-            }
-        }
-        for (_, _, _, r) in &matched {
-            for (p, v, imp) in r.decls.iter() {
-                if *imp {
-                    out.push((p.clone(), v.clone()));
-                }
-            }
-        }
+        Self::for_each_layered_decl(&matched, |p, v| out.push((p.clone(), v.to_owned())));
         out
-    }
-
-    /// Returns cascaded declarations for an element across `base` and optional `overlay`.
-    pub fn declarations_for(&self, tag: &str, class_attr: Option<&str>) -> String {
-        self.resolve_layered(tag, class_attr, None, SelectorPseudo::None)
     }
 
     /// Returns cascaded declarations for an element including optional `#id` selector matching.
@@ -1047,164 +1025,79 @@ impl<'a> CssCascade<'a> {
     ) -> String {
         self.resolve_layered(tag, class_attr, id_attr, SelectorPseudo::None)
     }
+}
 
-    /// Returns cascaded `::first-letter` declarations across `base` and optional `overlay`.
-    pub fn first_letter_declarations_for(&self, tag: &str, class_attr: Option<&str>) -> String {
-        self.resolve_layered(tag, class_attr, None, SelectorPseudo::FirstLetter)
+macro_rules! impl_css_cascade_forwarders {
+    (
+        strings { $( $(#[$sm:meta])* $sfn:ident => $spseudo:expr ),* $(,)? }
+        decls { $( $(#[$dm:meta])* $dfn:ident / $dfn_id:ident / $dfn_ctx:ident => $dpseudo:expr ),* $(,)? }
+    ) => {
+        impl<'a> CssCascade<'a> {
+            $(
+                $(#[$sm])*
+                pub fn $sfn(&self, tag: &str, class_attr: Option<&str>) -> String {
+                    self.resolve_layered(tag, class_attr, None, $spseudo)
+                }
+            )*
+            $(
+                $(#[$dm])*
+                pub fn $dfn(
+                    &self,
+                    tag: &str,
+                    class_attr: Option<&str>,
+                ) -> Vec<(Cow<'static, str>, String)> {
+                    self.resolve_decls_layered_with_ancestors(tag, class_attr, None, &[], $dpseudo)
+                }
+                $(#[$dm])*
+                pub fn $dfn_id(
+                    &self,
+                    tag: &str,
+                    class_attr: Option<&str>,
+                    id_attr: Option<&str>,
+                ) -> Vec<(Cow<'static, str>, String)> {
+                    self.resolve_decls_layered_with_ancestors(tag, class_attr, id_attr, &[], $dpseudo)
+                }
+                $(#[$dm])*
+                pub fn $dfn_ctx(
+                    &self,
+                    tag: &str,
+                    class_attr: Option<&str>,
+                    id_attr: Option<&str>,
+                    ancestors: &[AncestorElem],
+                ) -> Vec<(Cow<'static, str>, String)> {
+                    self.resolve_decls_layered_with_ancestors(
+                        tag,
+                        class_attr,
+                        id_attr,
+                        ancestors,
+                        $dpseudo,
+                    )
+                }
+            )*
+        }
+    };
+}
+
+impl_css_cascade_forwarders! {
+    strings {
+        /// Returns cascaded declarations for an element across `base` and optional `overlay`.
+        declarations_for => SelectorPseudo::None,
+        /// Returns cascaded `::first-letter` declarations across `base` and optional `overlay`.
+        first_letter_declarations_for => SelectorPseudo::FirstLetter,
+        /// Returns cascaded `:link` declarations across `base` and optional `overlay`.
+        link_unvisited_declarations_for => SelectorPseudo::Link,
+        /// Returns cascaded `:visited` declarations across `base` and optional `overlay`.
+        link_visited_declarations_for => SelectorPseudo::Visited,
     }
-
-    /// Returns cascaded `:link` declarations across `base` and optional `overlay`.
-    pub fn link_unvisited_declarations_for(&self, tag: &str, class_attr: Option<&str>) -> String {
-        self.resolve_layered(tag, class_attr, None, SelectorPseudo::Link)
-    }
-
-    /// Returns cascaded `:visited` declarations across `base` and optional `overlay`.
-    pub fn link_visited_declarations_for(&self, tag: &str, class_attr: Option<&str>) -> String {
-        self.resolve_layered(tag, class_attr, None, SelectorPseudo::Visited)
-    }
-
-    /// Returns pre-tokenized cascaded declarations for an element without string re-serialization.
-    pub fn decls_for(
-        &self,
-        tag: &str,
-        class_attr: Option<&str>,
-    ) -> Vec<(Cow<'static, str>, String)> {
-        self.resolve_decls_layered(tag, class_attr, None, SelectorPseudo::None)
-    }
-
-    /// Returns pre-tokenized cascaded declarations including optional `#id` selector matching.
-    pub fn decls_for_with_id(
-        &self,
-        tag: &str,
-        class_attr: Option<&str>,
-        id_attr: Option<&str>,
-    ) -> Vec<(Cow<'static, str>, String)> {
-        self.resolve_decls_layered(tag, class_attr, id_attr, SelectorPseudo::None)
-    }
-
-    /// Returns pre-tokenized cascaded declarations including optional `#id` and ancestor combinators.
-    pub fn decls_for_with_context(
-        &self,
-        tag: &str,
-        class_attr: Option<&str>,
-        id_attr: Option<&str>,
-        ancestors: &[AncestorElem],
-    ) -> Vec<(Cow<'static, str>, String)> {
-        self.resolve_decls_layered_with_ancestors(
-            tag,
-            class_attr,
-            id_attr,
-            ancestors,
-            SelectorPseudo::None,
-        )
-    }
-
-    /// Returns pre-tokenized cascaded `::first-letter` declarations without string re-serialization.
-    pub fn first_letter_decls_for(
-        &self,
-        tag: &str,
-        class_attr: Option<&str>,
-    ) -> Vec<(Cow<'static, str>, String)> {
-        self.resolve_decls_layered(tag, class_attr, None, SelectorPseudo::FirstLetter)
-    }
-
-    /// Returns pre-tokenized cascaded `::first-letter` declarations including optional `#id`.
-    pub fn first_letter_decls_for_with_id(
-        &self,
-        tag: &str,
-        class_attr: Option<&str>,
-        id_attr: Option<&str>,
-    ) -> Vec<(Cow<'static, str>, String)> {
-        self.resolve_decls_layered(tag, class_attr, id_attr, SelectorPseudo::FirstLetter)
-    }
-
-    /// Returns pre-tokenized cascaded `::first-letter` declarations including `#id` and ancestors.
-    pub fn first_letter_decls_for_with_context(
-        &self,
-        tag: &str,
-        class_attr: Option<&str>,
-        id_attr: Option<&str>,
-        ancestors: &[AncestorElem],
-    ) -> Vec<(Cow<'static, str>, String)> {
-        self.resolve_decls_layered_with_ancestors(
-            tag,
-            class_attr,
-            id_attr,
-            ancestors,
-            SelectorPseudo::FirstLetter,
-        )
-    }
-
-    /// Returns pre-tokenized cascaded `:link` declarations without string re-serialization.
-    pub fn link_unvisited_decls_for(
-        &self,
-        tag: &str,
-        class_attr: Option<&str>,
-    ) -> Vec<(Cow<'static, str>, String)> {
-        self.resolve_decls_layered(tag, class_attr, None, SelectorPseudo::Link)
-    }
-
-    /// Returns pre-tokenized cascaded `:link` declarations including optional `#id`.
-    pub fn link_unvisited_decls_for_with_id(
-        &self,
-        tag: &str,
-        class_attr: Option<&str>,
-        id_attr: Option<&str>,
-    ) -> Vec<(Cow<'static, str>, String)> {
-        self.resolve_decls_layered(tag, class_attr, id_attr, SelectorPseudo::Link)
-    }
-
-    /// Returns pre-tokenized cascaded `:link` declarations including `#id` and ancestors.
-    pub fn link_unvisited_decls_for_with_context(
-        &self,
-        tag: &str,
-        class_attr: Option<&str>,
-        id_attr: Option<&str>,
-        ancestors: &[AncestorElem],
-    ) -> Vec<(Cow<'static, str>, String)> {
-        self.resolve_decls_layered_with_ancestors(
-            tag,
-            class_attr,
-            id_attr,
-            ancestors,
-            SelectorPseudo::Link,
-        )
-    }
-
-    /// Returns pre-tokenized cascaded `:visited` declarations without string re-serialization.
-    pub fn link_visited_decls_for(
-        &self,
-        tag: &str,
-        class_attr: Option<&str>,
-    ) -> Vec<(Cow<'static, str>, String)> {
-        self.resolve_decls_layered(tag, class_attr, None, SelectorPseudo::Visited)
-    }
-
-    /// Returns pre-tokenized cascaded `:visited` declarations including optional `#id`.
-    pub fn link_visited_decls_for_with_id(
-        &self,
-        tag: &str,
-        class_attr: Option<&str>,
-        id_attr: Option<&str>,
-    ) -> Vec<(Cow<'static, str>, String)> {
-        self.resolve_decls_layered(tag, class_attr, id_attr, SelectorPseudo::Visited)
-    }
-
-    /// Returns pre-tokenized cascaded `:visited` declarations including `#id` and ancestors.
-    pub fn link_visited_decls_for_with_context(
-        &self,
-        tag: &str,
-        class_attr: Option<&str>,
-        id_attr: Option<&str>,
-        ancestors: &[AncestorElem],
-    ) -> Vec<(Cow<'static, str>, String)> {
-        self.resolve_decls_layered_with_ancestors(
-            tag,
-            class_attr,
-            id_attr,
-            ancestors,
-            SelectorPseudo::Visited,
-        )
+    decls {
+        /// Returns pre-tokenized cascaded declarations without string re-serialization.
+        decls_for / decls_for_with_id / decls_for_with_context => SelectorPseudo::None,
+        /// Returns pre-tokenized cascaded `::first-letter` declarations.
+        first_letter_decls_for / first_letter_decls_for_with_id / first_letter_decls_for_with_context => SelectorPseudo::FirstLetter,
+        /// Returns pre-tokenized cascaded `:link` declarations.
+        link_unvisited_decls_for / link_unvisited_decls_for_with_id / link_unvisited_decls_for_with_context => SelectorPseudo::Link,
+        /// Returns pre-tokenized cascaded `:visited` declarations.
+        link_visited_decls_for / link_visited_decls_for_with_id / link_visited_decls_for_with_context => SelectorPseudo::Visited,
     }
 }
 

@@ -18,7 +18,7 @@ impl KindleStudio {
                     .w_1_2()
                     .h_full()
                     .overflow_hidden()
-                    .child(self.render_converter_pane(cx, true)),
+                    .child(self.render_converter_pane(cx)),
             )
             .child(div().w_px().h_full().bg(Theme::border()))
             .child(
@@ -27,7 +27,7 @@ impl KindleStudio {
                     .w_1_2()
                     .h_full()
                     .overflow_hidden()
-                    .child(self.render_kindle_pane(cx, true)),
+                    .child(self.render_kindle_pane(cx)),
             )
     }
 }

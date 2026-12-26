@@ -278,10 +278,7 @@ fn log_pipeline_event(log_path: Option<&Path>, message: &str) {
     let Some(path) = log_path else {
         return;
     };
-    let _guard = match LOG_LOCK.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
+    let _guard = crate::util::lock_unpoisoned(&LOG_LOCK);
     append_conversion_log_at(path, message);
 }
 

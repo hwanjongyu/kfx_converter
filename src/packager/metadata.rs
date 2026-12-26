@@ -4,9 +4,56 @@
 use super::{
     FIRST_LOCAL_SYMBOL_ID, KfxPackager, SINGLETON_ID, SectionPackData, symbols::LocalSymbols,
 };
-use crate::container::KfxEntity;
 use crate::ion::{IonValue, IonWriter};
 use crate::symbols::*;
+
+fn kv_str(key: &str, val: impl Into<String>) -> IonValue {
+    IonValue::Struct(vec![
+        (KfxSymbol::Key as u32, IonValue::String(key.to_string())),
+        (KfxSymbol::Value as u32, IonValue::String(val.into())),
+    ])
+}
+
+fn kv_bool(key: &str, val: bool) -> IonValue {
+    IonValue::Struct(vec![
+        (KfxSymbol::Key as u32, IonValue::String(key.to_string())),
+        (KfxSymbol::Value as u32, IonValue::Bool(val)),
+    ])
+}
+
+fn make_feature(ns: &str, key: &str, major: i64, minor: i64) -> IonValue {
+    IonValue::Struct(vec![
+        (
+            KfxSymbol::Namespace as u32,
+            IonValue::String(ns.to_string()),
+        ),
+        (KfxSymbol::Key as u32, IonValue::String(key.to_string())),
+        (
+            KfxSymbol::VersionInfo as u32,
+            IonValue::Struct(vec![(
+                KfxSymbol::Version as u32,
+                IonValue::Struct(vec![
+                    (KfxSymbol::MajorVersion as u32, IonValue::Int(major)),
+                    (KfxSymbol::MinorVersion as u32, IonValue::Int(minor)),
+                ]),
+            )]),
+        ),
+    ])
+}
+
+fn make_reading_order(section_data: &[SectionPackData]) -> IonValue {
+    let section_sym_vals = section_data
+        .iter()
+        .map(|s| IonValue::Symbol(s.sec_sym_id))
+        .collect();
+    IonValue::Struct(vec![
+        (
+            KfxSymbol::ReadingOrderName as u32,
+            IonValue::Symbol(KfxSymbol::Default as u32),
+        ),
+        (KfxSymbol::Sections as u32, IonValue::List(section_sym_vals)),
+    ])
+}
 
 /// Iteratively checks whether decoded storyline Ion values contain any native
 /// `$278 table` or `$279 table_row` structure (`$159 type: $278 | $279`).
@@ -69,47 +116,10 @@ impl<'a> KfxPackager<'a> {
     }
 
     pub(crate) fn build_content_features(&mut self, section_data: &[SectionPackData]) {
-        let sym_cf = SYM_CONTENT_FEATURES; // 585
-        let sym_features = KfxSymbol::Features as u32;
-        let sym_namespace = KfxSymbol::Namespace as u32;
-        let sym_key = KfxSymbol::Key as u32;
-        let sym_ver_info = KfxSymbol::VersionInfo as u32;
-        let sym_version = KfxSymbol::Version as u32;
-        let sym_major = KfxSymbol::MajorVersion as u32;
-        let sym_minor = KfxSymbol::MinorVersion as u32;
-
+        const YJ_NS: &str = "com.amazon.yjconversion";
         let mut feature_list = vec![
-            IonValue::Struct(vec![
-                (sym_namespace, IonValue::String("SDK.Marker".to_string())),
-                (sym_key, IonValue::String("CanonicalFormat".to_string())),
-                (
-                    sym_ver_info,
-                    IonValue::Struct(vec![(
-                        sym_version,
-                        IonValue::Struct(vec![
-                            (sym_major, IonValue::Int(2)),
-                            (sym_minor, IonValue::Int(0)),
-                        ]),
-                    )]),
-                ),
-            ]),
-            IonValue::Struct(vec![
-                (
-                    sym_namespace,
-                    IonValue::String("com.amazon.yjconversion".to_string()),
-                ),
-                (sym_key, IonValue::String("reflow-style".to_string())),
-                (
-                    sym_ver_info,
-                    IonValue::Struct(vec![(
-                        sym_version,
-                        IonValue::Struct(vec![
-                            (sym_major, IonValue::Int(6)),
-                            (sym_minor, IonValue::Int(0)),
-                        ]),
-                    )]),
-                ),
-            ]),
+            make_feature("SDK.Marker", "CanonicalFormat", 2, 0),
+            make_feature(YJ_NS, "reflow-style", 6, 0),
         ];
 
         // 1. reflow-section-size: Required by Kindle when section PID count exceeds 65536
@@ -127,67 +137,31 @@ impl<'a> KfxPackager<'a> {
 
         if max_section_pids > 65536 {
             let size = (((max_section_pids - 65536) / 16384) + 2).min(256) as i64;
-            feature_list.push(IonValue::Struct(vec![
-                (
-                    sym_namespace,
-                    IonValue::String("com.amazon.yjconversion".to_string()),
-                ),
-                (sym_key, IonValue::String("reflow-section-size".to_string())),
-                (
-                    sym_ver_info,
-                    IonValue::Struct(vec![(
-                        sym_version,
-                        IonValue::Struct(vec![
-                            (sym_major, IonValue::Int(size)),
-                            (sym_minor, IonValue::Int(0)),
-                        ]),
-                    )]),
-                ),
-            ]));
+            feature_list.push(make_feature(YJ_NS, "reflow-section-size", size, 0));
         }
 
         // 2. yj_jpg_rst_marker_present: Required when emitted JPEG images ($417) have restart markers.
         // Falls back to raw resources only if build_content_features is invoked standalone before build_resources.
         let sym_raw_media = KfxSymbol::Bcrawmedia as u32;
+        let has_rst = |data: &[u8]| {
+            data.windows(2)
+                .any(|w| w[0] == 0xff && (0xd0..=0xd7).contains(&w[1]))
+        };
         let has_emitted_417 = self.entities.iter().any(|e| e.chunk_type == sym_raw_media);
         let has_rst_marker = if has_emitted_417 {
             self.entities.iter().any(|e| {
                 e.chunk_type == sym_raw_media
                     && e.data.starts_with(b"\xFF\xD8\xFF")
-                    && e.data
-                        .windows(2)
-                        .any(|w| w[0] == 0xff && (0xd0..=0xd7).contains(&w[1]))
+                    && has_rst(&e.data)
             })
         } else {
-            self.book.resources.values().any(|res| {
-                res.mime_type.starts_with("image/jpeg")
-                    && res
-                        .data
-                        .windows(2)
-                        .any(|w| w[0] == 0xff && (0xd0..=0xd7).contains(&w[1]))
-            })
+            self.book
+                .resources
+                .values()
+                .any(|res| res.mime_type.starts_with("image/jpeg") && has_rst(&res.data))
         };
         if has_rst_marker {
-            feature_list.push(IonValue::Struct(vec![
-                (
-                    sym_namespace,
-                    IonValue::String("com.amazon.yjconversion".to_string()),
-                ),
-                (
-                    sym_key,
-                    IonValue::String("yj_jpg_rst_marker_present".to_string()),
-                ),
-                (
-                    sym_ver_info,
-                    IonValue::Struct(vec![(
-                        sym_version,
-                        IonValue::Struct(vec![
-                            (sym_major, IonValue::Int(1)),
-                            (sym_minor, IonValue::Int(0)),
-                        ]),
-                    )]),
-                ),
-            ]));
+            feature_list.push(make_feature(YJ_NS, "yj_jpg_rst_marker_present", 1, 0));
         }
 
         // 3. yj_table and yj_table_viewer: Required ONLY when native $278/$279 table structures
@@ -195,79 +169,33 @@ impl<'a> KfxPackager<'a> {
         let sym_table = KfxSymbol::Table as u32;
         let sym_table_row = KfxSymbol::TableRow as u32;
         let sym_type = KfxSymbol::Type as u32;
-        let has_native_tables = if !section_data.is_empty() {
-            self.has_native_tables
-                || self
-                    .entities
-                    .iter()
-                    .any(|e| e.chunk_type == sym_table || e.chunk_type == sym_table_row)
-        } else {
-            self.has_native_tables
-                || self.entities.iter().any(|e| {
-                    if e.chunk_type == sym_table || e.chunk_type == sym_table_row {
-                        return true;
-                    }
-                    if e.chunk_type == SYM_STORYLINE
-                        && let Ok(values) = crate::ion::IonReader::new(&e.data).decode_all()
-                    {
-                        return storyline_contains_native_table(
-                            &values,
-                            sym_type,
-                            sym_table,
-                            sym_table_row,
-                        );
-                    }
-                    false
-                })
-        };
+        let has_native_tables = self.has_native_tables
+            || self.entities.iter().any(|e| {
+                e.chunk_type == sym_table
+                    || e.chunk_type == sym_table_row
+                    || (section_data.is_empty()
+                        && e.chunk_type == SYM_STORYLINE
+                        && crate::ion::IonReader::new(&e.data)
+                            .decode_all()
+                            .is_ok_and(|vals| {
+                                storyline_contains_native_table(
+                                    &vals,
+                                    sym_type,
+                                    sym_table,
+                                    sym_table_row,
+                                )
+                            }))
+            });
         if has_native_tables {
-            feature_list.push(IonValue::Struct(vec![
-                (
-                    sym_namespace,
-                    IonValue::String("com.amazon.yjconversion".to_string()),
-                ),
-                (sym_key, IonValue::String("yj_table".to_string())),
-                (
-                    sym_ver_info,
-                    IonValue::Struct(vec![(
-                        sym_version,
-                        IonValue::Struct(vec![
-                            (sym_major, IonValue::Int(7)),
-                            (sym_minor, IonValue::Int(0)),
-                        ]),
-                    )]),
-                ),
-            ]));
-            feature_list.push(IonValue::Struct(vec![
-                (
-                    sym_namespace,
-                    IonValue::String("com.amazon.yjconversion".to_string()),
-                ),
-                (sym_key, IonValue::String("yj_table_viewer".to_string())),
-                (
-                    sym_ver_info,
-                    IonValue::Struct(vec![(
-                        sym_version,
-                        IonValue::Struct(vec![
-                            (sym_major, IonValue::Int(2)),
-                            (sym_minor, IonValue::Int(0)),
-                        ]),
-                    )]),
-                ),
-            ]));
+            feature_list.push(make_feature(YJ_NS, "yj_table", 7, 0));
+            feature_list.push(make_feature(YJ_NS, "yj_table_viewer", 2, 0));
         }
 
-        let features = IonValue::Struct(vec![(sym_features, IonValue::List(feature_list))]);
-
-        let mut writer = IonWriter::new();
-        writer.write_bvm();
-        writer.write_value(&features);
-
-        self.entities.push(KfxEntity {
-            entity_id: SINGLETON_ID,
-            chunk_type: sym_cf,
-            data: writer.into_bytes(),
-        });
+        let features = IonValue::Struct(vec![(
+            KfxSymbol::Features as u32,
+            IonValue::List(feature_list),
+        )]);
+        self.push_ion_entity(SYM_CONTENT_FEATURES, SINGLETON_ID, &features);
     }
 
     pub(crate) fn resolve_cover_resource_id(&self) -> Option<String> {
@@ -372,123 +300,49 @@ impl<'a> KfxPackager<'a> {
     }
 
     pub(crate) fn build_book_metadata(&mut self) {
-        let sym_book_meta = SYM_BOOK_METADATA; // 490
-        let sym_categorised = KfxSymbol::CategorisedMetadata as u32;
-        let sym_category = KfxSymbol::Category as u32;
-        let sym_metadata = KfxSymbol::Metadata as u32;
-        let sym_key = KfxSymbol::Key as u32;
-        let sym_val = KfxSymbol::Value as u32;
-
         let lang = Self::kindle_metadata_language(&self.book.metadata.language);
-
-        let mut title_metadata = vec![IonValue::Struct(vec![
-            (sym_key, IonValue::String("title".to_string())),
-            (sym_val, IonValue::String(self.book.metadata.title.clone())),
-        ])];
+        let mut title_metadata = vec![kv_str("title", self.book.metadata.title.clone())];
 
         let mut emitted_author = false;
         for creator in &self.book.metadata.creators {
             let trimmed = creator.trim();
             if !trimmed.is_empty() {
-                title_metadata.push(IonValue::Struct(vec![
-                    (sym_key, IonValue::String("author".to_string())),
-                    (sym_val, IonValue::String(trimmed.to_string())),
-                ]));
+                title_metadata.push(kv_str("author", trimmed));
                 emitted_author = true;
             }
         }
         if !emitted_author {
-            title_metadata.push(IonValue::Struct(vec![
-                (sym_key, IonValue::String("author".to_string())),
-                (sym_val, IonValue::String(String::new())),
-            ]));
+            title_metadata.push(kv_str("author", ""));
         }
 
         title_metadata.extend([
-            IonValue::Struct(vec![
-                (sym_key, IonValue::String("language".to_string())),
-                (sym_val, IonValue::String(lang)),
-            ]),
-            IonValue::Struct(vec![
-                (sym_key, IonValue::String("cde_content_type".to_string())),
-                (
-                    sym_val,
-                    IonValue::String(self.content_type.as_str().to_string()),
-                ),
-            ]),
-            IonValue::Struct(vec![
-                (sym_key, IonValue::String("ASIN".to_string())),
-                (sym_val, IonValue::String(self.asin.clone())),
-            ]),
-            IonValue::Struct(vec![
-                (sym_key, IonValue::String("content_id".to_string())),
-                (sym_val, IonValue::String(self.content_id.clone())),
-            ]),
-            IonValue::Struct(vec![
-                (sym_key, IonValue::String("asset_id".to_string())),
-                (sym_val, IonValue::String(self.container_id.clone())),
-            ]),
-            IonValue::Struct(vec![
-                (sym_key, IonValue::String("book_id".to_string())),
-                (sym_val, IonValue::String(self.book_id.clone())),
-            ]),
-            IonValue::Struct(vec![
-                (sym_key, IonValue::String("is_sample".to_string())),
-                (sym_val, IonValue::Bool(false)),
-            ]),
-            IonValue::Struct(vec![
-                (
-                    sym_key,
-                    IonValue::String("override_kindle_font".to_string()),
-                ),
-                (sym_val, IonValue::Bool(false)),
-            ]),
+            kv_str("language", lang),
+            kv_str("cde_content_type", self.content_type.as_str()),
+            kv_str("ASIN", self.asin.clone()),
+            kv_str("content_id", self.content_id.clone()),
+            kv_str("asset_id", self.container_id.clone()),
+            kv_str("book_id", self.book_id.clone()),
+            kv_bool("is_sample", false),
+            kv_bool("override_kindle_font", false),
         ]);
 
-        if let Some(ref desc) = self.book.metadata.description
-            && !desc.trim().is_empty()
-        {
-            title_metadata.push(IonValue::Struct(vec![
-                (sym_key, IonValue::String("description".to_string())),
-                (sym_val, IonValue::String(desc.trim().to_string())),
-            ]));
-        }
-        if let Some(ref publ) = self.book.metadata.publisher
-            && !publ.trim().is_empty()
-        {
-            title_metadata.push(IonValue::Struct(vec![
-                (sym_key, IonValue::String("publisher".to_string())),
-                (sym_val, IonValue::String(publ.trim().to_string())),
-            ]));
-        }
-        if let Some(ref date) = self.book.metadata.date
-            && !date.trim().is_empty()
-        {
-            title_metadata.push(IonValue::Struct(vec![
-                (sym_key, IonValue::String("issue_date".to_string())),
-                (sym_val, IonValue::String(date.trim().to_string())),
-            ]));
+        for (key, opt) in [
+            ("description", self.book.metadata.description.as_deref()),
+            ("publisher", self.book.metadata.publisher.as_deref()),
+            ("issue_date", self.book.metadata.date.as_deref()),
+        ] {
+            if let Some(val) = opt.map(str::trim).filter(|s| !s.is_empty()) {
+                title_metadata.push(kv_str(key, val));
+            }
         }
 
         let ident = self.book.metadata.identifier.trim();
         if !ident.is_empty() {
             if let Some((isbn, is_isbn13)) = Self::extract_isbn(ident) {
-                title_metadata.push(IonValue::Struct(vec![
-                    (sym_key, IonValue::String("ISBN".to_string())),
-                    (sym_val, IonValue::String(isbn.clone())),
-                ]));
-                title_metadata.push(IonValue::Struct(vec![
-                    (
-                        sym_key,
-                        IonValue::String(if is_isbn13 { "ISBN-13" } else { "ISBN-10" }.to_string()),
-                    ),
-                    (sym_val, IonValue::String(isbn)),
-                ]));
+                title_metadata.push(kv_str("ISBN", isbn.clone()));
+                title_metadata.push(kv_str(if is_isbn13 { "ISBN-13" } else { "ISBN-10" }, isbn));
             } else {
-                title_metadata.push(IonValue::Struct(vec![
-                    (sym_key, IonValue::String("identifier".to_string())),
-                    (sym_val, IonValue::String(ident.to_string())),
-                ]));
+                title_metadata.push(kv_str("identifier", ident));
             }
         }
 
@@ -500,120 +354,52 @@ impl<'a> KfxPackager<'a> {
                 .get(&cover_id)
                 .map(|alloc| alloc.res_sym_name.clone())
                 .unwrap_or(cover_id);
-            title_metadata.push(IonValue::Struct(vec![
-                (sym_key, IonValue::String("cover_image".to_string())),
-                (sym_val, IonValue::String(cover_sym_name)),
-            ]));
+            title_metadata.push(kv_str("cover_image", cover_sym_name));
         }
 
+        const EBOOK_META: [(&str, &str); 6] = [
+            ("book_type", "reflowable"),
+            ("locations_match", "true"),
+            ("is_dictionary", "false"),
+            ("dictionary_lookup", "false"),
+            ("selection", "enabled"),
+            ("nested_span", "enabled"),
+        ];
+        const AUDIT_META: [(&str, &str); 2] = [
+            ("file_creator", "YJConversionTools"),
+            ("creator_version", "2.15.0"),
+        ];
+
+        let category = |name: &str, items: Vec<IonValue>| {
+            IonValue::Struct(vec![
+                (
+                    KfxSymbol::Category as u32,
+                    IonValue::String(name.to_string()),
+                ),
+                (KfxSymbol::Metadata as u32, IonValue::List(items)),
+            ])
+        };
+        let static_kv = |pairs: &[(&str, &str)]| pairs.iter().map(|&(k, v)| kv_str(k, v)).collect();
+
         let categorised = IonValue::Struct(vec![(
-            sym_categorised,
+            KfxSymbol::CategorisedMetadata as u32,
             IonValue::List(vec![
-                IonValue::Struct(vec![
-                    (
-                        sym_category,
-                        IonValue::String("kindle_title_metadata".to_string()),
-                    ),
-                    (sym_metadata, IonValue::List(title_metadata)),
-                ]),
-                IonValue::Struct(vec![
-                    (
-                        sym_category,
-                        IonValue::String("kindle_ebook_metadata".to_string()),
-                    ),
-                    (
-                        sym_metadata,
-                        IonValue::List(vec![
-                            IonValue::Struct(vec![
-                                (sym_key, IonValue::String("book_type".to_string())),
-                                (sym_val, IonValue::String("reflowable".to_string())),
-                            ]),
-                            IonValue::Struct(vec![
-                                (sym_key, IonValue::String("locations_match".to_string())),
-                                (sym_val, IonValue::String("true".to_string())),
-                            ]),
-                            IonValue::Struct(vec![
-                                (sym_key, IonValue::String("is_dictionary".to_string())),
-                                (sym_val, IonValue::String("false".to_string())),
-                            ]),
-                            IonValue::Struct(vec![
-                                (sym_key, IonValue::String("dictionary_lookup".to_string())),
-                                (sym_val, IonValue::String("false".to_string())),
-                            ]),
-                            IonValue::Struct(vec![
-                                (sym_key, IonValue::String("selection".to_string())),
-                                (sym_val, IonValue::String("enabled".to_string())),
-                            ]),
-                            IonValue::Struct(vec![
-                                (sym_key, IonValue::String("nested_span".to_string())),
-                                (sym_val, IonValue::String("enabled".to_string())),
-                            ]),
-                        ]),
-                    ),
-                ]),
-                IonValue::Struct(vec![
-                    (
-                        sym_category,
-                        IonValue::String("kindle_audit_metadata".to_string()),
-                    ),
-                    (
-                        sym_metadata,
-                        IonValue::List(vec![
-                            IonValue::Struct(vec![
-                                (sym_key, IonValue::String("file_creator".to_string())),
-                                (sym_val, IonValue::String("YJConversionTools".to_string())),
-                            ]),
-                            IonValue::Struct(vec![
-                                (sym_key, IonValue::String("creator_version".to_string())),
-                                (sym_val, IonValue::String("2.15.0".to_string())),
-                            ]),
-                        ]),
-                    ),
-                ]),
+                category("kindle_title_metadata", title_metadata),
+                category("kindle_ebook_metadata", static_kv(&EBOOK_META)),
+                category("kindle_audit_metadata", static_kv(&AUDIT_META)),
             ]),
         )]);
-
-        let mut writer = IonWriter::new();
-        writer.write_bvm();
-        writer.write_value(&categorised);
-
-        self.entities.push(KfxEntity {
-            entity_id: SINGLETON_ID,
-            chunk_type: sym_book_meta,
-            data: writer.into_bytes(),
-        });
+        self.push_ion_entity(SYM_BOOK_METADATA, SINGLETON_ID, &categorised);
     }
 
     pub(crate) fn build_metadata(&mut self, section_data: &[SectionPackData]) {
-        let sym_meta = SYM_METADATA; // 258
-        let sym_reading_orders = KfxSymbol::ReadingOrders as u32;
-        let sym_reading_order_name = KfxSymbol::ReadingOrderName as u32;
-        let sym_default = KfxSymbol::Default as u32;
-        let sym_sections = KfxSymbol::Sections as u32;
-
-        let section_sym_vals: Vec<IonValue> = section_data
-            .iter()
-            .map(|s| IonValue::Symbol(s.sec_sym_id))
-            .collect();
-
-        let reading_order = IonValue::Struct(vec![
-            (sym_reading_order_name, IonValue::Symbol(sym_default)),
-            (sym_sections, IonValue::List(section_sym_vals)),
-        ]);
-
         // In Yellowjacket specification, entity $258 (metadata) contains solely structural
         // reading_orders. Bibliographic data resides strictly in entity $490 (book_metadata).
-        let meta_fields = vec![(sym_reading_orders, IonValue::List(vec![reading_order]))];
-
-        let mut meta_writer = IonWriter::new();
-        meta_writer.write_bvm();
-        meta_writer.write_value(&IonValue::Struct(meta_fields));
-
-        self.entities.push(KfxEntity {
-            entity_id: SINGLETON_ID,
-            chunk_type: sym_meta,
-            data: meta_writer.into_bytes(),
-        });
+        let meta = IonValue::Struct(vec![(
+            KfxSymbol::ReadingOrders as u32,
+            IonValue::List(vec![make_reading_order(section_data)]),
+        )]);
+        self.push_ion_entity(SYM_METADATA, SINGLETON_ID, &meta);
     }
 
     pub(crate) fn build_document_data(
@@ -621,31 +407,12 @@ impl<'a> KfxPackager<'a> {
         section_data: &[SectionPackData],
         symbols: &LocalSymbols,
     ) {
-        let sym_doc_data = SYM_DOCUMENT_DATA; // 538
-        let sym_direction = KfxSymbol::Direction as u32;
         let sym_ltr = KfxSymbol::Ltr as u32;
         let sym_rtl = KfxSymbol::Rtl as u32;
-        let sym_column_count = KfxSymbol::ColumnCount as u32;
-        let sym_auto = KfxSymbol::Auto as u32;
-        let sym_font_size = KfxSymbol::FontSize as u32;
+        let sym_horiz_tb = KfxSymbol::HorizontalTb as u32;
         let sym_value = KfxSymbol::Value as u32;
         let sym_unit = KfxSymbol::Unit as u32;
         let sym_em = KfxSymbol::Em as u32;
-        let sym_writing_mode = KfxSymbol::WritingMode as u32;
-        let sym_horiz_tb = KfxSymbol::HorizontalTb as u32;
-        let sym_vert_rl = KfxSymbol::VerticalRl as u32;
-        let sym_vert_lr = KfxSymbol::VerticalLr as u32;
-        let sym_selection = KfxSymbol::Selection as u32;
-        let sym_enabled = KfxSymbol::Enabled as u32;
-        let sym_max_id = KfxSymbol::MaxId as u32;
-        let sym_line_height = KfxSymbol::LineHeight as u32;
-        let sym_font_family = KfxSymbol::FontFamily as u32;
-        let sym_spacing_base = KfxSymbol::SpacingPercentBase as u32;
-        let sym_width = KfxSymbol::Width as u32;
-        let sym_reading_orders = KfxSymbol::ReadingOrders as u32;
-        let sym_reading_order_name = KfxSymbol::ReadingOrderName as u32;
-        let sym_default = KfxSymbol::Default as u32;
-        let sym_sections = KfxSymbol::Sections as u32;
 
         let resolved_writing_mode = match self
             .book
@@ -655,8 +422,8 @@ impl<'a> KfxPackager<'a> {
             .map(|s| s.trim().to_ascii_lowercase())
             .as_deref()
         {
-            Some("vertical-rl") => sym_vert_rl,
-            Some("vertical-lr") => sym_vert_lr,
+            Some("vertical-rl") => KfxSymbol::VerticalRl as u32,
+            Some("vertical-lr") => KfxSymbol::VerticalLr as u32,
             _ => sym_horiz_tb,
         };
         let resolved_direction = match self
@@ -682,81 +449,69 @@ impl<'a> KfxPackager<'a> {
             _ => sym_ltr,
         };
 
-        let section_sym_vals: Vec<IonValue> = section_data
-            .iter()
-            .map(|s| IonValue::Symbol(s.sec_sym_id))
-            .collect();
-
-        let reading_order = IonValue::Struct(vec![
-            (sym_reading_order_name, IonValue::Symbol(sym_default)),
-            (sym_sections, IonValue::List(section_sym_vals)),
-        ]);
+        let em_dim = |val: &str| {
+            IonValue::Struct(vec![
+                (sym_value, IonValue::Decimal(val.to_string())),
+                (sym_unit, IonValue::Symbol(sym_em)),
+            ])
+        };
 
         let max_sym = (FIRST_LOCAL_SYMBOL_ID + symbols.names.len() as u32).saturating_sub(1);
-        let max_eid = self.next_eid.saturating_sub(1);
-        let max_id = max_sym.max(max_eid) as i64;
+        let max_id = max_sym.max(self.next_eid.saturating_sub(1)) as i64;
 
         let mut doc_fields = vec![
-            (sym_direction, IonValue::Symbol(resolved_direction)),
-            (sym_column_count, IonValue::Symbol(sym_auto)),
             (
-                sym_font_size,
-                IonValue::Struct(vec![
-                    (sym_value, IonValue::Decimal("1.0".to_string())),
-                    (sym_unit, IonValue::Symbol(sym_em)),
-                ]),
+                KfxSymbol::Direction as u32,
+                IonValue::Symbol(resolved_direction),
             ),
-            (sym_writing_mode, IonValue::Symbol(resolved_writing_mode)),
-            (sym_selection, IonValue::Symbol(sym_enabled)),
-            (sym_max_id, IonValue::Int(max_id)),
             (
-                sym_line_height,
-                IonValue::Struct(vec![
-                    (sym_value, IonValue::Decimal("1.2".to_string())),
-                    (sym_unit, IonValue::Symbol(sym_em)),
-                ]),
+                KfxSymbol::ColumnCount as u32,
+                IonValue::Symbol(KfxSymbol::Auto as u32),
             ),
-            (sym_font_family, IonValue::String("serif".to_string())),
-            (sym_spacing_base, IonValue::Symbol(sym_width)),
-            (sym_reading_orders, IonValue::List(vec![reading_order])),
+            (KfxSymbol::FontSize as u32, em_dim("1.0")),
+            (
+                KfxSymbol::WritingMode as u32,
+                IonValue::Symbol(resolved_writing_mode),
+            ),
+            (
+                KfxSymbol::Selection as u32,
+                IonValue::Symbol(KfxSymbol::Enabled as u32),
+            ),
+            (KfxSymbol::MaxId as u32, IonValue::Int(max_id)),
+            (KfxSymbol::LineHeight as u32, em_dim("1.2")),
+            (
+                KfxSymbol::FontFamily as u32,
+                IonValue::String("serif".to_string()),
+            ),
+            (
+                KfxSymbol::SpacingPercentBase as u32,
+                IonValue::Symbol(KfxSymbol::Width as u32),
+            ),
+            (
+                KfxSymbol::ReadingOrders as u32,
+                IonValue::List(vec![make_reading_order(section_data)]),
+            ),
         ];
 
         if let Some(ppd) = self.book.metadata.page_progression_direction.as_deref() {
-            match ppd.trim().to_ascii_lowercase().as_str() {
-                "rtl" => {
-                    doc_fields.push((
-                        KfxSymbol::PageProgressionDirection as u32,
-                        IonValue::Symbol(KfxSymbol::Rtl as u32),
-                    ));
-                    doc_fields.push((
-                        KfxSymbol::BindingDirection as u32,
-                        IonValue::Symbol(KfxSymbol::BindingDirectionRight as u32),
-                    ));
-                }
-                "ltr" => {
-                    doc_fields.push((
-                        KfxSymbol::PageProgressionDirection as u32,
-                        IonValue::Symbol(KfxSymbol::Ltr as u32),
-                    ));
-                    doc_fields.push((
-                        KfxSymbol::BindingDirection as u32,
-                        IonValue::Symbol(KfxSymbol::BindingDirectionLeft as u32),
-                    ));
-                }
-                _ => {}
+            let dirs = match ppd.trim().to_ascii_lowercase().as_str() {
+                "rtl" => Some((sym_rtl, KfxSymbol::BindingDirectionRight as u32)),
+                "ltr" => Some((sym_ltr, KfxSymbol::BindingDirectionLeft as u32)),
+                _ => None,
+            };
+            if let Some((prog, bind)) = dirs {
+                doc_fields.push((
+                    KfxSymbol::PageProgressionDirection as u32,
+                    IonValue::Symbol(prog),
+                ));
+                doc_fields.push((KfxSymbol::BindingDirection as u32, IonValue::Symbol(bind)));
             }
         }
 
-        let doc_struct = IonValue::Struct(doc_fields);
-
-        let mut doc_writer = IonWriter::new();
-        doc_writer.write_bvm();
-        doc_writer.write_value(&doc_struct);
-
-        self.entities.push(KfxEntity {
-            entity_id: SINGLETON_ID,
-            chunk_type: sym_doc_data,
-            data: doc_writer.into_bytes(),
-        });
+        self.push_ion_entity(
+            SYM_DOCUMENT_DATA,
+            SINGLETON_ID,
+            &IonValue::Struct(doc_fields),
+        );
     }
 }

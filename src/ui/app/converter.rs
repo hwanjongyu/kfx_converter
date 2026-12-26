@@ -1,18 +1,13 @@
 use super::KindleStudio;
+use super::components::{render_pill_badge, render_progress_bar};
 use crate::state::{ConverterMode, TaskStatus};
 use crate::theme::Theme;
 use gpui::*;
 
 impl KindleStudio {
     /// Renders the Local Conversion Pane (Dropzone, Settings, and Task Queue or Folder Browser).
-    pub(super) fn render_converter_pane(
-        &self,
-        cx: &mut Context<Self>,
-        in_split: bool,
-    ) -> impl IntoElement {
-        let is_folder = self.converter_mode == ConverterMode::FolderBrowser;
-
-        if is_folder {
+    pub(super) fn render_converter_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.converter_mode == ConverterMode::FolderBrowser {
             return div()
                 .flex()
                 .flex_col()
@@ -21,7 +16,7 @@ impl KindleStudio {
                 .p_4()
                 .gap_3()
                 .child(self.render_converter_header_and_mode_switcher(cx))
-                .child(self.render_folder_browser_view(cx, in_split))
+                .child(self.render_folder_browser_view(cx))
                 .into_any_element();
         }
 
@@ -343,55 +338,34 @@ impl KindleStudio {
                                             .flex()
                                             .items_center()
                                             .gap_1p5()
-                                            .child(
-                                                div()
-                                                    .px_1p5()
-                                                    .py_0p5()
-                                                    .rounded_sm()
-                                                    .bg(Theme::accent_amber())
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(hsla(0.0, 0.0, 0.0, 1.0))
-                                                    .child("KFX"),
-                                            )
-                                            .children(if task.word_wise {
-                                                Some(
-                                                    div()
-                                                        .px_1p5()
-                                                        .py_0p5()
-                                                        .rounded_sm()
-                                                        .bg(Theme::accent_purple())
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(Theme::text_primary())
-                                                        .child("WW"),
+                                            .child(render_pill_badge(
+                                                "KFX",
+                                                Theme::accent_amber(),
+                                                hsla(0.0, 0.0, 0.0, 1.0),
+                                            ))
+                                            .children(task.word_wise.then(|| {
+                                                render_pill_badge(
+                                                    "WW",
+                                                    Theme::accent_purple(),
+                                                    Theme::text_primary(),
                                                 )
-                                            } else {
-                                                None
-                                            })
-                                            .child(
-                                                div()
-                                                    .px_1p5()
-                                                    .py_0p5()
-                                                    .rounded_sm()
-                                                    .bg(badge_bg)
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(Theme::text_primary())
-                                                    .child(badge_text),
-                                            ),
+                                            }))
+                                            .child(render_pill_badge(
+                                                badge_text,
+                                                badge_bg,
+                                                Theme::text_primary(),
+                                            )),
                                     ),
                             )
                             .child(if is_active {
-                                div()
-                                    .w_full()
-                                    .h_1p5()
-                                    .rounded_full()
-                                    .bg(Theme::border())
-                                    .child(div().h_full().rounded_full().bg(badge_bg).w(
-                                        DefiniteLength::Fraction(task.progress.clamp(0.08, 1.0)),
-                                    ))
-                                    .into_any_element()
+                                render_progress_bar(
+                                    None,
+                                    px(6.0),
+                                    Theme::border(),
+                                    badge_bg,
+                                    task.progress.clamp(0.08, 1.0),
+                                )
+                                .into_any_element()
                             } else {
                                 div().into_any_element()
                             })
@@ -404,8 +378,18 @@ impl KindleStudio {
         &self,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let is_drop = self.converter_mode == ConverterMode::DropQueue;
-        let is_folder = self.converter_mode == ConverterMode::FolderBrowser;
+        const MODES: [(&str, ConverterMode, &str); 2] = [
+            (
+                "btn_mode_drop",
+                ConverterMode::DropQueue,
+                "📥 Dropzone & Queue",
+            ),
+            (
+                "btn_mode_folder",
+                ConverterMode::FolderBrowser,
+                "📂 Folder Browser",
+            ),
+        ];
 
         div()
             .flex()
@@ -439,9 +423,10 @@ impl KindleStudio {
                     .bg(Theme::bg_card())
                     .border_1()
                     .border_color(Theme::border())
-                    .child(
+                    .children(MODES.into_iter().map(|(id, mode, label)| {
+                        let active = self.converter_mode == mode;
                         div()
-                            .id("btn_mode_drop")
+                            .id(id)
                             .flex_1()
                             .py_1()
                             .rounded_md()
@@ -449,48 +434,22 @@ impl KindleStudio {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_center()
                             .cursor_pointer()
-                            .bg(if is_drop {
+                            .bg(if active {
                                 Theme::bg_card_hover()
                             } else {
                                 hsla(0.0, 0.0, 0.0, 0.0)
                             })
-                            .text_color(if is_drop {
+                            .text_color(if active {
                                 Theme::accent_amber()
                             } else {
                                 Theme::text_muted()
                             })
-                            .child("📥 Dropzone & Queue")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.converter_mode = ConverterMode::DropQueue;
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.converter_mode = mode;
                                 cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("btn_mode_folder")
-                            .flex_1()
-                            .py_1()
-                            .rounded_md()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_center()
-                            .cursor_pointer()
-                            .bg(if is_folder {
-                                Theme::bg_card_hover()
-                            } else {
-                                hsla(0.0, 0.0, 0.0, 0.0)
-                            })
-                            .text_color(if is_folder {
-                                Theme::accent_amber()
-                            } else {
-                                Theme::text_muted()
-                            })
-                            .child("📂 Folder Browser")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.converter_mode = ConverterMode::FolderBrowser;
-                                cx.notify();
-                            })),
-                    ),
+                            }))
+                    })),
             )
     }
 }

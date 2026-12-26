@@ -868,16 +868,25 @@ pub fn delete_device_file(allowed_root: Option<&Path>, file: &KindleFile) -> Res
         .map_err(|e| format!("Failed to delete book file: {}", e))
 }
 
+pub(crate) fn lock_unpoisoned<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn epub_stem_keys(path: &Path, title: &str) -> (String, String, String) {
+    let raw_stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    (
+        raw_stem.to_lowercase(),
+        kfx_converter::KindleSync::sanitize_filename(&raw_stem).to_lowercase(),
+        kfx_converter::KindleSync::sanitize_filename(title).to_lowercase(),
+    )
+}
+
 fn update_scan_progress(
     progress: Option<&std::sync::Arc<std::sync::Mutex<ScanProgressState>>>,
     phase: ScanPhase,
 ) {
     if let Some(p) = progress {
-        let mut guard = match p.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        guard.phase = phase;
+        lock_unpoisoned(p).phase = phase;
     }
 }
 
@@ -1048,18 +1057,12 @@ pub fn scan_local_epub_directory_with_progress(
 
         // Determine status
         let local_kfx_exists = path.with_extension("kfx").exists();
-        let on_kindle = if !device_kfx_stems.is_empty() {
-            let raw_stem = path.file_stem().unwrap_or_default().to_string_lossy();
-            let raw_stem_lower = raw_stem.to_lowercase();
-            let sanitized_stem_lower =
-                kfx_converter::KindleSync::sanitize_filename(&raw_stem).to_lowercase();
-            let sanitized_title_lower =
-                kfx_converter::KindleSync::sanitize_filename(&title).to_lowercase();
+        let on_kindle = !device_kfx_stems.is_empty() && {
+            let (raw_stem_lower, sanitized_stem_lower, sanitized_title_lower) =
+                epub_stem_keys(&path, &title);
             device_kfx_stems.contains(&raw_stem_lower)
                 || device_kfx_stems.contains(&sanitized_stem_lower)
                 || device_kfx_stems.contains(&sanitized_title_lower)
-        } else {
-            false
         };
 
         let status = if on_kindle {

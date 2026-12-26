@@ -5,11 +5,13 @@
 
 use crate::storage::{
     DEVICE_SYNC_LOCK, GioEntryKind, collect_sidecar_stems, collect_thumbnail_stems,
-    ensure_dir_exists_safe, is_gio_uri, is_mtp_path, join_path_or_gio_uri, parse_gio_list_line,
-    prepare_writable_non_symlink, run_gio_list_long_with_timeout, run_gio_remove_with_timeout,
-    sanitize_asin, sanitize_cde_content_type, sanitize_sidecar_stem, validate_gio_uri_prefix,
+    ensure_dir_exists_safe, gio_uri_utf8, ignore_not_found, io_denied, is_gio_uri, is_mtp_path,
+    join_path_or_gio_uri, parse_gio_list_line, prepare_writable_non_symlink,
+    run_gio_list_long_with_timeout, run_gio_remove_with_timeout, sanitize_asin,
+    sanitize_cde_content_type, sanitize_sidecar_stem, validate_gio_uri_prefix,
     write_bytes_with_mtp,
 };
+use crate::util::lock_unpoisoned;
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -208,10 +210,10 @@ fn purge_stale_kll_non_symlink(sdr_dir: &Path) -> io::Result<()> {
         Err(e) => return Err(e),
     };
     if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("Refusing non-directory or symlink .sdr path: {:?}", sdr_dir),
-        ));
+        return Err(io_denied(format!(
+            "Refusing non-directory or symlink .sdr path: {:?}",
+            sdr_dir
+        )));
     }
 
     for entry in std::fs::read_dir(sdr_dir)? {
@@ -231,29 +233,16 @@ fn purge_stale_kll_non_symlink(sdr_dir: &Path) -> io::Result<()> {
             continue;
         }
         prepare_writable_non_symlink(&path)?;
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
+        ignore_not_found(std::fs::remove_file(&path))?;
     }
     Ok(())
 }
 
 fn purge_stale_kll_gio(sdr_dir: &Path, lock_mtp: bool) -> io::Result<()> {
-    let sdr_str = sdr_dir.to_str().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("GIO URI {:?} is not valid UTF-8", sdr_dir),
-        )
-    })?;
+    let sdr_str = gio_uri_utf8(sdr_dir)?;
     validate_gio_uri_prefix(sdr_str.trim_end_matches('/'), true)?;
 
-    let _guard = if lock_mtp {
-        Some(DEVICE_SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
-    } else {
-        None
-    };
+    let _guard = lock_mtp.then(|| lock_unpoisoned(&DEVICE_SYNC_LOCK));
 
     let listing = match run_gio_list_long_with_timeout(sdr_dir, Duration::from_secs(10)) {
         Ok(out) => out,
@@ -271,11 +260,10 @@ fn purge_stale_kll_gio(sdr_dir: &Path, lock_mtp: bool) -> io::Result<()> {
         let Ok(child_uri) = join_path_or_gio_uri(sdr_dir, &entry_name) else {
             continue;
         };
-        match run_gio_remove_with_timeout(&child_uri, Duration::from_secs(15)) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
+        ignore_not_found(run_gio_remove_with_timeout(
+            &child_uri,
+            Duration::from_secs(15),
+        ))?;
     }
     Ok(())
 }
@@ -296,14 +284,9 @@ fn deploy_sdr_inner(
     if kll_bytes.is_none() {
         if is_gio_uri(sdr_dir) {
             purge_stale_kll_gio(sdr_dir, lock_mtp)?;
-        } else if is_mtp_path(sdr_dir) {
-            let _guard = if lock_mtp {
-                Some(DEVICE_SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
-            } else {
-                None
-            };
-            purge_stale_kll_non_symlink(sdr_dir)?;
         } else {
+            let _guard =
+                (is_mtp_path(sdr_dir) && lock_mtp).then(|| lock_unpoisoned(&DEVICE_SYNC_LOCK));
             purge_stale_kll_non_symlink(sdr_dir)?;
         }
     }
