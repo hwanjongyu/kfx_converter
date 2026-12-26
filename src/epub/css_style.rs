@@ -205,17 +205,10 @@ pub fn sanitize_css_decls(
                 }
             }
             "color" => {
-                // Dark mode safety: filter out pure black color values
-                let is_pure_black = v == "#000000"
-                    || v == "#000"
-                    || v == "black"
-                    || v.replace(' ', "") == "rgb(0,0,0)"
-                    || v.replace(' ', "") == "rgba(0,0,0,1)";
-                if !is_pure_black {
-                    tokens.push(format!(
-                        "color_{}",
-                        v.replace(['#', ' ', '(', ')', ','], "_")
-                    ));
+                // Dark mode safety: filter via ITU-R BT.601 luma range (0.05..=0.90)
+                // and canonicalize into `color__rrggbb`.
+                if let Some((r, g, b)) = parse_dark_mode_safe_rgb(v) {
+                    tokens.push(format!("color__{r:02x}{g:02x}{b:02x}"));
                 }
             }
             "page-break-before" | "break-before" => {
@@ -226,6 +219,40 @@ pub fn sanitize_css_decls(
             "page-break-after" | "break-after" => {
                 if v.contains("page") || v.contains("always") {
                     tokens.push("page_break_after".to_string());
+                }
+            }
+            "page-break-inside" | "break-inside" => {
+                if v.contains("avoid") {
+                    tokens.push("break_inside_avoid".to_string());
+                }
+            }
+            "writing-mode" | "-epub-writing-mode" | "-webkit-writing-mode" => {
+                let wm = v.trim();
+                if wm == "vertical-rl" {
+                    tokens.push("writing_mode_vertical_rl".to_string());
+                } else if wm == "vertical-lr" {
+                    tokens.push("writing_mode_vertical_lr".to_string());
+                } else if wm == "horizontal-tb" {
+                    tokens.push("writing_mode_horizontal_tb".to_string());
+                }
+            }
+            "direction" => {
+                let dir = v.trim();
+                if dir == "rtl" {
+                    tokens.push("dir_rtl".to_string());
+                } else if dir == "ltr" {
+                    tokens.push("dir_ltr".to_string());
+                }
+            }
+            "ruby-position" | "-epub-ruby-position" | "-webkit-ruby-position" => {
+                for part in v.split_whitespace() {
+                    match part {
+                        "over" | "before" => tokens.push("ruby_pos_over".to_string()),
+                        "under" | "after" => tokens.push("ruby_pos_under".to_string()),
+                        "left" => tokens.push("ruby_pos_left".to_string()),
+                        "right" => tokens.push("ruby_pos_right".to_string()),
+                        _ => {}
+                    }
                 }
             }
             "font-variant" | "font-variant-caps" => {

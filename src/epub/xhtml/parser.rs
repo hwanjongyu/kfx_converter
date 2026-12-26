@@ -10,10 +10,10 @@ use super::helpers::{
     push_unique_tokens, resolve_active_span_attrs, trim_cell_spans,
 };
 use super::{
-    MAX_LIST_DEPTH, MAX_TABLE_DEPTH, MAX_TAG_STACK_DEPTH, XhtmlBlocksAndPagebreaks,
-    XhtmlLinkContext, finish_paragraph_spans, normalize_span_href, sanitize_css_style,
+    MAX_LIST_DEPTH, MAX_TABLE_DEPTH, MAX_TAG_STACK_DEPTH, XhtmlLinkContext, finish_paragraph_spans,
+    normalize_span_href, sanitize_css_style,
 };
-use crate::css::{CssCascade, ElementStyleCache};
+use crate::css::{AncestorElem, CssCascade, ElementStyleCache};
 use crate::epub::archive::decode_percent;
 use crate::epub::css_style::{sanitize_css_decls, sanitize_link_state_decls};
 use crate::epub::ruby::RubyState;
@@ -53,6 +53,14 @@ pub(super) struct XhtmlParser<'a, 'w> {
     // Block state
     blockquote_stack: BoundedTagStack<(Vec<u8>, Vec<String>)>,
     center_stack: BoundedTagStack<Vec<u8>>,
+    pre_stack: BoundedTagStack<Vec<u8>>,
+    dt_stack: BoundedTagStack<Vec<u8>>,
+    dd_stack: BoundedTagStack<Vec<u8>>,
+    figcaption_stack: BoundedTagStack<(Vec<u8>, Vec<String>)>,
+    summary_stack: BoundedTagStack<(Vec<u8>, Vec<String>)>,
+    doc_writing_mode: Option<String>,
+    doc_direction: Option<String>,
+    ancestor_stack: Vec<AncestorElem>,
     in_p: bool,
     p_style: Option<String>,
     p_has_dropcap: bool,
@@ -109,6 +117,14 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
             current_spans: Vec::new(),
             blockquote_stack: BoundedTagStack::new(),
             center_stack: BoundedTagStack::new(),
+            pre_stack: BoundedTagStack::new(),
+            dt_stack: BoundedTagStack::new(),
+            dd_stack: BoundedTagStack::new(),
+            figcaption_stack: BoundedTagStack::new(),
+            summary_stack: BoundedTagStack::new(),
+            doc_writing_mode: None,
+            doc_direction: None,
+            ancestor_stack: Vec::new(),
             in_p: false,
             p_style: None,
             p_has_dropcap: false,
@@ -142,11 +158,11 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
     #[cfg(test)]
     #[allow(dead_code)]
     pub(super) fn parse(self, xhtml: &str) -> (Vec<Block>, HashMap<String, String>) {
-        let (blocks, footnotes, _) = self.parse_with_pagebreaks(xhtml);
+        let (blocks, footnotes, _, _) = self.parse_with_doc_meta(xhtml);
         (blocks, footnotes)
     }
 
-    pub(super) fn parse_with_pagebreaks(mut self, xhtml: &str) -> XhtmlBlocksAndPagebreaks {
+    pub(super) fn parse_with_doc_meta(mut self, xhtml: &str) -> super::XhtmlFullParseOutput {
         let mut xml_reader = XmlReader::from_str(xhtml);
         xml_reader.config_mut().check_end_names = false;
         let mut buf = Vec::new();
@@ -201,7 +217,17 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
             buf.clear();
         }
 
-        (self.blocks, self.footnotes, self.pagebreak_markers)
+        let doc_meta = super::XhtmlDocMeta {
+            writing_mode: self.doc_writing_mode,
+            direction: self.doc_direction,
+            has_font_face: false,
+        };
+        (
+            self.blocks,
+            self.footnotes,
+            self.pagebreak_markers,
+            doc_meta,
+        )
     }
 
     /// Lowercases an XHTML tag name without heap allocation on lowercase or <=32-byte tags.
@@ -226,14 +252,34 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
         }
     }
 
-    /// Resolves cascaded stylesheet declarations + inline `style` attribute into IR tokens.
+    /// Resolves cascaded stylesheet declarations + inline `style` attribute into IR tokens,
+    /// bypassing `ElementStyleCache` whenever `id_attr` matches an `#id` selector OR any bounded
+    /// combinator rule (` `, `>`) could target this element.
     fn element_style_tokens_from_attrs(
         &self,
         tag: &[u8],
         class_attr: Option<&str>,
+        id_attr: Option<&str>,
         inline_style: Option<&str>,
     ) -> Vec<String> {
         let tag_str = String::from_utf8_lossy(tag);
+        let bypass_cache = id_attr.is_some_and(|id| self.css.has_matching_id_selector(id))
+            || self
+                .css
+                .has_matching_combinator_target(&tag_str, class_attr, id_attr);
+        if bypass_cache {
+            let decls = self.css.decls_for_with_context(
+                &tag_str,
+                class_attr,
+                id_attr,
+                &self.ancestor_stack,
+            );
+            return if decls.is_empty() && inline_style.is_none() {
+                Vec::new()
+            } else {
+                sanitize_css_decls(&decls, inline_style)
+            };
+        }
         if let Some(inline) = inline_style {
             let decls = self
                 .style_cache
@@ -254,24 +300,57 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
 
     fn element_style_tokens(&self, tag: &[u8], e: &BytesStart<'_>) -> Vec<String> {
         let mut class_attr: Option<String> = None;
+        let mut id_attr: Option<String> = None;
         let mut inline_style: Option<String> = None;
+        let check_id = self.css.has_any_id_selectors() || self.css.has_any_combinators();
         for attr in e.attributes().flatten() {
             match attr.key.as_ref() {
                 "class" => class_attr = Some(crate::epub::unescape_attr_value(&attr)),
+                "id" if check_id => {
+                    let v = crate::epub::unescape_attr_value(&attr).trim().to_string();
+                    if !v.is_empty() {
+                        id_attr = Some(v);
+                    }
+                }
                 "style" => inline_style = Some(crate::epub::unescape_attr_value(&attr)),
                 _ => {}
             }
         }
-        self.element_style_tokens_from_attrs(tag, class_attr.as_deref(), inline_style.as_deref())
+        self.element_style_tokens_from_attrs(
+            tag,
+            class_attr.as_deref(),
+            id_attr.as_deref(),
+            inline_style.as_deref(),
+        )
     }
 
-    /// Resolves cascaded stylesheet declarations for `::first-letter` pseudo-elements.
+    /// Resolves cascaded stylesheet declarations for `::first-letter` pseudo-elements,
+    /// bypassing `ElementStyleCache` whenever `id_attr` matches an `#id` selector or a
+    /// combinator rule could target this element.
     fn element_first_letter_tokens_from_attrs(
         &self,
         tag: &[u8],
         class_attr: Option<&str>,
+        id_attr: Option<&str>,
     ) -> Vec<String> {
         let tag_str = String::from_utf8_lossy(tag);
+        let bypass_cache = id_attr.is_some_and(|id| self.css.has_matching_id_selector(id))
+            || self
+                .css
+                .has_matching_combinator_target(&tag_str, class_attr, id_attr);
+        if bypass_cache {
+            let decls = self.css.first_letter_decls_for_with_context(
+                &tag_str,
+                class_attr,
+                id_attr,
+                &self.ancestor_stack,
+            );
+            return if decls.is_empty() {
+                Vec::new()
+            } else {
+                sanitize_css_decls(&decls, None)
+            };
+        }
         self.style_cache
             .get_or_resolve_first_letter(&tag_str, class_attr, |t, c| {
                 let decls = self.css.first_letter_decls_for(t, c);
@@ -1400,6 +1479,49 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
             return;
         }
 
+        // Capture document-level RTL / writing-mode from <html> / <body> (first non-empty wins).
+        if matches!(local_bytes, b"html" | b"body") {
+            if self.doc_direction.is_none() {
+                for attr in e.attributes().flatten() {
+                    if attr.key.as_ref().eq_ignore_ascii_case("dir") {
+                        let d = crate::epub::unescape_attr_value(&attr)
+                            .trim()
+                            .to_ascii_lowercase();
+                        if matches!(d.as_str(), "rtl" | "ltr") {
+                            self.doc_direction = Some(d);
+                            break;
+                        }
+                    }
+                }
+            }
+            if self.doc_writing_mode.is_none() || self.doc_direction.is_none() {
+                let tokens = self.element_style_tokens(local_bytes, e);
+                for tok in &tokens {
+                    if self.doc_writing_mode.is_none() {
+                        match tok.as_str() {
+                            "writing_mode_vertical_rl" => {
+                                self.doc_writing_mode = Some("vertical-rl".to_string());
+                            }
+                            "writing_mode_vertical_lr" => {
+                                self.doc_writing_mode = Some("vertical-lr".to_string());
+                            }
+                            "writing_mode_horizontal_tb" => {
+                                self.doc_writing_mode = Some("horizontal-tb".to_string());
+                            }
+                            _ => {}
+                        }
+                    }
+                    if self.doc_direction.is_none() {
+                        match tok.as_str() {
+                            "dir_rtl" => self.doc_direction = Some("rtl".to_string()),
+                            "dir_ltr" => self.doc_direction = Some("ltr".to_string()),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+
         // Footnote & backlink tracking (explicit tag stacks)
         if !self.footnote_wrapper_stack.is_empty() {
             self.footnote_wrapper_stack.push(local_bytes.to_vec());
@@ -1459,22 +1581,53 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
             }
             b"ruby" | b"rb" | b"rt" | b"rtc" | b"rp" | b"b" | b"strong" | b"i" | b"em" | b"u"
             | b"del" | b"s" | b"strike" | b"sup" | b"sub" | b"code" | b"tt" | b"kbd" | b"samp"
-            | b"pre" | b"a" | b"span" | b"abbr" | b"acronym" => {
+            | b"a" | b"span" | b"abbr" | b"acronym" | b"bdi" | b"bdo" => {
                 self.handle_start_inline_tag(local_bytes, e, element_anchor_id, inside_cell);
             }
             _ if inside_cell => {
                 self.handle_start_inside_cell_non_inline(local_bytes, element_anchor_id);
             }
             b"div" | b"section" | b"article" | b"main" | b"aside" | b"figure" | b"figcaption"
-            | b"blockquote" | b"p" | b"center" | b"h1" | b"h2" | b"h3" | b"h4" | b"h5" | b"h6" => {
+            | b"details" | b"summary" | b"pre" | b"dl" | b"dt" | b"dd" | b"blockquote" | b"p"
+            | b"center" | b"h1" | b"h2" | b"h3" | b"h4" | b"h5" | b"h6" => {
                 self.handle_start_block_tag(local_bytes, e, element_anchor_id);
             }
-            b"dt" | b"dd" | b"ul" | b"ol" | b"li" => {
+            b"ul" | b"ol" | b"li" => {
                 self.handle_start_list_tag(local_bytes, element_anchor_id);
             }
             _ => {
                 self.push_pending_anchor(element_anchor_id);
             }
+        }
+        if self.css.has_any_combinators()
+            && !is_html_void_tag(local_bytes)
+            && self.ancestor_stack.len() < MAX_TAG_STACK_DEPTH
+        {
+            let mut id_attr = None;
+            let mut classes = Vec::new();
+            for attr in e.attributes().flatten() {
+                match attr.key.as_ref() {
+                    "id" => {
+                        let v = crate::epub::unescape_attr_value(&attr).trim().to_string();
+                        if !v.is_empty() {
+                            id_attr = Some(v);
+                        }
+                    }
+                    "class" => {
+                        let v = crate::epub::unescape_attr_value(&attr);
+                        classes = v
+                            .split_whitespace()
+                            .map(|c| c.to_ascii_lowercase())
+                            .collect();
+                    }
+                    _ => {}
+                }
+            }
+            self.ancestor_stack.push(AncestorElem {
+                tag: String::from_utf8_lossy(local_bytes).into_owned(),
+                id: id_attr,
+                classes,
+            });
         }
     }
 
@@ -1722,7 +1875,7 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                 self.ruby.on_start_tag(local_bytes);
             }
             b"b" | b"strong" | b"i" | b"em" | b"u" | b"del" | b"s" | b"strike" | b"sup"
-            | b"sub" | b"code" | b"tt" | b"kbd" | b"samp" | b"pre" => {
+            | b"sub" | b"code" | b"tt" | b"kbd" | b"samp" => {
                 let mut style_stack = std::mem::take(&mut self.style_stack);
                 let mut pending_anchors = std::mem::take(&mut self.pending_anchors);
                 {
@@ -1746,7 +1899,7 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                     strike: matches!(local_bytes, b"del" | b"s" | b"strike"),
                     sup: local_bytes == b"sup",
                     sub: local_bytes == b"sub",
-                    code: matches!(local_bytes, b"code" | b"tt" | b"kbd" | b"samp" | b"pre"),
+                    code: matches!(local_bytes, b"code" | b"tt" | b"kbd" | b"samp"),
                     css_tokens,
                     href: None,
                     anchor: None,
@@ -1822,33 +1975,69 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                     .and_then(|v| normalize_span_href(&v, self.link_ctx));
                 let mut css_tokens = self.element_style_tokens(local_bytes, e);
                 if href.is_some() && self.css.has_link_pseudo() {
-                    let unvisited = self.style_cache.get_or_resolve_link_unvisited(
-                        "a",
-                        class_attr.as_deref(),
-                        |t, c| {
-                            let decls = self.css.link_unvisited_decls_for(t, c);
-                            if decls.is_empty() {
-                                Vec::new()
-                            } else {
-                                sanitize_link_state_decls(&decls, "link_unvisited_")
-                            }
-                        },
-                    );
+                    let id_opt = anchor.as_deref();
+                    let bypass_link_cache = id_opt
+                        .is_some_and(|id| self.css.has_matching_id_selector(id))
+                        || self.css.has_matching_combinator_target(
+                            "a",
+                            class_attr.as_deref(),
+                            id_opt,
+                        );
+                    let unvisited = if bypass_link_cache {
+                        let decls = self.css.link_unvisited_decls_for_with_context(
+                            "a",
+                            class_attr.as_deref(),
+                            id_opt,
+                            &self.ancestor_stack,
+                        );
+                        if decls.is_empty() {
+                            Vec::new()
+                        } else {
+                            sanitize_link_state_decls(&decls, "link_unvisited_")
+                        }
+                    } else {
+                        self.style_cache.get_or_resolve_link_unvisited(
+                            "a",
+                            class_attr.as_deref(),
+                            |t, c| {
+                                let decls = self.css.link_unvisited_decls_for(t, c);
+                                if decls.is_empty() {
+                                    Vec::new()
+                                } else {
+                                    sanitize_link_state_decls(&decls, "link_unvisited_")
+                                }
+                            },
+                        )
+                    };
                     if !unvisited.is_empty() {
                         push_unique_tokens(&mut css_tokens, unvisited);
                     }
-                    let visited = self.style_cache.get_or_resolve_link_visited(
-                        "a",
-                        class_attr.as_deref(),
-                        |t, c| {
-                            let decls = self.css.link_visited_decls_for(t, c);
-                            if decls.is_empty() {
-                                Vec::new()
-                            } else {
-                                sanitize_link_state_decls(&decls, "link_visited_")
-                            }
-                        },
-                    );
+                    let visited = if bypass_link_cache {
+                        let decls = self.css.link_visited_decls_for_with_context(
+                            "a",
+                            class_attr.as_deref(),
+                            id_opt,
+                            &self.ancestor_stack,
+                        );
+                        if decls.is_empty() {
+                            Vec::new()
+                        } else {
+                            sanitize_link_state_decls(&decls, "link_visited_")
+                        }
+                    } else {
+                        self.style_cache.get_or_resolve_link_visited(
+                            "a",
+                            class_attr.as_deref(),
+                            |t, c| {
+                                let decls = self.css.link_visited_decls_for(t, c);
+                                if decls.is_empty() {
+                                    Vec::new()
+                                } else {
+                                    sanitize_link_state_decls(&decls, "link_visited_")
+                                }
+                            },
+                        )
+                    };
                     if !visited.is_empty() {
                         push_unique_tokens(&mut css_tokens, visited);
                     }
@@ -1869,7 +2058,7 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                     emitted_span: false,
                 });
             }
-            b"span" | b"abbr" | b"acronym" => {
+            b"span" | b"abbr" | b"acronym" | b"bdi" | b"bdo" => {
                 let mut style_stack = std::mem::take(&mut self.style_stack);
                 let mut pending_anchors = std::mem::take(&mut self.pending_anchors);
                 {
@@ -1956,6 +2145,12 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                 | b"aside"
                 | b"figure"
                 | b"figcaption"
+                | b"details"
+                | b"summary"
+                | b"pre"
+                | b"dl"
+                | b"dt"
+                | b"dd"
                 | b"blockquote"
                 | b"center"
                 | b"p"
@@ -1979,7 +2174,19 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                 );
                 if matches!(
                     local_bytes,
-                    b"p" | b"div" | b"li" | b"h1" | b"h2" | b"h3" | b"h4" | b"h5" | b"h6"
+                    b"p" | b"div"
+                        | b"pre"
+                        | b"dt"
+                        | b"dd"
+                        | b"summary"
+                        | b"figcaption"
+                        | b"li"
+                        | b"h1"
+                        | b"h2"
+                        | b"h3"
+                        | b"h4"
+                        | b"h5"
+                        | b"h6"
                 ) && cell_has_trailing_non_whitespace(
                     &top.current_cell_spans,
                     &top.current_cell_text,
@@ -2009,7 +2216,8 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
         element_anchor_id: Option<String>,
     ) {
         match local_bytes {
-            b"div" | b"section" | b"article" | b"main" | b"aside" | b"figure" | b"figcaption" => {
+            b"div" | b"section" | b"article" | b"main" | b"aside" | b"figure" | b"dl"
+            | b"details" => {
                 self.flush_open_paragraph();
                 self.flush_open_heading();
                 self.push_pending_anchor(element_anchor_id);
@@ -2031,6 +2239,122 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                         }
                     }
                 }
+            }
+            b"pre" => {
+                self.flush_open_paragraph();
+                self.flush_open_heading();
+                self.push_style_frame(StyleFrameKind::BlockBoundary {
+                    tag: local_bytes.to_vec(),
+                });
+                if self.block_anchor_marks.len() < MAX_TAG_STACK_DEPTH {
+                    self.block_anchor_marks
+                        .push((AnchorScope::Paragraph, self.pending_anchors.len()));
+                }
+                self.push_pending_anchor(element_anchor_id);
+                self.pre_stack.push(local_bytes.to_vec());
+                let mut pre_tokens = vec![
+                    "pre".to_string(),
+                    "code".to_string(),
+                    "indent_none".to_string(),
+                ];
+                merge_blockquote_and_center_tokens(
+                    &mut pre_tokens,
+                    self.blockquote_stack.as_slice(),
+                    self.center_stack.as_slice(),
+                );
+                push_unique_tokens(&mut pre_tokens, self.element_style_tokens(local_bytes, e));
+                if self.pending_page_break {
+                    push_unique_tokens(&mut pre_tokens, vec!["page_break_before".to_string()]);
+                    self.pending_page_break = false;
+                }
+                self.in_p = true;
+                self.p_has_dropcap = false;
+                self.p_dropcap_l2 = false;
+                self.p_style = Some(pre_tokens.join(" "));
+                self.current_span_text.clear();
+                self.current_spans.clear();
+            }
+            b"dt" => {
+                self.flush_open_paragraph();
+                self.flush_open_heading();
+                self.push_style_frame(StyleFrameKind::BlockBoundary {
+                    tag: local_bytes.to_vec(),
+                });
+                if self.block_anchor_marks.len() < MAX_TAG_STACK_DEPTH {
+                    self.block_anchor_marks
+                        .push((AnchorScope::Paragraph, self.pending_anchors.len()));
+                }
+                self.push_pending_anchor(element_anchor_id);
+                self.dt_stack.push(local_bytes.to_vec());
+                let mut dt_tokens = vec!["bold".to_string(), "indent_none".to_string()];
+                push_unique_tokens(&mut dt_tokens, self.element_style_tokens(local_bytes, e));
+                if self.pending_page_break {
+                    push_unique_tokens(&mut dt_tokens, vec!["page_break_before".to_string()]);
+                    self.pending_page_break = false;
+                }
+                self.in_p = true;
+                self.p_has_dropcap = false;
+                self.p_dropcap_l2 = false;
+                self.p_style = Some(dt_tokens.join(" "));
+                self.current_span_text.clear();
+                self.current_spans.clear();
+            }
+            b"dd" => {
+                self.flush_open_paragraph();
+                self.flush_open_heading();
+                self.push_style_frame(StyleFrameKind::BlockBoundary {
+                    tag: local_bytes.to_vec(),
+                });
+                if self.block_anchor_marks.len() < MAX_TAG_STACK_DEPTH {
+                    self.block_anchor_marks
+                        .push((AnchorScope::Paragraph, self.pending_anchors.len()));
+                }
+                self.push_pending_anchor(element_anchor_id);
+                self.dd_stack.push(local_bytes.to_vec());
+                let mut dd_tokens = vec![
+                    "dd".to_string(),
+                    "indented_block".to_string(),
+                    "indent_none".to_string(),
+                ];
+                push_unique_tokens(&mut dd_tokens, self.element_style_tokens(local_bytes, e));
+                if self.pending_page_break {
+                    push_unique_tokens(&mut dd_tokens, vec!["page_break_before".to_string()]);
+                    self.pending_page_break = false;
+                }
+                self.in_p = true;
+                self.p_has_dropcap = false;
+                self.p_dropcap_l2 = false;
+                self.p_style = Some(dd_tokens.join(" "));
+                self.current_span_text.clear();
+                self.current_spans.clear();
+            }
+            b"figcaption" => {
+                self.flush_open_paragraph();
+                self.flush_open_heading();
+                self.push_pending_anchor(element_anchor_id);
+                let mut fc_tokens = vec![
+                    "figcaption".to_string(),
+                    "italic".to_string(),
+                    "font_size_sm".to_string(),
+                    "indent_none".to_string(),
+                ];
+                push_unique_tokens(&mut fc_tokens, self.element_style_tokens(local_bytes, e));
+                self.figcaption_stack
+                    .push((local_bytes.to_vec(), fc_tokens));
+                self.push_style_frame(StyleFrameKind::BlockBoundary {
+                    tag: local_bytes.to_vec(),
+                });
+            }
+            b"summary" => {
+                self.flush_open_paragraph();
+                self.flush_open_heading();
+                self.push_pending_anchor(element_anchor_id);
+                let mut sum_tokens = vec!["bold".to_string(), "indent_none".to_string()];
+                push_unique_tokens(&mut sum_tokens, self.element_style_tokens(local_bytes, e));
+                self.summary_stack.push((local_bytes.to_vec(), sum_tokens));
+                self.push_style_frame(StyleFrameKind::BlockBoundary {
+                    tag: local_bytes.to_vec(),
+                });
             }
             b"blockquote" => {
                 self.flush_open_paragraph();
@@ -2080,6 +2404,12 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                     self.block_anchor_marks
                         .push((AnchorScope::Paragraph, self.pending_anchors.len()));
                 }
+                let p_id_for_css =
+                    if self.css.has_any_id_selectors() || self.css.has_any_combinators() {
+                        element_anchor_id.clone()
+                    } else {
+                        None
+                    };
                 self.push_pending_anchor(element_anchor_id);
 
                 self.in_p = true;
@@ -2091,8 +2421,14 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                     self.blockquote_stack.as_slice(),
                     self.center_stack.as_slice(),
                 );
+                self.apply_semantic_block_context_tokens(&mut p_tokens);
                 if self.blockquote_stack.is_empty()
                     && self.center_stack.is_empty()
+                    && self.figcaption_stack.is_empty()
+                    && self.summary_stack.is_empty()
+                    && self.dt_stack.is_empty()
+                    && self.dd_stack.is_empty()
+                    && self.pre_stack.is_empty()
                     && !self.in_li
                     && !self.first_paragraph_seen
                 {
@@ -2167,6 +2503,7 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                 let resolved = self.element_style_tokens_from_attrs(
                     local_bytes,
                     last_class_attr.as_deref(),
+                    p_id_for_css.as_deref(),
                     inline_style.as_deref(),
                 );
                 if resolved.iter().any(|t| t == "dropcap") {
@@ -2176,8 +2513,11 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                     self.p_dropcap_l2 = true;
                 }
                 let first_class = first_class_attr.as_deref().or(last_class_attr.as_deref());
-                let fl_tokens =
-                    self.element_first_letter_tokens_from_attrs(local_bytes, first_class);
+                let fl_tokens = self.element_first_letter_tokens_from_attrs(
+                    local_bytes,
+                    first_class,
+                    p_id_for_css.as_deref(),
+                );
                 if fl_tokens.iter().any(|t| t == "dropcap") {
                     self.p_has_dropcap = true;
                 }
@@ -2459,7 +2799,7 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
             }
             b"rt" | b"rtc" | b"rp" | b"rb" | b"ruby" | b"b" | b"strong" | b"i" | b"em" | b"u"
             | b"del" | b"s" | b"strike" | b"sup" | b"sub" | b"code" | b"tt" | b"kbd" | b"samp"
-            | b"pre" | b"span" | b"abbr" | b"acronym" | b"a" => {
+            | b"span" | b"abbr" | b"acronym" | b"bdi" | b"bdo" | b"a" => {
                 self.handle_end_inline_or_block(local_bytes, inside_cell);
             }
             _ if inside_cell => {
@@ -2472,6 +2812,12 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                         | b"aside"
                         | b"figure"
                         | b"figcaption"
+                        | b"details"
+                        | b"summary"
+                        | b"pre"
+                        | b"dl"
+                        | b"dt"
+                        | b"dd"
                         | b"blockquote"
                         | b"center"
                         | b"p"
@@ -2495,7 +2841,19 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                         );
                         let trailing_ws = matches!(
                             local_bytes,
-                            b"p" | b"div" | b"li" | b"h1" | b"h2" | b"h3" | b"h4" | b"h5" | b"h6"
+                            b"p" | b"div"
+                                | b"pre"
+                                | b"dt"
+                                | b"dd"
+                                | b"summary"
+                                | b"figcaption"
+                                | b"li"
+                                | b"h1"
+                                | b"h2"
+                                | b"h3"
+                                | b"h4"
+                                | b"h5"
+                                | b"h6"
                         ) && cell_has_trailing_non_whitespace(
                             &top.current_cell_spans,
                             &top.current_cell_text,
@@ -2514,14 +2872,22 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                 }
             }
             b"p" | b"blockquote" | b"center" | b"div" | b"section" | b"article" | b"main"
-            | b"aside" | b"figure" | b"figcaption" | b"h1" | b"h2" | b"h3" | b"h4" | b"h5"
-            | b"h6" => {
+            | b"aside" | b"figure" | b"figcaption" | b"details" | b"summary" | b"pre" | b"dl"
+            | b"dt" | b"dd" | b"h1" | b"h2" | b"h3" | b"h4" | b"h5" | b"h6" => {
                 self.handle_end_inline_or_block(local_bytes, inside_cell);
             }
             b"li" | b"ul" | b"ol" => {
                 self.handle_end_table_or_list(local_bytes);
             }
             _ => {}
+        }
+        if !self.ancestor_stack.is_empty()
+            && let Some(pos) = self
+                .ancestor_stack
+                .iter()
+                .rposition(|a| a.tag.as_bytes() == local_bytes)
+        {
+            self.ancestor_stack.truncate(pos);
         }
     }
 
@@ -2644,8 +3010,8 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                 self.flush_open_ruby(inside_cell);
             }
             b"b" | b"strong" | b"i" | b"em" | b"u" | b"del" | b"s" | b"strike" | b"sup"
-            | b"sub" | b"code" | b"tt" | b"kbd" | b"samp" | b"pre" | b"span" | b"abbr"
-            | b"acronym" | b"a" => {
+            | b"sub" | b"code" | b"tt" | b"kbd" | b"samp" | b"span" | b"abbr" | b"acronym"
+            | b"bdi" | b"bdo" | b"a" => {
                 if self.style_overflow_depth > 0 {
                     self.style_overflow_depth -= 1;
                 } else {
@@ -2696,9 +3062,36 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
                     }
                 }
             }
-            b"p" | b"div" | b"section" | b"article" | b"main" | b"aside" | b"figure"
-            | b"figcaption" => {
+            b"p" | b"div" | b"section" | b"article" | b"main" | b"aside" | b"figure" | b"dl"
+            | b"details" => {
                 self.flush_open_paragraph();
+                self.pop_block_boundary(local_bytes);
+            }
+            b"pre" => {
+                self.flush_open_paragraph();
+                self.pre_stack.pop_matching(|t| t.as_slice() == local_bytes);
+                self.pop_block_boundary(local_bytes);
+            }
+            b"dt" => {
+                self.flush_open_paragraph();
+                self.dt_stack.pop_matching(|t| t.as_slice() == local_bytes);
+                self.pop_block_boundary(local_bytes);
+            }
+            b"dd" => {
+                self.flush_open_paragraph();
+                self.dd_stack.pop_matching(|t| t.as_slice() == local_bytes);
+                self.pop_block_boundary(local_bytes);
+            }
+            b"figcaption" => {
+                self.flush_open_paragraph();
+                self.figcaption_stack
+                    .pop_matching(|(t, _)| t.as_slice() == local_bytes);
+                self.pop_block_boundary(local_bytes);
+            }
+            b"summary" => {
+                self.flush_open_paragraph();
+                self.summary_stack
+                    .pop_matching(|(t, _)| t.as_slice() == local_bytes);
                 self.pop_block_boundary(local_bytes);
             }
             b"blockquote" => {
@@ -2822,6 +3215,38 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
         }
     }
 
+    fn apply_semantic_block_context_tokens(&self, tokens: &mut Vec<String>) {
+        if !self.pre_stack.is_empty() {
+            push_unique_tokens(
+                tokens,
+                vec![
+                    "pre".to_string(),
+                    "code".to_string(),
+                    "indent_none".to_string(),
+                ],
+            );
+        }
+        if !self.dt_stack.is_empty() {
+            push_unique_tokens(tokens, vec!["bold".to_string(), "indent_none".to_string()]);
+        }
+        if !self.dd_stack.is_empty() {
+            push_unique_tokens(
+                tokens,
+                vec![
+                    "dd".to_string(),
+                    "indented_block".to_string(),
+                    "indent_none".to_string(),
+                ],
+            );
+        }
+        for (_, fc_tokens) in self.figcaption_stack.as_slice() {
+            push_unique_tokens(tokens, fc_tokens.clone());
+        }
+        for (_, sum_tokens) in self.summary_stack.as_slice() {
+            push_unique_tokens(tokens, sum_tokens.clone());
+        }
+    }
+
     fn open_implicit_paragraph(&mut self) {
         self.in_p = true;
         self.p_has_dropcap = false;
@@ -2832,6 +3257,7 @@ impl<'a, 'w> XhtmlParser<'a, 'w> {
             self.blockquote_stack.as_slice(),
             self.center_stack.as_slice(),
         );
+        self.apply_semantic_block_context_tokens(&mut imp_tokens);
         if self.pending_page_break {
             push_unique_tokens(&mut imp_tokens, vec!["page_break_before".to_string()]);
             self.pending_page_break = false;

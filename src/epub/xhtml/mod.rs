@@ -247,13 +247,24 @@ pub(crate) fn parse_xhtml_with_css_context_and_cache(
     )
 }
 
-pub(crate) type XhtmlBlocksAndPagebreaks =
-    (Vec<Block>, HashMap<String, String>, Vec<(String, String)>);
+#[derive(Debug, Clone, Default)]
+pub(crate) struct XhtmlDocMeta {
+    pub(crate) writing_mode: Option<String>,
+    pub(crate) direction: Option<String>,
+    pub(crate) has_font_face: bool,
+}
 
-/// Parses XHTML returning blocks, footnotes, and detected `epub:type="pagebreak"` /
-/// `role="doc-pagebreak"` markers as `(label, anchor_id)` pairs.
+pub(crate) type XhtmlFullParseOutput = (
+    Vec<Block>,
+    HashMap<String, String>,
+    Vec<(String, String)>,
+    XhtmlDocMeta,
+);
+
+/// Parses XHTML returning blocks, footnotes, detected `epub:type="pagebreak"` /
+/// `role="doc-pagebreak"` markers, and document-level writing mode / direction / `@font-face`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn parse_xhtml_with_css_context_cache_warnings_and_pagebreaks(
+pub(crate) fn parse_xhtml_with_css_context_cache_warnings_and_doc_meta(
     xhtml: &str,
     href_to_id: &HashMap<String, String>,
     href_lc_to_id: Option<&HashMap<String, String>>,
@@ -261,8 +272,8 @@ pub(crate) fn parse_xhtml_with_css_context_cache_warnings_and_pagebreaks(
     link_ctx: Option<&XhtmlLinkContext<'_>>,
     shared_cache: Option<&crate::css::ElementStyleCache>,
     warnings: Option<&mut Vec<String>>,
-) -> XhtmlBlocksAndPagebreaks {
-    parse_xhtml_core_with_pagebreaks(
+) -> XhtmlFullParseOutput {
+    parse_xhtml_core_full(
         xhtml,
         href_to_id,
         href_lc_to_id,
@@ -282,7 +293,7 @@ fn parse_xhtml_core(
     shared_cache: Option<&crate::css::ElementStyleCache>,
     warnings: Option<&mut Vec<String>>,
 ) -> (Vec<Block>, HashMap<String, String>) {
-    let (blocks, footnotes, _) = parse_xhtml_core_with_pagebreaks(
+    let (blocks, footnotes, _, _) = parse_xhtml_core_full(
         xhtml,
         href_to_id,
         href_lc_to_id,
@@ -295,7 +306,7 @@ fn parse_xhtml_core(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn parse_xhtml_core_with_pagebreaks(
+fn parse_xhtml_core_full(
     xhtml: &str,
     href_to_id: &HashMap<String, String>,
     href_lc_to_id: Option<&HashMap<String, String>>,
@@ -303,7 +314,7 @@ fn parse_xhtml_core_with_pagebreaks(
     link_ctx: Option<&XhtmlLinkContext<'_>>,
     shared_cache: Option<&crate::css::ElementStyleCache>,
     warnings: Option<&mut Vec<String>>,
-) -> XhtmlBlocksAndPagebreaks {
+) -> XhtmlFullParseOutput {
     let inline_css = crate::css::extract_inline_style_blocks(xhtml);
     let inline_sheet = if inline_css.trim().is_empty() {
         None
@@ -313,6 +324,7 @@ fn parse_xhtml_core_with_pagebreaks(
         Some(s)
     };
     let css = crate::css::CssCascade::new(book_css, inline_sheet.as_ref());
+    let has_font_face = css.has_font_face();
     let local_cache;
     let style_cache: &crate::css::ElementStyleCache = if inline_sheet.is_none() {
         if let Some(shared) = shared_cache {
@@ -326,7 +338,7 @@ fn parse_xhtml_core_with_pagebreaks(
         &local_cache
     };
 
-    parser::XhtmlParser::new(
+    let (blocks, footnotes, pagebreaks, mut doc_meta) = parser::XhtmlParser::new(
         href_to_id,
         href_lc_to_id,
         &css,
@@ -334,5 +346,7 @@ fn parse_xhtml_core_with_pagebreaks(
         link_ctx,
         warnings,
     )
-    .parse_with_pagebreaks(xhtml)
+    .parse_with_doc_meta(xhtml);
+    doc_meta.has_font_face = has_font_face;
+    (blocks, footnotes, pagebreaks, doc_meta)
 }

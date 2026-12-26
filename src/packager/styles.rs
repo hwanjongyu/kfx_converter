@@ -27,6 +27,7 @@ pub struct StyleSymMap {
     pub dropcap: u32,
     pub dropcap_2: u32,
     pub uppercase: u32,
+    pub lowercase: u32,
     pub ruby: u32,
     pub img: u32,
     pub cover_img: u32,
@@ -60,6 +61,7 @@ pub fn inherited_text_tokens(block_style: Option<&str>, include_size: bool) -> S
     };
     let mut italic_override: Option<bool> = None;
     let mut bold_override: Option<bool> = None;
+    let mut last_color: Option<&str> = None;
     let mut has_any = false;
     for t in st.split_whitespace() {
         match t {
@@ -73,8 +75,15 @@ pub fn inherited_text_tokens(block_style: Option<&str>, include_size: bool) -> S
                 has_any = true;
             }
             "font_weight_normal" => bold_override = Some(false),
-            "small_caps" | "uppercase" | "underline" => has_any = true,
+            "small_caps" | "uppercase" | "lowercase" | "underline" => has_any = true,
             _ if include_size && t.starts_with("font_size_") => has_any = true,
+            _ if t.strip_prefix("color__").is_some_and(|hex| {
+                hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            }) =>
+            {
+                last_color = Some(t);
+                has_any = true;
+            }
             _ => {}
         }
     }
@@ -84,6 +93,7 @@ pub fn inherited_text_tokens(block_style: Option<&str>, include_size: bool) -> S
     let mut out = String::new();
     let mut emitted_italic = false;
     let mut emitted_bold = false;
+    let mut emitted_color = false;
     for t in st.split_whitespace() {
         let tok = match t {
             "italic" | "font_style_normal" if italic_override == Some(true) && !emitted_italic => {
@@ -94,8 +104,12 @@ pub fn inherited_text_tokens(block_style: Option<&str>, include_size: bool) -> S
                 emitted_bold = true;
                 "bold"
             }
-            "small_caps" | "uppercase" | "underline" => t,
+            "small_caps" | "uppercase" | "lowercase" | "underline" => t,
             _ if include_size && t.starts_with("font_size_") => t,
+            _ if last_color == Some(t) && !emitted_color => {
+                emitted_color = true;
+                t
+            }
             _ => continue,
         };
         if !out.is_empty() {
@@ -180,6 +194,7 @@ impl<'a> KfxPackager<'a> {
         let bq_justify_sym = symbols.intern("style_blockquote_justify");
         let bq_normal_sym = symbols.intern("style_blockquote_normal");
         let bq_normal_justify_sym = symbols.intern("style_blockquote_normal_justify");
+        let lowercase_sym = symbols.intern("style_lowercase");
 
         let sym_font_variant = KfxSymbol::FontVariant as u32;
         let sym_small_caps = KfxSymbol::SmallCaps as u32;
@@ -187,6 +202,7 @@ impl<'a> KfxPackager<'a> {
         let sym_dropcap_chars = KfxSymbol::DropcapChars as u32;
         let sym_text_transform = KfxSymbol::TextTransform as u32;
         let sym_uppercase = KfxSymbol::Uppercase as u32;
+        let sym_lowercase = KfxSymbol::Lowercase as u32;
         let sym_ruby_text_align = KfxSymbol::RubyTextAlign as u32;
         let sym_ruby_base_align = KfxSymbol::RubyBaseAlign as u32;
         let sym_ruby_base_edge_align = KfxSymbol::RubyBaseEdgeAlign as u32;
@@ -577,6 +593,12 @@ impl<'a> KfxPackager<'a> {
             (sym_text_alignment, IonValue::Symbol(sym_justify)),
         ]);
 
+        // 43. inline lowercase style
+        let lowercase_val = IonValue::Struct(vec![
+            (sym_style_name, IonValue::Symbol(lowercase_sym)),
+            (sym_text_transform, IonValue::Symbol(sym_lowercase)),
+        ]);
+
         let style_list = [
             (h1_sym, h1_val),
             (h2_sym, h2_val),
@@ -621,6 +643,7 @@ impl<'a> KfxPackager<'a> {
             (bq_justify_sym, bq_justify_val),
             (bq_normal_sym, bq_normal_val),
             (bq_normal_justify_sym, bq_normal_justify_val),
+            (lowercase_sym, lowercase_val),
         ];
 
         let map = StyleSymMap {
@@ -644,6 +667,7 @@ impl<'a> KfxPackager<'a> {
             dropcap: dropcap_sym,
             dropcap_2: dropcap_2_sym,
             uppercase: uppercase_sym,
+            lowercase: lowercase_sym,
             ruby: ruby_sym,
             img: img_sym,
             cover_img: cover_img_sym,

@@ -1425,3 +1425,179 @@ fn test_document_data_emits_page_progression_and_binding_direction() {
         }));
     }
 }
+
+#[test]
+fn test_m2_lowercase_text_color_break_inside_and_writing_mode_direction() {
+    for (wm_in, dir_in, ppd_in, expected_wm, expected_dir) in [
+        (
+            Some("vertical-rl"),
+            None,
+            Some("rtl"),
+            KfxSymbol::VerticalRl as u32,
+            KfxSymbol::Ltr as u32,
+        ),
+        (
+            Some("vertical-lr"),
+            Some("ltr"),
+            None,
+            KfxSymbol::VerticalLr as u32,
+            KfxSymbol::Ltr as u32,
+        ),
+        (
+            Some("horizontal-tb"),
+            None,
+            Some("rtl"),
+            KfxSymbol::HorizontalTb as u32,
+            KfxSymbol::Rtl as u32,
+        ),
+        (
+            None,
+            Some("rtl"),
+            None,
+            KfxSymbol::HorizontalTb as u32,
+            KfxSymbol::Rtl as u32,
+        ),
+    ] {
+        let mut book = BookIR::default();
+        book.metadata.writing_mode = wm_in.map(str::to_string);
+        book.metadata.direction = dir_in.map(str::to_string);
+        book.metadata.page_progression_direction = ppd_in.map(str::to_string);
+        book.sections.push(Section {
+            id: "s1".to_string(),
+            title: "S1".to_string(),
+            blocks: vec![
+                Block::Paragraph {
+                    id: "p1".to_string(),
+                    spans: vec![
+                        TextSpan {
+                            text: "LOUD".to_string(),
+                            style: Some("lowercase color__0044aa".to_string()),
+                            anchor_id: None,
+                            href: None,
+                            ruby: None,
+                        },
+                        TextSpan {
+                            text: " DARK".to_string(),
+                            style: Some("color__050505".to_string()),
+                            anchor_id: None,
+                            href: None,
+                            ruby: None,
+                        },
+                    ],
+                    style: Some("break_inside_avoid".to_string()),
+                },
+                Block::Paragraph {
+                    id: "p2".to_string(),
+                    spans: vec![TextSpan {
+                        text: "Again".to_string(),
+                        style: Some("color__0044aa".to_string()),
+                        anchor_id: None,
+                        href: None,
+                        ruby: None,
+                    }],
+                    style: Some("break_inside_avoid".to_string()),
+                },
+            ],
+            linear: true,
+        });
+
+        let mut packager = KfxPackager::new(&book, "EBOK");
+        let mut buf = Cursor::new(Vec::new());
+        packager.package(&mut buf).unwrap();
+        let syms = decode_local_symbols_from_kfx_bytes(&buf.into_inner());
+        crate::validator::KfxPreflightValidator::new(&packager.entities, Some(&syms))
+            .validate_container()
+            .unwrap();
+
+        // Check document_data WritingMode ($560) & Direction ($192)
+        let doc_ent = packager
+            .entities
+            .iter()
+            .find(|e| e.chunk_type == SYM_DOCUMENT_DATA)
+            .expect("document_data");
+        let IonValue::Struct(df) = &crate::ion::IonReader::new(&doc_ent.data)
+            .decode_all()
+            .unwrap()[0]
+        else {
+            panic!("doc_data struct");
+        };
+        assert!(df.iter().any(|(k, v)| {
+            *k == KfxSymbol::WritingMode as u32 && *v == IonValue::Symbol(expected_wm)
+        }));
+        assert!(df.iter().any(|(k, v)| {
+            *k == KfxSymbol::Direction as u32 && *v == IonValue::Symbol(expected_dir)
+        }));
+
+        // Check style_lowercase ($41 = $373)
+        let lower_id = syms.get_id("style_lowercase").expect("style_lowercase");
+        let lower_ent = packager
+            .entities
+            .iter()
+            .find(|e| e.chunk_type == SYM_STYLE && e.entity_id == lower_id)
+            .expect("style_lowercase entity");
+        let IonValue::Struct(lf) = &crate::ion::IonReader::new(&lower_ent.data)
+            .decode_all()
+            .unwrap()[0]
+        else {
+            panic!("lowercase struct");
+        };
+        assert!(lf.iter().any(|(k, v)| {
+            *k == KfxSymbol::TextTransform as u32
+                && *v == IonValue::Symbol(KfxSymbol::Lowercase as u32)
+        }));
+
+        // Check deduplicated dynamic text_color ($19) — only #0044AA, never #050505
+        let sym_name = |sid: u32| -> Option<&str> {
+            sid.checked_sub(FIRST_LOCAL_SYMBOL_ID)
+                .and_then(|i| syms.names.get(i as usize).map(String::as_str))
+        };
+        let color_styles: Vec<_> = packager
+            .entities
+            .iter()
+            .filter(|e| {
+                e.chunk_type == SYM_STYLE
+                    && sym_name(e.entity_id).is_some_and(|n| n.starts_with("style_color"))
+            })
+            .collect();
+        assert_eq!(color_styles.len(), 1, "text_color styles must deduplicate");
+        let IonValue::Struct(cf) = &crate::ion::IonReader::new(&color_styles[0].data)
+            .decode_all()
+            .unwrap()[0]
+        else {
+            panic!("color struct");
+        };
+        assert!(
+            cf.iter().any(|(k, v)| {
+                *k == KfxSymbol::TextColor as u32 && *v == IonValue::Int(0x0044AA)
+            })
+        );
+
+        // Check deduplicated break_inside: avoid ($135 = $353) preserving base style fields
+        let keep_styles: Vec<_> = packager
+            .entities
+            .iter()
+            .filter(|e| {
+                e.chunk_type == SYM_STYLE
+                    && sym_name(e.entity_id).is_some_and(|n| n.starts_with("style_keep_together"))
+            })
+            .collect();
+        assert_eq!(
+            keep_styles.len(),
+            1,
+            "keep_together styles must deduplicate"
+        );
+        let IonValue::Struct(kf) = &crate::ion::IonReader::new(&keep_styles[0].data)
+            .decode_all()
+            .unwrap()[0]
+        else {
+            panic!("keep_together struct");
+        };
+        assert!(kf.iter().any(|(k, v)| {
+            *k == KfxSymbol::BreakInside as u32 && *v == IonValue::Symbol(KfxSymbol::Avoid as u32)
+        }));
+        assert!(
+            kf.iter().any(|(k, _)| *k == KfxSymbol::LineHeight as u32),
+            "keep_together style must preserve base line_height: {kf:?}"
+        );
+    }
+}

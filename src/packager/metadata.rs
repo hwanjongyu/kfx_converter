@@ -624,6 +624,7 @@ impl<'a> KfxPackager<'a> {
         let sym_doc_data = SYM_DOCUMENT_DATA; // 538
         let sym_direction = KfxSymbol::Direction as u32;
         let sym_ltr = KfxSymbol::Ltr as u32;
+        let sym_rtl = KfxSymbol::Rtl as u32;
         let sym_column_count = KfxSymbol::ColumnCount as u32;
         let sym_auto = KfxSymbol::Auto as u32;
         let sym_font_size = KfxSymbol::FontSize as u32;
@@ -632,6 +633,8 @@ impl<'a> KfxPackager<'a> {
         let sym_em = KfxSymbol::Em as u32;
         let sym_writing_mode = KfxSymbol::WritingMode as u32;
         let sym_horiz_tb = KfxSymbol::HorizontalTb as u32;
+        let sym_vert_rl = KfxSymbol::VerticalRl as u32;
+        let sym_vert_lr = KfxSymbol::VerticalLr as u32;
         let sym_selection = KfxSymbol::Selection as u32;
         let sym_enabled = KfxSymbol::Enabled as u32;
         let sym_max_id = KfxSymbol::MaxId as u32;
@@ -643,6 +646,41 @@ impl<'a> KfxPackager<'a> {
         let sym_reading_order_name = KfxSymbol::ReadingOrderName as u32;
         let sym_default = KfxSymbol::Default as u32;
         let sym_sections = KfxSymbol::Sections as u32;
+
+        let resolved_writing_mode = match self
+            .book
+            .metadata
+            .writing_mode
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("vertical-rl") => sym_vert_rl,
+            Some("vertical-lr") => sym_vert_lr,
+            _ => sym_horiz_tb,
+        };
+        let resolved_direction = match self
+            .book
+            .metadata
+            .direction
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("rtl") => sym_rtl,
+            Some("ltr") => sym_ltr,
+            _ if resolved_writing_mode == sym_horiz_tb
+                && self
+                    .book
+                    .metadata
+                    .page_progression_direction
+                    .as_deref()
+                    .is_some_and(|p| p.trim().eq_ignore_ascii_case("rtl")) =>
+            {
+                sym_rtl
+            }
+            _ => sym_ltr,
+        };
 
         let section_sym_vals: Vec<IonValue> = section_data
             .iter()
@@ -659,7 +697,7 @@ impl<'a> KfxPackager<'a> {
         let max_id = max_sym.max(max_eid) as i64;
 
         let mut doc_fields = vec![
-            (sym_direction, IonValue::Symbol(sym_ltr)),
+            (sym_direction, IonValue::Symbol(resolved_direction)),
             (sym_column_count, IonValue::Symbol(sym_auto)),
             (
                 sym_font_size,
@@ -668,7 +706,7 @@ impl<'a> KfxPackager<'a> {
                     (sym_unit, IonValue::Symbol(sym_em)),
                 ]),
             ),
-            (sym_writing_mode, IonValue::Symbol(sym_horiz_tb)),
+            (sym_writing_mode, IonValue::Symbol(resolved_writing_mode)),
             (sym_selection, IonValue::Symbol(sym_enabled)),
             (sym_max_id, IonValue::Int(max_id)),
             (

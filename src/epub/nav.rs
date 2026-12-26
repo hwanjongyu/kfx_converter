@@ -633,7 +633,7 @@ pub(crate) fn parse_nav_xhtml_with_context(
 }
 
 /// Parses EPUB 3 Navigation Document (`nav.xhtml`) returning TOC, page-list, and landmarks
-/// while honoring the HTML `hidden` attribute on `<nav>`, `<ol>`, `<ul>`, and `<li>`.
+/// while honoring the HTML `hidden` attribute on `<nav>`, `<ol>`, `<ul>`, `<li>`, and `<a>`.
 pub(crate) fn parse_nav_xhtml_full_with_context(
     nav_xml: &str,
     nav_dir: &str,
@@ -672,7 +672,7 @@ pub(crate) fn parse_nav_xhtml_full_with_context(
                 let local = e.local_name();
                 let local_name = local.as_ref();
                 let raw_is_hidden =
-                    matches!(local_name, "nav" | "ol" | "ul" | "li") && element_is_hidden(e);
+                    matches!(local_name, "nav" | "ol" | "ul" | "li" | "a") && element_is_hidden(e);
                 let mut is_hidden_elem = raw_is_hidden;
                 if local_name == "nav" {
                     let mut detected_ctx = None;
@@ -742,7 +742,7 @@ pub(crate) fn parse_nav_xhtml_full_with_context(
                     }
                     nav_stack.push(ctx);
                 } else {
-                    if matches!(local_name, "ol" | "ul" | "li") {
+                    if matches!(local_name, "ol" | "ul" | "li" | "a") {
                         hidden_stack.push((local_name.to_string(), is_hidden_elem));
                         if is_hidden_elem {
                             hidden_depth += 1;
@@ -825,7 +825,7 @@ pub(crate) fn parse_nav_xhtml_full_with_context(
                 let local = e.local_name();
                 let local_name = local.as_ref();
                 let was_hidden_before_pop = hidden_depth > 0;
-                if matches!(local_name, "nav" | "ol" | "ul" | "li")
+                if matches!(local_name, "nav" | "ol" | "ul" | "li" | "a")
                     && let Some(pos) = hidden_stack.iter().rposition(|(tag, _)| tag == local_name)
                 {
                     let drained = hidden_stack.split_off(pos);

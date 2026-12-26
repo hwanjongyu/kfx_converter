@@ -52,6 +52,8 @@ fn is_unsupported_raster_mime(mime_type: &str) -> bool {
     )
 }
 
+const MAX_FALLBACK_HOPS: usize = 16;
+
 fn resolve_spine_fallback<'a>(
     start_id: &'a str,
     manifest: &'a HashMap<String, opf::ManifestItem>,
@@ -59,6 +61,7 @@ fn resolve_spine_fallback<'a>(
 ) -> Option<&'a opf::ManifestItem> {
     let mut visited: HashSet<&'a str> = HashSet::new();
     let mut current_id = start_id;
+    let mut hops = 0usize;
 
     loop {
         if !visited.insert(current_id) {
@@ -70,6 +73,16 @@ fn resolve_spine_fallback<'a>(
             }
             return None;
         }
+        if hops >= MAX_FALLBACK_HOPS {
+            if let Some(w) = warnings.as_deref_mut() {
+                w.push(format!(
+                    "FALLBACK_LIMIT: manifest fallback chain starting at '{}' exceeded {} hops",
+                    start_id, MAX_FALLBACK_HOPS
+                ));
+            }
+            return None;
+        }
+        hops += 1;
         let item = manifest.get(current_id)?;
         if is_xhtml_manifest_item(item) || is_supported_spine_raster_mime(&item.media_type) {
             return Some(item);
@@ -405,7 +418,7 @@ impl EpubReader {
         };
 
         let opf::OpfPackage {
-            metadata,
+            mut metadata,
             manifest,
             spine,
             guide,
@@ -581,6 +594,16 @@ impl EpubReader {
             }
         }
         let fallback_cache = crate::css::ElementStyleCache::new();
+        let mut warned_font_face = false;
+        if fallback_book_css.has_font_face() {
+            warned_font_face = true;
+            if let Some(w) = warnings.as_deref_mut() {
+                w.push(
+                    "EMBEDDED_FONT_SKIPPED: @font-face rule detected; using Kindle system fonts (Option A)"
+                        .to_string(),
+                );
+            }
+        }
         let mut linked_css_cache: HashMap<
             Vec<String>,
             (CssStylesheet, crate::css::ElementStyleCache),
@@ -810,38 +833,58 @@ impl EpubReader {
                         resolved_css_paths.push(canon_path);
                     }
                 }
-                let (blocks, sec_footnotes, sec_pagebreaks) = if !resolved_css_paths.is_empty() {
-                    let (chapter_sheet, chapter_cache) = linked_css_cache
-                        .entry(resolved_css_paths.clone())
-                        .or_insert_with(|| {
-                            let mut sheet = CssStylesheet::new();
-                            for css_path in &resolved_css_paths {
-                                if let Some(raw_css) = css_raw_by_path.get(css_path) {
-                                    sheet.add_css(raw_css);
+                let (blocks, sec_footnotes, sec_pagebreaks, doc_meta) =
+                    if !resolved_css_paths.is_empty() {
+                        let (chapter_sheet, chapter_cache) = linked_css_cache
+                            .entry(resolved_css_paths.clone())
+                            .or_insert_with(|| {
+                                let mut sheet = CssStylesheet::new();
+                                for css_path in &resolved_css_paths {
+                                    if let Some(raw_css) = css_raw_by_path.get(css_path) {
+                                        sheet.add_css(raw_css);
+                                    }
                                 }
-                            }
-                            (sheet, crate::css::ElementStyleCache::new())
-                        });
-                    xhtml::parse_xhtml_with_css_context_cache_warnings_and_pagebreaks(
-                        &xhtml,
-                        &href_to_id,
-                        Some(&href_lc_to_id),
-                        chapter_sheet,
-                        Some(&link_ctx),
-                        Some(chapter_cache),
-                        warnings.as_deref_mut(),
-                    )
-                } else {
-                    xhtml::parse_xhtml_with_css_context_cache_warnings_and_pagebreaks(
-                        &xhtml,
-                        &href_to_id,
-                        Some(&href_lc_to_id),
-                        &fallback_book_css,
-                        Some(&link_ctx),
-                        Some(&fallback_cache),
-                        warnings.as_deref_mut(),
-                    )
-                };
+                                (sheet, crate::css::ElementStyleCache::new())
+                            });
+                        xhtml::parse_xhtml_with_css_context_cache_warnings_and_doc_meta(
+                            &xhtml,
+                            &href_to_id,
+                            Some(&href_lc_to_id),
+                            chapter_sheet,
+                            Some(&link_ctx),
+                            Some(chapter_cache),
+                            warnings.as_deref_mut(),
+                        )
+                    } else {
+                        xhtml::parse_xhtml_with_css_context_cache_warnings_and_doc_meta(
+                            &xhtml,
+                            &href_to_id,
+                            Some(&href_lc_to_id),
+                            &fallback_book_css,
+                            Some(&link_ctx),
+                            Some(&fallback_cache),
+                            warnings.as_deref_mut(),
+                        )
+                    };
+                if metadata.writing_mode.is_none()
+                    && let Some(wm) = doc_meta.writing_mode
+                {
+                    metadata.writing_mode = Some(wm);
+                }
+                if metadata.direction.is_none()
+                    && let Some(dir) = doc_meta.direction
+                {
+                    metadata.direction = Some(dir);
+                }
+                if !warned_font_face && doc_meta.has_font_face {
+                    warned_font_face = true;
+                    if let Some(w) = warnings.as_deref_mut() {
+                        w.push(
+                            "EMBEDDED_FONT_SKIPPED: @font-face rule detected; using Kindle system fonts (Option A)"
+                                .to_string(),
+                        );
+                    }
+                }
                 for (label, anchor_id) in sec_pagebreaks {
                     inline_pagebreaks.push(PageEntry {
                         page_number: label,

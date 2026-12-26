@@ -95,6 +95,8 @@ pub struct BookMetadata {
     pub modified: Option<String>,
     pub page_progression_direction: Option<String>,
     pub rendition_layout: Option<String>,
+    pub writing_mode: Option<String>,
+    pub direction: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -133,6 +135,7 @@ pub struct TextFormatFlags {
     pub subscript: bool,
     pub small_caps: bool,
     pub uppercase: bool,
+    pub lowercase: bool,
     pub noteref: bool,
 }
 
@@ -218,6 +221,7 @@ impl SpanStyles {
                 "sub" | "subscript" => styles.format.subscript = true,
                 "small_caps" => styles.format.small_caps = true,
                 "uppercase" => styles.format.uppercase = true,
+                "lowercase" => styles.format.lowercase = true,
                 "noteref" => styles.format.noteref = true,
                 "font_size_xs" => styles.font_size = FontSizeBucket::ExtraSmall,
                 "font_size_sm" => styles.font_size = FontSizeBucket::Small,
@@ -280,6 +284,9 @@ impl SpanStyles {
         }
         if self.format.uppercase {
             tokens.push("uppercase");
+        }
+        if self.format.lowercase {
+            tokens.push("lowercase");
         }
         if self.format.noteref {
             tokens.push("noteref");

@@ -180,7 +180,8 @@ impl<'a> KfxPackager<'a> {
         self.build_book_metadata();
 
         // 4. Build section content ($145), storylines ($259), section templates ($260), and auxiliary_data ($597)
-        let (section_data, used_styles) = self.build_storylines_and_sections(&mut symbols, &styles);
+        let (section_data, used_styles) =
+            self.build_storylines_and_sections_with_defs(&mut symbols, &styles, &style_list);
 
         // 5. Emit only referenced style entities ($157) to prevent unreferenced fragment errors
         self.emit_used_styles(style_list, &used_styles);

@@ -2415,3 +2415,119 @@ mod prop_tests {
         }
     }
 }
+
+#[test]
+fn test_m2_pre_block_html5_semantics_and_bidi_doc_meta() {
+    let xhtml = r#"<html dir="rtl" style="writing-mode: vertical-rl;">
+<body>
+  <p>Before</p>
+  <pre>line 1
+  line 2</pre>
+  <dl><dt>Term</dt><dd>Definition</dd></dl>
+  <figure><figcaption>Caption</figcaption></figure>
+  <details><summary>Summary</summary><p>Detail body</p></details>
+  <p><bdi>ID</bdi> and <bdo dir="ltr">LTR</bdo></p>
+</body>
+</html>"#;
+
+    let href_to_id = HashMap::new();
+    let css = crate::css::CssStylesheet::new();
+    let (blocks, _fns, _pbs, doc_meta) =
+        super::parse_xhtml_with_css_context_cache_warnings_and_doc_meta(
+            xhtml,
+            &href_to_id,
+            None,
+            &css,
+            None,
+            None,
+            None,
+        );
+
+    assert_eq!(doc_meta.direction.as_deref(), Some("rtl"));
+    assert_eq!(doc_meta.writing_mode.as_deref(), Some("vertical-rl"));
+
+    // `<pre>` must flush preceding `<p>` and remain a distinct block preserving newlines
+    assert!(blocks.len() >= 6, "blocks: {blocks:#?}");
+    assert_eq!(blocks[0].plain_text().trim(), "Before");
+    match &blocks[1] {
+        Block::Paragraph { style, .. } => {
+            let st = style.as_deref().unwrap_or("");
+            assert!(st.split_whitespace().any(|t| t == "pre"), "st={st}");
+            assert!(st.split_whitespace().any(|t| t == "code"), "st={st}");
+            assert!(blocks[1].plain_text().contains("line 1\n  line 2"));
+        }
+        other => panic!("expected <pre> paragraph block, got {other:?}"),
+    }
+
+    let texts: Vec<String> = blocks.iter().map(|b| b.plain_text()).collect();
+    assert!(texts.iter().any(|t| t == "Term"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Definition"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Caption"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Summary"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Detail body"), "{texts:?}");
+    assert!(
+        texts.iter().any(|t| t.contains("ID") && t.contains("LTR")),
+        "{texts:?}"
+    );
+}
+
+#[test]
+fn test_m2_style_cache_no_collision_for_id_and_combinators() {
+    let mut css = crate::css::CssStylesheet::new();
+    css.add_css(
+        "#lead { color: #0044aa; }\n\
+         div.box > p { font-weight: bold; }\n\
+         div.box p { font-style: italic; }\n",
+    );
+    let xhtml = r#"<html><body>
+      <p id="plain">Plain</p>
+      <p id="lead">Lead</p>
+      <p id="plain2">Plain2</p>
+      <div class="box"><p>Direct</p><div><p>Nested</p></div></div>
+      <div class="other"><p>Other</p></div>
+    </body></html>"#;
+
+    let href_to_id = HashMap::new();
+    let cache = crate::css::ElementStyleCache::new();
+    let (blocks, _fns, _pbs, _meta) =
+        super::parse_xhtml_with_css_context_cache_warnings_and_doc_meta(
+            xhtml,
+            &href_to_id,
+            None,
+            &css,
+            None,
+            Some(&cache),
+            None,
+        );
+
+    let style_of = |text: &str| -> String {
+        blocks
+            .iter()
+            .find(|b| b.plain_text() == text)
+            .and_then(|b| match b {
+                Block::Paragraph { style, .. } => style.clone(),
+                _ => None,
+            })
+            .unwrap_or_default()
+    };
+
+    assert!(!style_of("Plain").contains("color__0044aa"));
+    assert!(style_of("Lead").contains("color__0044aa"));
+    assert!(!style_of("Plain2").contains("color__0044aa"));
+
+    let direct = style_of("Direct");
+    assert!(
+        direct.contains("bold") && direct.contains("italic"),
+        "{direct}"
+    );
+    let nested = style_of("Nested");
+    assert!(
+        !nested.contains("bold") && nested.contains("italic"),
+        "{nested}"
+    );
+    let other = style_of("Other");
+    assert!(
+        !other.contains("bold") && !other.contains("italic"),
+        "{other}"
+    );
+}

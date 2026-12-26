@@ -285,7 +285,8 @@ pub fn parse_opf_full(opf_xml: &str) -> Result<OpfPackage, EpubError> {
                     } else if matches!(
                         property_val.as_str(),
                         "dcterms:modified" | "rendition:layout"
-                    ) {
+                    ) && refines_val.is_empty()
+                    {
                         if !content_val.is_empty() {
                             if property_val == "dcterms:modified" {
                                 metadata.modified = Some(content_val.trim().to_string());

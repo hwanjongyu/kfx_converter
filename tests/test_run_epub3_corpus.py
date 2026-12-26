@@ -655,6 +655,62 @@ raise SystemExit(0)
             )
             self.assertEqual(diff_proc.returncode, 0, msg=diff_proc.stdout + diff_proc.stderr)
 
+    def test_cmd_fetch_clears_packed_when_verified_sha256_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cache_dir = tmp_path / "cache"
+            cid = "sample-corpus"
+
+            # Build an in-memory tarball containing one unpacked EPUB directory
+            src_root = tmp_path / "src_repo" / "tests" / "new-case"
+            _create_unpacked_epub(src_root)
+            tar_buf = io.BytesIO()
+            with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
+                tf.add(tmp_path / "src_repo", arcname="sample-repo")
+            tar_bytes = tar_buf.getvalue()
+            tar_sha = hashlib.sha256(tar_bytes).hexdigest()
+
+            # Pre-populate cache with an older .verified_sha256 and a stale packed .epub
+            corpus_raw = cache_dir / "raw" / cid
+            corpus_packed = cache_dir / "packed" / cid
+            corpus_raw.mkdir(parents=True, exist_ok=True)
+            corpus_packed.mkdir(parents=True, exist_ok=True)
+            (corpus_raw / ".verified_sha256").write_text("0" * 64 + "\n", encoding="utf-8")
+            stale_epub = corpus_packed / "stale-old-case.epub"
+            stale_epub.write_bytes(b"STALE")
+
+            downloads_dir = cache_dir / "downloads"
+            downloads_dir.mkdir(parents=True, exist_ok=True)
+            (downloads_dir / f"{cid}.tar.gz").write_bytes(tar_bytes)
+
+            manifest_path = tmp_path / "manifest.json"
+            manifest = {
+                "schema_version": 1,
+                "corpora": [
+                    {
+                        "id": cid,
+                        "name": "Sample Corpus",
+                        "type": "tarball",
+                        "opt_in": False,
+                        "url": "https://example.com/sample.tar.gz",
+                        "commit": "a" * 40,
+                        "sha256": tar_sha,
+                        "source_subdir": "tests",
+                        "license": "MIT",
+                    }
+                ],
+            }
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+            summary = harness.cmd_fetch(manifest_path=manifest_path, cache_dir=cache_dir)
+            self.assertEqual(summary["corpora"][cid]["count"], 1)
+            self.assertFalse(stale_epub.exists(), "Stale packed EPUB must be cleared on SHA change")
+            self.assertTrue((corpus_packed / "new-case.epub").is_file())
+            self.assertEqual(
+                (corpus_raw / ".verified_sha256").read_text(encoding="utf-8").strip(),
+                tar_sha,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

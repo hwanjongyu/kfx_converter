@@ -184,6 +184,8 @@ struct StorylineSymIds {
     bold: u32,
     normal: u32,
     italic: u32,
+    break_inside: u32,
+    avoid: u32,
 }
 
 impl StorylineSymIds {
@@ -226,8 +228,107 @@ impl StorylineSymIds {
             bold: KfxSymbol::Bold as u32,
             normal: KfxSymbol::Normal as u32,
             italic: KfxSymbol::Italic as u32,
+            break_inside: KfxSymbol::BreakInside as u32,
+            avoid: KfxSymbol::Avoid as u32,
         }
     }
+}
+
+/// Deduplicated dynamic `$157 style` emitter for regular inline `text_color` ($19)
+/// and block-level `break_inside: avoid` ($135 / $353) overrides.
+struct DynamicTextStyles<'s> {
+    style_defs: &'s [(u32, IonValue)],
+    color_dedup: HashMap<u32, u32>,
+    color_idx: usize,
+    break_inside_dedup: HashMap<u32, u32>,
+    break_inside_idx: usize,
+}
+
+impl<'s> DynamicTextStyles<'s> {
+    fn new(style_defs: &'s [(u32, IonValue)]) -> Self {
+        Self {
+            style_defs,
+            color_dedup: HashMap::new(),
+            color_idx: 1,
+            break_inside_dedup: HashMap::new(),
+            break_inside_idx: 1,
+        }
+    }
+
+    fn get_or_emit_text_color(
+        &mut self,
+        entities: &mut Vec<KfxEntity>,
+        symbols: &mut LocalSymbols,
+        rgb: u32,
+        syms: &StorylineSymIds,
+    ) -> u32 {
+        if let Some(&existing) = self.color_dedup.get(&rgb) {
+            return existing;
+        }
+        let style_sym = allocate_unique_symbol(symbols, "style_color", &mut self.color_idx);
+        let style_val = IonValue::Struct(vec![
+            (syms.style_name, IonValue::Symbol(style_sym)),
+            (syms.text_color, IonValue::Int(i64::from(rgb))),
+        ]);
+        let mut w = IonWriter::new();
+        w.write_bvm();
+        w.write_value(&style_val);
+        entities.push(KfxEntity {
+            entity_id: style_sym,
+            chunk_type: SYM_STYLE,
+            data: w.into_bytes(),
+        });
+        self.color_dedup.insert(rgb, style_sym);
+        style_sym
+    }
+
+    fn get_or_emit_break_inside_avoid(
+        &mut self,
+        entities: &mut Vec<KfxEntity>,
+        symbols: &mut LocalSymbols,
+        base_style_sym: u32,
+        syms: &StorylineSymIds,
+    ) -> u32 {
+        if let Some(&existing) = self.break_inside_dedup.get(&base_style_sym) {
+            return existing;
+        }
+        let style_sym =
+            allocate_unique_symbol(symbols, "style_keep_together", &mut self.break_inside_idx);
+        let mut fields = vec![(syms.style_name, IonValue::Symbol(style_sym))];
+        if let Some((_, IonValue::Struct(base_fields))) =
+            self.style_defs.iter().find(|(s, _)| *s == base_style_sym)
+        {
+            for (k, v) in base_fields {
+                if *k != syms.style_name && *k != syms.break_inside {
+                    fields.push((*k, v.clone()));
+                }
+            }
+        }
+        fields.push((syms.break_inside, IonValue::Symbol(syms.avoid)));
+        let style_val = IonValue::Struct(fields);
+        let mut w = IonWriter::new();
+        w.write_bvm();
+        w.write_value(&style_val);
+        entities.push(KfxEntity {
+            entity_id: style_sym,
+            chunk_type: SYM_STYLE,
+            data: w.into_bytes(),
+        });
+        self.break_inside_dedup.insert(base_style_sym, style_sym);
+        style_sym
+    }
+}
+
+/// Parses a dark-mode-safe regular `color__RRGGBB` / `color_RRGGBB` token into a 24-bit RGB integer.
+fn parse_text_color_token(tok: &str) -> Option<u32> {
+    let hex = tok
+        .strip_prefix("color__")
+        .or_else(|| tok.strip_prefix("color_"))?;
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let (r, g, b) = crate::epub::css_style::parse_dark_mode_safe_rgb(&format!("#{hex}"))?;
+    Some((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b))
 }
 
 #[inline]
@@ -300,11 +401,13 @@ struct InlineStyleFlags {
     code: bool,
     small_caps: bool,
     uppercase: bool,
+    lowercase: bool,
     dropcap: bool,
     dropcap_2: bool,
     dropcap_l2: bool,
     noteref: bool,
     font_size_sym: Option<u32>,
+    text_color: Option<u32>,
 }
 
 impl InlineStyleFlags {
@@ -329,6 +432,7 @@ impl InlineStyleFlags {
                 "code" => flags.code = true,
                 "small_caps" => flags.small_caps = true,
                 "uppercase" => flags.uppercase = true,
+                "lowercase" => flags.lowercase = true,
                 "dropcap" => flags.dropcap = true,
                 "dropcap_2" => flags.dropcap_2 = true,
                 "dropcap_l2" => flags.dropcap_l2 = true,
@@ -348,7 +452,11 @@ impl InlineStyleFlags {
                 "font_size_xxl" if flags.font_size_sym.is_none() => {
                     flags.font_size_sym = Some(styles.font_size_xxl);
                 }
-                _ => {}
+                _ => {
+                    if let Some(rgb) = parse_text_color_token(tok) {
+                        flags.text_color = Some(rgb);
+                    }
+                }
             }
         }
         flags
@@ -357,12 +465,16 @@ impl InlineStyleFlags {
 
 /// Extracts plain text, inline style events, anchor offsets, and pending link spans starting at `base_offset`.
 /// All offsets and lengths are measured in UTF-16 code units (`str_utf16_len`).
+#[allow(clippy::too_many_arguments)]
 fn extract_style_events_with_base(
     spans: &[TextSpan],
     inherited: &str,
     base_offset: usize,
     styles: &StyleSymMap,
     syms: &StorylineSymIds,
+    dyn_styles: &mut DynamicTextStyles<'_>,
+    entities: &mut Vec<KfxEntity>,
+    symbols: &mut LocalSymbols,
 ) -> ExtractedBlockRuns {
     let mut full_text = String::new();
     let mut style_events = Vec::new();
@@ -399,6 +511,7 @@ fn extract_style_events_with_base(
             let has_code = sp.code || inh.code;
             let has_small_caps = sp.small_caps || inh.small_caps;
             let has_uppercase = sp.uppercase || inh.uppercase;
+            let has_lowercase = sp.lowercase || inh.lowercase;
 
             let push_style_ev = |events: &mut Vec<IonValue>, style_sym: u32| {
                 events.push(IonValue::Struct(vec![
@@ -460,6 +573,13 @@ fn extract_style_events_with_base(
             if has_uppercase {
                 push_style_ev(&mut style_events, styles.uppercase);
             }
+            if has_lowercase {
+                push_style_ev(&mut style_events, styles.lowercase);
+            }
+            if let Some(rgb) = sp.text_color.or(inh.text_color) {
+                let color_sym = dyn_styles.get_or_emit_text_color(entities, symbols, rgb, syms);
+                push_style_ev(&mut style_events, color_sym);
+            }
             if !is_dropcap && let Some(sz) = sp.font_size_sym.or(inh.font_size_sym) {
                 push_style_ev(&mut style_events, sz);
             }
@@ -509,6 +629,7 @@ fn spans_equal_str(spans: &[TextSpan], expected: &str) -> bool {
 
 /// Extracts plain text, inline style events, cell/table anchors, and pending links from a
 /// flattened `Block::Table` using UTF-16 code-unit offsets (`crate::ir::str_utf16_len`).
+#[allow(clippy::too_many_arguments)]
 fn extract_table_block_with_base(
     id: &str,
     rows: &[Vec<String>],
@@ -516,6 +637,9 @@ fn extract_table_block_with_base(
     base_offset: usize,
     styles: &StyleSymMap,
     syms: &StorylineSymIds,
+    dyn_styles: &mut DynamicTextStyles<'_>,
+    entities: &mut Vec<KfxEntity>,
+    symbols: &mut LocalSymbols,
 ) -> ExtractedBlockRuns {
     let mut full_text = String::new();
     let mut style_events = Vec::new();
@@ -540,8 +664,16 @@ fn extract_table_block_with_base(
             if let Some(spans) = cell_spans.get(r_idx).and_then(|r| r.get(c_idx))
                 && spans_equal_str(spans, cell)
             {
-                let extracted =
-                    extract_style_events_with_base(spans, "", char_offset, styles, syms);
+                let extracted = extract_style_events_with_base(
+                    spans,
+                    "",
+                    char_offset,
+                    styles,
+                    syms,
+                    dyn_styles,
+                    entities,
+                    symbols,
+                );
                 full_text.push_str(&extracted.full_text);
                 char_offset += crate::ir::str_utf16_len(&extracted.full_text);
                 style_events.extend(extracted.style_events);
@@ -565,10 +697,14 @@ fn extract_table_block_with_base(
 /// Iteratively extracts text, style events, anchor offsets, and pending links from a
 /// `Block::List` containing no nested images in O(1) call-stack space, matching `Block::plain_text()`
 /// character-for-character and using UTF-16 code-unit offsets.
+#[allow(clippy::too_many_arguments)]
 fn extract_list_block(
     block: &Block,
     styles: &StyleSymMap,
     syms: &StorylineSymIds,
+    dyn_styles: &mut DynamicTextStyles<'_>,
+    entities: &mut Vec<KfxEntity>,
+    symbols: &mut LocalSymbols,
 ) -> ExtractedBlockRuns {
     enum ListWalkFrame<'b> {
         Block(&'b Block),
@@ -618,6 +754,9 @@ fn extract_list_block(
                         char_offset,
                         styles,
                         syms,
+                        dyn_styles,
+                        entities,
+                        symbols,
                     );
                     full_text.push_str(&extracted.full_text);
                     char_offset += crate::ir::str_utf16_len(&extracted.full_text);
@@ -662,6 +801,9 @@ fn extract_list_block(
                         char_offset,
                         styles,
                         syms,
+                        dyn_styles,
+                        entities,
+                        symbols,
                     );
                     full_text.push_str(&extracted.full_text);
                     char_offset += crate::ir::str_utf16_len(&extracted.full_text);
@@ -693,10 +835,14 @@ enum ListSegment<'b> {
 /// Iteratively segments a `Block::List` containing nested `Block::Image`s in O(1) call-stack space,
 /// flushing accumulated text runs around each image so images render as real `$271 image` elements
 /// while maintaining exact 1:1 PID parity with `WordWiseBuilder`.
+#[allow(clippy::too_many_arguments)]
 fn extract_list_segments<'b>(
     block: &'b Block,
     styles: &StyleSymMap,
     syms: &StorylineSymIds,
+    dyn_styles: &mut DynamicTextStyles<'_>,
+    entities: &mut Vec<KfxEntity>,
+    symbols: &mut LocalSymbols,
 ) -> (Vec<ListSegment<'b>>, Vec<String>) {
     let mut stack = vec![block];
     let mut segments: Vec<ListSegment<'b>> = Vec::new();
@@ -761,8 +907,16 @@ fn extract_list_segments<'b>(
                     style.as_deref(),
                     matches!(current, Block::Paragraph { .. }),
                 );
-                let extracted =
-                    extract_style_events_with_base(spans, &inherited, char_offset, styles, syms);
+                let extracted = extract_style_events_with_base(
+                    spans,
+                    &inherited,
+                    char_offset,
+                    styles,
+                    syms,
+                    dyn_styles,
+                    entities,
+                    symbols,
+                );
                 if !extracted.full_text.is_empty() {
                     full_text.push_str(&extracted.full_text);
                     char_offset += crate::ir::str_utf16_len(&extracted.full_text);
@@ -794,8 +948,17 @@ fn extract_list_segments<'b>(
                     full_text.push('\n');
                     char_offset += 1;
                 }
-                let extracted =
-                    extract_table_block_with_base(id, rows, cell_spans, char_offset, styles, syms);
+                let extracted = extract_table_block_with_base(
+                    id,
+                    rows,
+                    cell_spans,
+                    char_offset,
+                    styles,
+                    syms,
+                    dyn_styles,
+                    entities,
+                    symbols,
+                );
                 debug_assert_eq!(has_text, !extracted.full_text.is_empty());
                 if !extracted.full_text.is_empty() {
                     full_text.push_str(&extracted.full_text);
@@ -1186,6 +1349,7 @@ impl<'a> KfxPackager<'a> {
         content_sym_counter: &mut usize,
         styles: &StyleSymMap,
         syms: &StorylineSymIds,
+        dyn_styles: &mut DynamicTextStyles<'_>,
         text_acc: &mut TextAccumulator,
         used_styles: &mut HashSet<u32>,
         used_sec_names: &mut HashSet<String>,
@@ -1245,7 +1409,7 @@ impl<'a> KfxPackager<'a> {
                         })
                     });
                     let centered = last_align == Some("align_center");
-                    let style_sym = match (level, centered) {
+                    let base_style_sym = match (level, centered) {
                         (1, false) => styles.h1,
                         (2, false) => styles.h2,
                         (_, false) => styles.h3,
@@ -1253,9 +1417,30 @@ impl<'a> KfxPackager<'a> {
                         (2, true) => styles.h2_center,
                         (_, true) => styles.h3_center,
                     };
+                    let style_sym = if style
+                        .as_deref()
+                        .is_some_and(|st| has_token(st, "break_inside_avoid"))
+                    {
+                        dyn_styles.get_or_emit_break_inside_avoid(
+                            &mut self.entities,
+                            symbols,
+                            base_style_sym,
+                            syms,
+                        )
+                    } else {
+                        base_style_sym
+                    };
                     let inherited = inherited_text_tokens(style.as_deref(), false);
-                    let extracted =
-                        extract_style_events_with_base(spans, &inherited, 0, styles, syms);
+                    let extracted = extract_style_events_with_base(
+                        spans,
+                        &inherited,
+                        0,
+                        styles,
+                        syms,
+                        dyn_styles,
+                        &mut self.entities,
+                        symbols,
+                    );
 
                     for (anc, anc_off) in extracted.anchors {
                         Self::register_anchor_target(
@@ -1347,9 +1532,30 @@ impl<'a> KfxPackager<'a> {
                     } else {
                         styles.p
                     };
+                    let base_style = if style
+                        .as_deref()
+                        .is_some_and(|st| has_token(st, "break_inside_avoid"))
+                    {
+                        dyn_styles.get_or_emit_break_inside_avoid(
+                            &mut self.entities,
+                            symbols,
+                            base_style,
+                            syms,
+                        )
+                    } else {
+                        base_style
+                    };
                     let inherited = inherited_text_tokens(style.as_deref(), true);
-                    let extracted =
-                        extract_style_events_with_base(spans, &inherited, 0, styles, syms);
+                    let extracted = extract_style_events_with_base(
+                        spans,
+                        &inherited,
+                        0,
+                        styles,
+                        syms,
+                        dyn_styles,
+                        &mut self.entities,
+                        symbols,
+                    );
 
                     for (anc, anc_off) in extracted.anchors {
                         Self::register_anchor_target(
@@ -1416,7 +1622,14 @@ impl<'a> KfxPackager<'a> {
                 }
                 Block::List { .. } => {
                     if !block.contains_image() {
-                        let extracted = extract_list_block(block, styles, syms);
+                        let extracted = extract_list_block(
+                            block,
+                            styles,
+                            syms,
+                            dyn_styles,
+                            &mut self.entities,
+                            symbols,
+                        );
                         for (anc, anc_off) in extracted.anchors {
                             Self::register_anchor_target(
                                 &mut self.anchor_targets,
@@ -1443,8 +1656,14 @@ impl<'a> KfxPackager<'a> {
                             &mut elements,
                         );
                     } else {
-                        let (segments, trailing_anchors) =
-                            extract_list_segments(block, styles, syms);
+                        let (segments, trailing_anchors) = extract_list_segments(
+                            block,
+                            styles,
+                            syms,
+                            dyn_styles,
+                            &mut self.entities,
+                            symbols,
+                        );
                         let mut last_seg_target: Option<(u32, usize, usize)> = None;
                         for (seg_idx, seg) in segments.into_iter().enumerate() {
                             let seg_eid = if seg_idx == 0 {
@@ -1533,8 +1752,17 @@ impl<'a> KfxPackager<'a> {
                     rows,
                     cell_spans,
                 } => {
-                    let extracted =
-                        extract_table_block_with_base(id, rows, cell_spans, 0, styles, syms);
+                    let extracted = extract_table_block_with_base(
+                        id,
+                        rows,
+                        cell_spans,
+                        0,
+                        styles,
+                        syms,
+                        dyn_styles,
+                        &mut self.entities,
+                        symbols,
+                    );
                     debug_assert_eq!(extracted.full_text, block.plain_text());
                     for (anc, anc_off) in extracted.anchors {
                         Self::register_anchor_target(
@@ -1665,12 +1893,23 @@ impl<'a> KfxPackager<'a> {
     /// Pass 1: allocates EIDs, registers all section/block/span anchors, synthesizes fallback
     /// endnotes for orphan footnotes, emits `$260` section & `$145` content entities, and
     /// stages `PendingStoryline`s for Pass 2 link resolution.
+    #[cfg(test)]
     pub(crate) fn build_storylines_and_sections_pass1(
         &mut self,
         symbols: &mut LocalSymbols,
         styles: &StyleSymMap,
     ) -> (Vec<SectionPackData>, Vec<PendingStoryline>, HashSet<u32>) {
+        self.build_storylines_and_sections_pass1_with_defs(symbols, styles, &[])
+    }
+
+    pub(crate) fn build_storylines_and_sections_pass1_with_defs(
+        &mut self,
+        symbols: &mut LocalSymbols,
+        styles: &StyleSymMap,
+        style_defs: &[(u32, IonValue)],
+    ) -> (Vec<SectionPackData>, Vec<PendingStoryline>, HashSet<u32>) {
         let syms = StorylineSymIds::resolve();
+        let mut dyn_styles = DynamicTextStyles::new(style_defs);
         self.has_native_tables = false;
         let sections = std::mem::replace(&mut self.sections, std::borrow::Cow::Borrowed(&[]));
         let mut section_data = Vec::with_capacity(sections.len());
@@ -1694,6 +1933,7 @@ impl<'a> KfxPackager<'a> {
                 &mut content_sym_counter,
                 styles,
                 &syms,
+                &mut dyn_styles,
                 &mut text_acc,
                 &mut used_styles,
                 &mut used_sec_names,
@@ -1787,6 +2027,7 @@ impl<'a> KfxPackager<'a> {
                 &mut content_sym_counter,
                 styles,
                 &syms,
+                &mut dyn_styles,
                 &mut text_acc,
                 &mut used_styles,
                 &mut used_sec_names,
@@ -2196,13 +2437,25 @@ impl<'a> KfxPackager<'a> {
 
     /// Runs Step 3 Pass 1 and Pass 2 to build sections, content chunks, anchors, storylines, and
     /// auxiliary data before style emission.
+    #[cfg(test)]
     pub(crate) fn build_storylines_and_sections(
         &mut self,
         symbols: &mut LocalSymbols,
         styles: &StyleSymMap,
     ) -> (Vec<SectionPackData>, HashSet<u32>) {
+        self.build_storylines_and_sections_with_defs(symbols, styles, &[])
+    }
+
+    /// Runs Step 3 Pass 1 and Pass 2 with full base `$157 style` definitions so dynamic
+    /// block-level overrides (`break_inside: avoid`) preserve base margins, alignment, and font.
+    pub(crate) fn build_storylines_and_sections_with_defs(
+        &mut self,
+        symbols: &mut LocalSymbols,
+        styles: &StyleSymMap,
+        style_defs: &[(u32, IonValue)],
+    ) -> (Vec<SectionPackData>, HashSet<u32>) {
         let (mut section_data, pending_storylines, mut used_styles) =
-            self.build_storylines_and_sections_pass1(symbols, styles);
+            self.build_storylines_and_sections_pass1_with_defs(symbols, styles, style_defs);
         if !self.section_target_index.matches(&section_data) {
             self.section_target_index = super::navigation::SectionTargetIndex::build(&section_data);
         }

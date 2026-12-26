@@ -240,6 +240,15 @@ pub fn intern_css_property(prop: &str) -> Cow<'static, str> {
         "break-before" => Cow::Borrowed("break-before"),
         "page-break-after" => Cow::Borrowed("page-break-after"),
         "break-after" => Cow::Borrowed("break-after"),
+        "page-break-inside" => Cow::Borrowed("page-break-inside"),
+        "break-inside" => Cow::Borrowed("break-inside"),
+        "writing-mode" => Cow::Borrowed("writing-mode"),
+        "-epub-writing-mode" => Cow::Borrowed("-epub-writing-mode"),
+        "-webkit-writing-mode" => Cow::Borrowed("-webkit-writing-mode"),
+        "direction" => Cow::Borrowed("direction"),
+        "ruby-position" => Cow::Borrowed("ruby-position"),
+        "-epub-ruby-position" => Cow::Borrowed("-epub-ruby-position"),
+        "-webkit-ruby-position" => Cow::Borrowed("-webkit-ruby-position"),
         "display" => Cow::Borrowed("display"),
         "width" => Cow::Borrowed("width"),
         "height" => Cow::Borrowed("height"),
@@ -257,13 +266,68 @@ enum SelectorPseudo {
     Visited,
 }
 
-/// A single simple-selector rule.
+/// Maximum compound selector segments in a bounded combinator chain (e.g. `div.a > p.b span em`).
+const MAX_SELECTOR_SEGMENTS: usize = 4;
+
+/// A lightweight ancestor element descriptor passed when matching CSS descendant/child combinators.
+#[derive(Debug, Clone)]
+pub struct AncestorElem {
+    pub tag: String,
+    pub id: Option<String>,
+    pub classes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectorCombinator {
+    Descendant,
+    Child,
+}
+
+#[derive(Debug, Clone)]
+struct SimpleSelectorPart {
+    tag: Option<String>,
+    id: Option<String>,
+    classes: Vec<String>,
+}
+
+impl SimpleSelectorPart {
+    fn specificity(&self) -> (usize, usize, usize) {
+        (
+            usize::from(self.id.is_some()),
+            self.classes.len(),
+            usize::from(self.tag.is_some()),
+        )
+    }
+
+    fn matches_ancestor(&self, elem: &AncestorElem) -> bool {
+        self.tag
+            .as_deref()
+            .is_none_or(|t| t.eq_ignore_ascii_case(&elem.tag))
+            && self.id.as_deref().is_none_or(|rid| {
+                elem.id
+                    .as_deref()
+                    .is_some_and(|eid| eid.eq_ignore_ascii_case(rid))
+            })
+            && (self.classes.is_empty()
+                || (!elem.classes.is_empty()
+                    && self
+                        .classes
+                        .iter()
+                        .all(|c| elem.classes.iter().any(|ec| ec.eq_ignore_ascii_case(c)))))
+    }
+}
+
+/// A single selector rule (compound simple selector with optional `#id` and bounded ` ` / `>` ancestors).
 #[derive(Debug, Clone)]
 struct CssRule {
-    /// Lowercased tag name, or `None` for class-only selectors (`.foo`) and `*`.
+    /// Lowercased tag name, or `None` for class-only / id-only selectors (`.foo`, `#bar`) and `*`.
     tag: Option<String>,
+    /// Optional lowercased ID name (without `#`) that must match the element's `id` attribute.
+    id: Option<String>,
     /// Lowercased class names that must ALL be present on the element.
     classes: Vec<String>,
+    /// Ancestor constraints stored right-to-left (index 0 is directly to the left of target).
+    ancestors: Vec<(SelectorCombinator, SimpleSelectorPart)>,
     /// Ordered `(property, value, important)` declarations (lowercased property), shared across
     /// comma-separated selectors to avoid allocation amplification.
     decls: Arc<[(Cow<'static, str>, String, bool)]>,
@@ -274,18 +338,68 @@ struct CssRule {
 }
 
 impl CssRule {
-    /// Simplified CSS specificity: (class count, has tag).
-    fn specificity(&self) -> (usize, usize) {
-        (self.classes.len(), usize::from(self.tag.is_some()))
+    /// Simplified CSS specificity: `(id count, class count, tag count)` summed across all segments.
+    fn specificity(&self) -> (usize, usize, usize) {
+        let mut ids = usize::from(self.id.is_some());
+        let mut classes = self.classes.len();
+        let mut tags = usize::from(self.tag.is_some());
+        for (_, part) in &self.ancestors {
+            let (pi, pc, pt) = part.specificity();
+            ids += pi;
+            classes += pc;
+            tags += pt;
+        }
+        (ids, classes, tags)
+    }
+
+    fn matches_ancestors(&self, ancestor_stack: &[AncestorElem]) -> bool {
+        if self.ancestors.is_empty() {
+            return true;
+        }
+        let mut cursor = ancestor_stack.len();
+        for (comb, part) in &self.ancestors {
+            match comb {
+                SelectorCombinator::Child => {
+                    if cursor == 0 || !part.matches_ancestor(&ancestor_stack[cursor - 1]) {
+                        return false;
+                    }
+                    cursor -= 1;
+                }
+                SelectorCombinator::Descendant => {
+                    let mut found = None;
+                    for idx in (0..cursor).rev() {
+                        if part.matches_ancestor(&ancestor_stack[idx]) {
+                            found = Some(idx);
+                            break;
+                        }
+                    }
+                    match found {
+                        Some(idx) => cursor = idx,
+                        None => return false,
+                    }
+                }
+            }
+        }
+        true
     }
 }
+
+type MatchedRule<'a> = ((usize, usize, usize), u8, usize, &'a CssRule);
 
 #[derive(Debug, Clone, Default)]
 pub struct CssStylesheet {
     rules: Vec<CssRule>,
     has_first_letter: bool,
     has_link_pseudo: bool,
+    has_font_face: bool,
+    has_id_selectors: bool,
+    has_combinators: bool,
+    has_universal_combinator_target: bool,
+    combinator_target_tags: HashSet<String>,
+    combinator_target_classes: HashSet<String>,
+    combinator_target_ids: HashSet<String>,
     total_parsed_decls: usize,
+    by_id: HashMap<String, Vec<usize>>,
     by_class: HashMap<String, Vec<usize>>,
     by_tag: HashMap<String, Vec<usize>>,
     universal: Vec<usize>,
@@ -432,8 +546,11 @@ impl CssStylesheet {
                     "supports" => {
                         self.add_cleaned_css_with_depth(inner_css, depth + 1);
                     }
+                    "font-face" => {
+                        self.has_font_face = true;
+                    }
                     _ => {
-                        // @font-face, @page, @keyframes, @-webkit-keyframes, etc.
+                        // @page, @keyframes, @-webkit-keyframes, etc.
                     }
                 }
                 continue;
@@ -493,11 +610,19 @@ impl CssStylesheet {
                 let parsed_sel = if matches!(pseudo, SelectorPseudo::Link | SelectorPseudo::Visited)
                     && target_sel.is_empty()
                 {
-                    Some((Some("a".to_string()), Vec::new()))
+                    Some((
+                        SimpleSelectorPart {
+                            tag: Some("a".to_string()),
+                            id: None,
+                            classes: Vec::new(),
+                        },
+                        Vec::new(),
+                    ))
                 } else {
-                    parse_simple_selector(target_sel)
+                    parse_complex_selector(target_sel)
                 };
-                if let Some((tag, classes)) = parsed_sel {
+                if let Some((target, ancestors)) = parsed_sel {
+                    let SimpleSelectorPart { tag, id, classes } = target;
                     match pseudo {
                         SelectorPseudo::FirstLetter => self.has_first_letter = true,
                         SelectorPseudo::Link | SelectorPseudo::Visited => {
@@ -505,8 +630,23 @@ impl CssStylesheet {
                         }
                         SelectorPseudo::None => {}
                     }
+                    if !ancestors.is_empty() {
+                        self.has_combinators = true;
+                        if let Some(ref tag_name) = tag {
+                            self.combinator_target_tags.insert(tag_name.clone());
+                        } else if !classes.is_empty() {
+                            self.combinator_target_classes.insert(classes[0].clone());
+                        } else if let Some(ref id_name) = id {
+                            self.combinator_target_ids.insert(id_name.clone());
+                        } else {
+                            self.has_universal_combinator_target = true;
+                        }
+                    }
                     let idx = self.rules.len();
-                    if !classes.is_empty() {
+                    if let Some(ref id_name) = id {
+                        self.has_id_selectors = true;
+                        self.by_id.entry(id_name.clone()).or_default().push(idx);
+                    } else if !classes.is_empty() {
                         self.by_class
                             .entry(classes[0].clone())
                             .or_default()
@@ -518,7 +658,9 @@ impl CssStylesheet {
                     }
                     self.rules.push(CssRule {
                         tag,
+                        id,
                         classes,
+                        ancestors,
                         decls: Arc::clone(&decls),
                         order: idx,
                         pseudo,
@@ -528,13 +670,16 @@ impl CssStylesheet {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn collect_matching_rules<'a>(
         &'a self,
         tag: &str,
         class_slice: &[&str],
+        id_attr: Option<&str>,
+        ancestors: &[AncestorElem],
         pseudo: SelectorPseudo,
         tier: u8,
-        out: &mut Vec<((usize, usize), u8, usize, &'a CssRule)>,
+        out: &mut Vec<MatchedRule<'a>>,
     ) {
         if self.rules.is_empty()
             || (pseudo == SelectorPseudo::FirstLetter && !self.has_first_letter)
@@ -548,11 +693,15 @@ impl CssStylesheet {
                 let r = &self.rules[idx];
                 if r.pseudo == pseudo
                     && r.tag.as_deref().is_none_or(|t| t.eq_ignore_ascii_case(tag))
+                    && r.id
+                        .as_deref()
+                        .is_none_or(|rid| id_attr.is_some_and(|eid| eid.eq_ignore_ascii_case(rid)))
                     && (r.classes.is_empty()
                         || (!class_slice.is_empty()
                             && r.classes.iter().all(|c| {
                                 class_slice.iter().any(|cls| cls.eq_ignore_ascii_case(c))
                             })))
+                    && r.matches_ancestors(ancestors)
                 {
                     out.push((r.specificity(), tier, r.order, r));
                 }
@@ -565,6 +714,14 @@ impl CssStylesheet {
         let tag_lc = to_ascii_lowercase_cow(tag);
         if let Some(bucket) = self.by_tag.get(tag_lc.as_ref()) {
             check_bucket(bucket);
+        }
+        if let Some(id) = id_attr
+            && self.has_id_selectors
+        {
+            let id_lc = to_ascii_lowercase_cow(id);
+            if let Some(bucket) = self.by_id.get(id_lc.as_ref()) {
+                check_bucket(bucket);
+            }
         }
         if !class_slice.is_empty() && !self.by_class.is_empty() {
             if class_slice.len() <= 16 {
@@ -600,12 +757,69 @@ impl CssStylesheet {
         class_attr: Option<&str>,
         pseudo: SelectorPseudo,
     ) -> String {
-        CssCascade::new(self, None).resolve_layered(tag, class_attr, pseudo)
+        CssCascade::new(self, None).resolve_layered(tag, class_attr, None, pseudo)
     }
 
     /// Returns `true` if this stylesheet contains any `:link` or `:visited` rules.
     pub fn has_link_pseudo(&self) -> bool {
         self.has_link_pseudo
+    }
+
+    /// Returns `true` if this stylesheet contained one or more `@font-face` rules.
+    pub fn has_font_face(&self) -> bool {
+        self.has_font_face
+    }
+
+    /// Returns `true` if this stylesheet contains any `#id` selector rules.
+    pub fn has_any_id_selectors(&self) -> bool {
+        self.has_id_selectors
+    }
+
+    /// Returns `true` if this stylesheet contains a rule targeting `#id` (case-insensitive ASCII).
+    pub fn has_id_selector(&self, id: &str) -> bool {
+        self.has_id_selectors && self.by_id.contains_key(to_ascii_lowercase_cow(id).as_ref())
+    }
+
+    /// Returns `true` if this stylesheet contains any descendant (` `) or child (`>`) combinator rules.
+    pub fn has_any_combinators(&self) -> bool {
+        self.has_combinators
+    }
+
+    /// Returns `true` if any combinator rule in this stylesheet could target `(tag, class_attr, id_attr)`.
+    pub fn has_combinator_target(
+        &self,
+        tag: &str,
+        class_attr: Option<&str>,
+        id_attr: Option<&str>,
+    ) -> bool {
+        if !self.has_combinators {
+            return false;
+        }
+        if self.has_universal_combinator_target {
+            return true;
+        }
+        let tag_lc = to_ascii_lowercase_cow(tag);
+        if self.combinator_target_tags.contains(tag_lc.as_ref()) {
+            return true;
+        }
+        if !self.combinator_target_classes.is_empty()
+            && let Some(attr) = class_attr
+            && attr.split_whitespace().any(|cls| {
+                self.combinator_target_classes
+                    .contains(to_ascii_lowercase_cow(cls).as_ref())
+            })
+        {
+            return true;
+        }
+        if !self.combinator_target_ids.is_empty()
+            && let Some(id) = id_attr
+            && self
+                .combinator_target_ids
+                .contains(to_ascii_lowercase_cow(id).as_ref())
+        {
+            return true;
+        }
+        false
     }
 
     /// Returns the cascaded declarations for an element as a `prop: value; ...` string,
@@ -648,12 +862,48 @@ impl<'a> CssCascade<'a> {
         self.base.has_link_pseudo || self.overlay.is_some_and(|ov| ov.has_link_pseudo)
     }
 
+    /// Returns `true` if either `base` or `overlay` contains any `@font-face` rules.
+    pub fn has_font_face(&self) -> bool {
+        self.base.has_font_face || self.overlay.is_some_and(|ov| ov.has_font_face)
+    }
+
+    /// Returns `true` if either `base` or `overlay` contains any `#id` selectors.
+    pub fn has_any_id_selectors(&self) -> bool {
+        self.base.has_id_selectors || self.overlay.is_some_and(|ov| ov.has_id_selectors)
+    }
+
+    /// Returns `true` if either `base` or `overlay` contains a rule targeting `#id`.
+    pub fn has_matching_id_selector(&self, id: &str) -> bool {
+        self.base.has_id_selector(id) || self.overlay.is_some_and(|ov| ov.has_id_selector(id))
+    }
+
+    /// Returns `true` if either `base` or `overlay` contains any combinator rules.
+    pub fn has_any_combinators(&self) -> bool {
+        self.base.has_combinators || self.overlay.is_some_and(|ov| ov.has_combinators)
+    }
+
+    /// Returns `true` if any combinator rule across `base`/`overlay` could target `(tag, class_attr, id_attr)`.
+    /// Used to bypass `ElementStyleCache` so elements under different parent contexts never collide.
+    pub fn has_matching_combinator_target(
+        &self,
+        tag: &str,
+        class_attr: Option<&str>,
+        id_attr: Option<&str>,
+    ) -> bool {
+        self.base.has_combinator_target(tag, class_attr, id_attr)
+            || self
+                .overlay
+                .is_some_and(|ov| ov.has_combinator_target(tag, class_attr, id_attr))
+    }
+
     fn collect_sorted_matched_rules(
         &self,
         tag: &str,
         class_attr: Option<&str>,
+        id_attr: Option<&str>,
+        ancestors: &[AncestorElem],
         pseudo: SelectorPseudo,
-    ) -> Vec<((usize, usize), u8, usize, &'a CssRule)> {
+    ) -> Vec<MatchedRule<'a>> {
         let is_empty_for_pseudo = |sheet: &CssStylesheet| {
             sheet.rules.is_empty()
                 || (pseudo == SelectorPseudo::FirstLetter && !sheet.has_first_letter)
@@ -668,13 +918,28 @@ impl<'a> CssCascade<'a> {
 
         let classes = ElementClasses::from_attr(class_attr);
         let class_slice = classes.as_slice();
-        let mut matched: Vec<((usize, usize), u8, usize, &CssRule)> = Vec::new();
+        let mut matched: Vec<MatchedRule<'a>> = Vec::new();
         if !base_empty {
-            self.base
-                .collect_matching_rules(tag, class_slice, pseudo, 0, &mut matched);
+            self.base.collect_matching_rules(
+                tag,
+                class_slice,
+                id_attr,
+                ancestors,
+                pseudo,
+                0,
+                &mut matched,
+            );
         }
         if !overlay_empty && let Some(ov) = self.overlay {
-            ov.collect_matching_rules(tag, class_slice, pseudo, 1, &mut matched);
+            ov.collect_matching_rules(
+                tag,
+                class_slice,
+                id_attr,
+                ancestors,
+                pseudo,
+                1,
+                &mut matched,
+            );
         }
         if matched.len() > 1 {
             matched.sort_by_key(|(spec, tier, order, _)| (*spec, *tier, *order));
@@ -687,9 +952,10 @@ impl<'a> CssCascade<'a> {
         &self,
         tag: &str,
         class_attr: Option<&str>,
+        id_attr: Option<&str>,
         pseudo: SelectorPseudo,
     ) -> String {
-        let matched = self.collect_sorted_matched_rules(tag, class_attr, pseudo);
+        let matched = self.collect_sorted_matched_rules(tag, class_attr, id_attr, &[], pseudo);
         if matched.is_empty() {
             return String::new();
         }
@@ -729,9 +995,22 @@ impl<'a> CssCascade<'a> {
         &self,
         tag: &str,
         class_attr: Option<&str>,
+        id_attr: Option<&str>,
         pseudo: SelectorPseudo,
     ) -> Vec<(Cow<'static, str>, String)> {
-        let matched = self.collect_sorted_matched_rules(tag, class_attr, pseudo);
+        self.resolve_decls_layered_with_ancestors(tag, class_attr, id_attr, &[], pseudo)
+    }
+
+    fn resolve_decls_layered_with_ancestors(
+        &self,
+        tag: &str,
+        class_attr: Option<&str>,
+        id_attr: Option<&str>,
+        ancestors: &[AncestorElem],
+        pseudo: SelectorPseudo,
+    ) -> Vec<(Cow<'static, str>, String)> {
+        let matched =
+            self.collect_sorted_matched_rules(tag, class_attr, id_attr, ancestors, pseudo);
         if matched.is_empty() {
             return Vec::new();
         }
@@ -756,22 +1035,32 @@ impl<'a> CssCascade<'a> {
 
     /// Returns cascaded declarations for an element across `base` and optional `overlay`.
     pub fn declarations_for(&self, tag: &str, class_attr: Option<&str>) -> String {
-        self.resolve_layered(tag, class_attr, SelectorPseudo::None)
+        self.resolve_layered(tag, class_attr, None, SelectorPseudo::None)
+    }
+
+    /// Returns cascaded declarations for an element including optional `#id` selector matching.
+    pub fn declarations_for_with_id(
+        &self,
+        tag: &str,
+        class_attr: Option<&str>,
+        id_attr: Option<&str>,
+    ) -> String {
+        self.resolve_layered(tag, class_attr, id_attr, SelectorPseudo::None)
     }
 
     /// Returns cascaded `::first-letter` declarations across `base` and optional `overlay`.
     pub fn first_letter_declarations_for(&self, tag: &str, class_attr: Option<&str>) -> String {
-        self.resolve_layered(tag, class_attr, SelectorPseudo::FirstLetter)
+        self.resolve_layered(tag, class_attr, None, SelectorPseudo::FirstLetter)
     }
 
     /// Returns cascaded `:link` declarations across `base` and optional `overlay`.
     pub fn link_unvisited_declarations_for(&self, tag: &str, class_attr: Option<&str>) -> String {
-        self.resolve_layered(tag, class_attr, SelectorPseudo::Link)
+        self.resolve_layered(tag, class_attr, None, SelectorPseudo::Link)
     }
 
     /// Returns cascaded `:visited` declarations across `base` and optional `overlay`.
     pub fn link_visited_declarations_for(&self, tag: &str, class_attr: Option<&str>) -> String {
-        self.resolve_layered(tag, class_attr, SelectorPseudo::Visited)
+        self.resolve_layered(tag, class_attr, None, SelectorPseudo::Visited)
     }
 
     /// Returns pre-tokenized cascaded declarations for an element without string re-serialization.
@@ -780,7 +1069,34 @@ impl<'a> CssCascade<'a> {
         tag: &str,
         class_attr: Option<&str>,
     ) -> Vec<(Cow<'static, str>, String)> {
-        self.resolve_decls_layered(tag, class_attr, SelectorPseudo::None)
+        self.resolve_decls_layered(tag, class_attr, None, SelectorPseudo::None)
+    }
+
+    /// Returns pre-tokenized cascaded declarations including optional `#id` selector matching.
+    pub fn decls_for_with_id(
+        &self,
+        tag: &str,
+        class_attr: Option<&str>,
+        id_attr: Option<&str>,
+    ) -> Vec<(Cow<'static, str>, String)> {
+        self.resolve_decls_layered(tag, class_attr, id_attr, SelectorPseudo::None)
+    }
+
+    /// Returns pre-tokenized cascaded declarations including optional `#id` and ancestor combinators.
+    pub fn decls_for_with_context(
+        &self,
+        tag: &str,
+        class_attr: Option<&str>,
+        id_attr: Option<&str>,
+        ancestors: &[AncestorElem],
+    ) -> Vec<(Cow<'static, str>, String)> {
+        self.resolve_decls_layered_with_ancestors(
+            tag,
+            class_attr,
+            id_attr,
+            ancestors,
+            SelectorPseudo::None,
+        )
     }
 
     /// Returns pre-tokenized cascaded `::first-letter` declarations without string re-serialization.
@@ -789,7 +1105,34 @@ impl<'a> CssCascade<'a> {
         tag: &str,
         class_attr: Option<&str>,
     ) -> Vec<(Cow<'static, str>, String)> {
-        self.resolve_decls_layered(tag, class_attr, SelectorPseudo::FirstLetter)
+        self.resolve_decls_layered(tag, class_attr, None, SelectorPseudo::FirstLetter)
+    }
+
+    /// Returns pre-tokenized cascaded `::first-letter` declarations including optional `#id`.
+    pub fn first_letter_decls_for_with_id(
+        &self,
+        tag: &str,
+        class_attr: Option<&str>,
+        id_attr: Option<&str>,
+    ) -> Vec<(Cow<'static, str>, String)> {
+        self.resolve_decls_layered(tag, class_attr, id_attr, SelectorPseudo::FirstLetter)
+    }
+
+    /// Returns pre-tokenized cascaded `::first-letter` declarations including `#id` and ancestors.
+    pub fn first_letter_decls_for_with_context(
+        &self,
+        tag: &str,
+        class_attr: Option<&str>,
+        id_attr: Option<&str>,
+        ancestors: &[AncestorElem],
+    ) -> Vec<(Cow<'static, str>, String)> {
+        self.resolve_decls_layered_with_ancestors(
+            tag,
+            class_attr,
+            id_attr,
+            ancestors,
+            SelectorPseudo::FirstLetter,
+        )
     }
 
     /// Returns pre-tokenized cascaded `:link` declarations without string re-serialization.
@@ -798,7 +1141,34 @@ impl<'a> CssCascade<'a> {
         tag: &str,
         class_attr: Option<&str>,
     ) -> Vec<(Cow<'static, str>, String)> {
-        self.resolve_decls_layered(tag, class_attr, SelectorPseudo::Link)
+        self.resolve_decls_layered(tag, class_attr, None, SelectorPseudo::Link)
+    }
+
+    /// Returns pre-tokenized cascaded `:link` declarations including optional `#id`.
+    pub fn link_unvisited_decls_for_with_id(
+        &self,
+        tag: &str,
+        class_attr: Option<&str>,
+        id_attr: Option<&str>,
+    ) -> Vec<(Cow<'static, str>, String)> {
+        self.resolve_decls_layered(tag, class_attr, id_attr, SelectorPseudo::Link)
+    }
+
+    /// Returns pre-tokenized cascaded `:link` declarations including `#id` and ancestors.
+    pub fn link_unvisited_decls_for_with_context(
+        &self,
+        tag: &str,
+        class_attr: Option<&str>,
+        id_attr: Option<&str>,
+        ancestors: &[AncestorElem],
+    ) -> Vec<(Cow<'static, str>, String)> {
+        self.resolve_decls_layered_with_ancestors(
+            tag,
+            class_attr,
+            id_attr,
+            ancestors,
+            SelectorPseudo::Link,
+        )
     }
 
     /// Returns pre-tokenized cascaded `:visited` declarations without string re-serialization.
@@ -807,7 +1177,34 @@ impl<'a> CssCascade<'a> {
         tag: &str,
         class_attr: Option<&str>,
     ) -> Vec<(Cow<'static, str>, String)> {
-        self.resolve_decls_layered(tag, class_attr, SelectorPseudo::Visited)
+        self.resolve_decls_layered(tag, class_attr, None, SelectorPseudo::Visited)
+    }
+
+    /// Returns pre-tokenized cascaded `:visited` declarations including optional `#id`.
+    pub fn link_visited_decls_for_with_id(
+        &self,
+        tag: &str,
+        class_attr: Option<&str>,
+        id_attr: Option<&str>,
+    ) -> Vec<(Cow<'static, str>, String)> {
+        self.resolve_decls_layered(tag, class_attr, id_attr, SelectorPseudo::Visited)
+    }
+
+    /// Returns pre-tokenized cascaded `:visited` declarations including `#id` and ancestors.
+    pub fn link_visited_decls_for_with_context(
+        &self,
+        tag: &str,
+        class_attr: Option<&str>,
+        id_attr: Option<&str>,
+        ancestors: &[AncestorElem],
+    ) -> Vec<(Cow<'static, str>, String)> {
+        self.resolve_decls_layered_with_ancestors(
+            tag,
+            class_attr,
+            id_attr,
+            ancestors,
+            SelectorPseudo::Visited,
+        )
     }
 }
 
@@ -1201,27 +1598,143 @@ fn parse_declarations(body: &str) -> Vec<(Cow<'static, str>, String, bool)> {
     parse_declarations_limited(body, MAX_DECLARATIONS_PER_RULE)
 }
 
-/// Accepts only compound simple selectors: `tag`, `*`, `.a`, `tag.a`, `.a.b`, `tag.a.b`.
-fn parse_simple_selector(sel: &str) -> Option<(Option<String>, Vec<String>)> {
-    if sel.is_empty()
-        || sel
+/// Parses a simple selector or bounded descendant (` `) / child (`>`) combinator chain
+/// (at most `MAX_SELECTOR_SEGMENTS` compound segments). Rejects `+`, `~`, `:`, `[`, `(`, and
+/// malformed combinator syntax. Returns `(target_part, ancestors_right_to_left)`.
+fn parse_complex_selector(
+    sel: &str,
+) -> Option<(
+    SimpleSelectorPart,
+    Vec<(SelectorCombinator, SimpleSelectorPart)>,
+)> {
+    let trimmed = sel.trim();
+    if trimmed.is_empty()
+        || trimmed
             .chars()
-            .any(|c| c.is_whitespace() || matches!(c, '>' | '+' | '~' | ':' | '[' | '#' | '('))
+            .any(|c| matches!(c, '+' | '~' | ':' | '[' | '('))
     {
         return None;
     }
-    let mut parts = sel.split('.');
-    let tag_part = parts.next()?.to_ascii_lowercase();
-    let tag = if tag_part.is_empty() || tag_part == "*" {
-        None
-    } else {
-        Some(tag_part)
-    };
-    let classes: Vec<String> = parts.map(|c| c.to_ascii_lowercase()).collect();
-    if classes.iter().any(|c| c.is_empty()) {
+    if !trimmed.contains(|c: char| c.is_whitespace() || c == '>') {
+        let (tag, id, classes) = parse_simple_selector(trimmed)?;
+        return Some((SimpleSelectorPart { tag, id, classes }, Vec::new()));
+    }
+
+    let mut segments: Vec<SimpleSelectorPart> = Vec::new();
+    let mut combinators: Vec<SelectorCombinator> = Vec::new();
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+
+    loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'>' {
+            return None;
+        }
+        let seg_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+            i += 1;
+        }
+        let (tag, id, classes) = parse_simple_selector(&trimmed[seg_start..i])?;
+        segments.push(SimpleSelectorPart { tag, id, classes });
+        if segments.len() > MAX_SELECTOR_SEGMENTS {
+            return None;
+        }
+
+        let mut saw_ws = false;
+        let mut saw_gt = false;
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'>') {
+            if bytes[i] == b'>' {
+                if saw_gt {
+                    return None;
+                }
+                saw_gt = true;
+            } else {
+                saw_ws = true;
+            }
+            i += 1;
+        }
+        if i >= bytes.len() {
+            if saw_gt {
+                return None;
+            }
+            break;
+        }
+        if saw_gt {
+            combinators.push(SelectorCombinator::Child);
+        } else if saw_ws {
+            combinators.push(SelectorCombinator::Descendant);
+        } else {
+            return None;
+        }
+    }
+
+    let target = segments.pop()?;
+    if segments.len() != combinators.len() {
         return None;
     }
-    Some((tag, classes))
+    let mut ancestors = Vec::with_capacity(segments.len());
+    while let (Some(comb), Some(part)) = (combinators.pop(), segments.pop()) {
+        ancestors.push((comb, part));
+    }
+    Some((target, ancestors))
+}
+
+/// Accepts compound simple selectors: `tag`, `*`, `#id`, `.a`, `tag#id`, `#id.a`, `tag.a`, `.a.b`, `tag.a.b`, `tag#id.a.b`, etc.
+fn parse_simple_selector(sel: &str) -> Option<(Option<String>, Option<String>, Vec<String>)> {
+    if sel.is_empty()
+        || sel
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '>' | '+' | '~' | ':' | '[' | '('))
+    {
+        return None;
+    }
+    let bytes = sel.as_bytes();
+    let mut tag: Option<String> = None;
+    let mut id: Option<String> = None;
+    let mut classes: Vec<String> = Vec::new();
+    let mut i = 0usize;
+
+    // Optional leading tag name or `*`
+    if bytes[i] != b'.' && bytes[i] != b'#' {
+        let start = i;
+        while i < bytes.len() && bytes[i] != b'.' && bytes[i] != b'#' {
+            i += 1;
+        }
+        let raw_tag = sel[start..i].to_ascii_lowercase();
+        if raw_tag.is_empty() {
+            return None;
+        }
+        if raw_tag != "*" {
+            tag = Some(raw_tag);
+        }
+    }
+
+    while i < bytes.len() {
+        let sigil = bytes[i];
+        i += 1;
+        let start = i;
+        while i < bytes.len() && bytes[i] != b'.' && bytes[i] != b'#' {
+            i += 1;
+        }
+        if start == i {
+            return None;
+        }
+        let ident = sel[start..i].to_ascii_lowercase();
+        match sigil {
+            b'.' => classes.push(ident),
+            b'#' => {
+                if id.is_some() {
+                    return None;
+                }
+                id = Some(ident);
+            }
+            _ => return None,
+        }
+    }
+
+    Some((tag, id, classes))
 }
 
 /// Finds an ASCII tag prefix (e.g. `b"<style"` or `b"</style"`) case-insensitively
@@ -2221,5 +2734,99 @@ mod tests {
         assert_eq!(v3, vec!["recomputed_visited".to_string()]);
         assert_eq!(unvis_calls, 2);
         assert_eq!(vis_calls, 2);
+    }
+
+    #[test]
+    fn test_m2_id_selectors_combinators_and_font_face_detection() {
+        let mut sheet = CssStylesheet::new();
+        sheet.add_css(
+            "@font-face { font-family: 'Custom'; src: url(a.woff2); }\n\
+             p { text-align: left; }\n\
+             div.chapter p { text-align: justify; }\n\
+             div.chapter > p { font-style: italic; }\n\
+             div.chapter > p.lead { font-weight: bold; }\n\
+             #special { color: #0044aa; }\n\
+             p#special { text-align: right; }\n\
+             div .note { text-transform: lowercase; }\n\
+             a b c d e { color: #112233; }\n\
+             div > > p { color: #223344; }\n\
+             div > { color: #334455; }\n\
+             > p { color: #445566; }\n\
+             p + p { color: #556677; }\n\
+             p ~ p { color: #667788; }\n",
+        );
+
+        assert!(sheet.has_font_face());
+        assert!(sheet.has_any_id_selectors());
+        assert!(sheet.has_id_selector("SPECIAL"));
+        assert!(!sheet.has_id_selector("other"));
+        assert!(sheet.has_any_combinators());
+        assert!(sheet.has_combinator_target("p", None, None));
+        assert!(sheet.has_combinator_target("span", Some("note"), None));
+        assert!(!sheet.has_combinator_target("span", Some("plain"), None));
+
+        let cascade = CssCascade::new(&sheet, None);
+        // `#id` specificity beats tag & class
+        let id_decls = cascade.declarations_for_with_id("p", None, Some("special"));
+        assert!(id_decls.contains("color:#0044aa"), "{id_decls}");
+        assert!(id_decls.contains("text-align:right"), "{id_decls}");
+        assert!(
+            !cascade
+                .declarations_for_with_id("p", None, Some("other"))
+                .contains("color:#0044aa")
+        );
+
+        let anc_chapter = vec![AncestorElem {
+            tag: "div".to_string(),
+            id: None,
+            classes: vec!["chapter".to_string()],
+        }];
+        let anc_nested = vec![
+            AncestorElem {
+                tag: "div".to_string(),
+                id: None,
+                classes: vec!["chapter".to_string()],
+            },
+            AncestorElem {
+                tag: "div".to_string(),
+                id: None,
+                classes: Vec::new(),
+            },
+        ];
+
+        // Direct child matches `div.chapter > p.lead` and `div.chapter p`
+        let direct = cascade.decls_for_with_context("p", Some("lead"), None, &anc_chapter);
+        assert!(
+            direct
+                .iter()
+                .any(|(k, v)| k == "font-style" && v == "italic"),
+            "{direct:?}"
+        );
+        assert!(
+            direct
+                .iter()
+                .any(|(k, v)| k == "font-weight" && v == "bold"),
+            "{direct:?}"
+        );
+        assert!(
+            direct
+                .iter()
+                .any(|(k, v)| k == "text-align" && v == "justify"),
+            "{direct:?}"
+        );
+
+        // Nested descendant matches `div.chapter p` but NOT `div.chapter > p`
+        let nested = cascade.decls_for_with_context("p", None, None, &anc_nested);
+        assert!(
+            nested
+                .iter()
+                .any(|(k, v)| k == "text-align" && v == "justify"),
+            "{nested:?}"
+        );
+        assert!(!nested.iter().any(|(k, _)| k == "font-style"), "{nested:?}");
+
+        // Overlong (> MAX_SELECTOR_SEGMENTS=4) and malformed combinators are rejected
+        assert!(!sheet.has_combinator_target("e", None, None));
+        assert!(!nested.iter().any(|(k, _)| k == "color"));
     }
 }

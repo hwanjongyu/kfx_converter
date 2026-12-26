@@ -782,7 +782,7 @@ fn test_parse_xhtml_sup_sub_strike_code_formatting() {
 </body>
 </html>"#;
     let blocks = EpubReader::parse_xhtml_blocks_with_manifest(xhtml, &manifest);
-    assert_eq!(blocks.len(), 3);
+    assert_eq!(blocks.len(), 4);
 
     // First paragraph should have p_first style token and sup/sub/strike spans
     if let Block::Paragraph { spans, style, .. } = &blocks[0] {
@@ -805,12 +805,24 @@ fn test_parse_xhtml_sup_sub_strike_code_formatting() {
         panic!("Expected paragraph for block 1");
     }
 
-    // Third block should contain code spans
+    // Third block should contain inline code span (flushed cleanly before <pre>)
     if let Block::Paragraph { spans, .. } = &blocks[2] {
         let has_code = spans.iter().any(|s| s.style.as_deref() == Some("code"));
         assert!(has_code, "Expected code span");
     } else {
         panic!("Expected paragraph for block 2");
+    }
+
+    // Fourth block from <pre> must be a separate preformatted block
+    if let Block::Paragraph { style, .. } = &blocks[3] {
+        let st = style.as_deref().unwrap_or("");
+        assert!(
+            st.split_whitespace().any(|t| t == "pre") && st.split_whitespace().any(|t| t == "code"),
+            "Expected pre+code tokens on block 3, got {st:?}"
+        );
+        assert_eq!(blocks[3].plain_text(), "let x = 1;");
+    } else {
+        panic!("Expected preformatted paragraph for block 3");
     }
 }
 
@@ -2862,4 +2874,95 @@ fn test_m1_cyclic_fallback_bitmap_spine_pagebreak_and_foreign_high_ratio() {
     assert_eq!(outcome.book.landmarks.len(), 1);
     assert_eq!(outcome.book.landmarks[0].landmark_type, "bodymatter");
     assert_eq!(outcome.book.landmarks[0].title, "Start");
+}
+
+#[test]
+fn test_m2_font_face_warning_fallback_hop_limit_nav_hidden_a_and_opf_refines_guard() {
+    // 1. opf.rs: refines must prevent overriding book-level dcterms:modified / rendition:layout
+    let opf = r##"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="uid">urn:uuid:m2-guard</dc:identifier>
+    <dc:title>M2 Guard</dc:title>
+    <dc:language>en</dc:language>
+    <meta property="dcterms:modified">2026-01-01T00:00:00Z</meta>
+    <meta property="dcterms:modified" refines="#other">1999-01-01T00:00:00Z</meta>
+    <meta property="rendition:layout">reflowable</meta>
+    <meta property="rendition:layout" refines="#s1">pre-paginated</meta>
+  </metadata>
+  <manifest><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest>
+  <spine><itemref idref="c1"/></spine>
+</package>"##;
+    let parsed_opf = opf::parse_opf_full(opf).unwrap();
+    assert_eq!(
+        parsed_opf.metadata.modified.as_deref(),
+        Some("2026-01-01T00:00:00Z")
+    );
+    assert_eq!(
+        parsed_opf.metadata.rendition_layout.as_deref(),
+        Some("reflowable")
+    );
+
+    // 2. nav.rs: <a hidden> must be omitted while visible siblings remain
+    let nav_xml = r#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<body><nav epub:type="toc"><ol>
+  <li><a href="hidden.xhtml" hidden="hidden">Hidden</a><a href="visible.xhtml">Visible</a></li>
+</ol></nav></body></html>"#;
+    let href_to_sec = HashMap::new();
+    let (toc, _, _) = nav::parse_nav_xhtml_full_with_context(nav_xml, "", &href_to_sec, None);
+    assert_eq!(toc.len(), 1);
+    assert_eq!(toc[0].title, "Visible");
+
+    // 3. epub/mod.rs: MAX_FALLBACK_HOPS = 16 caps long fallback chains with FALLBACK_LIMIT warning
+    let mut manifest = HashMap::new();
+    for i in 0..20 {
+        let next = (i < 19).then(|| format!("f{}", i + 1));
+        manifest.insert(
+            format!("f{i}"),
+            opf::ManifestItem {
+                id: format!("f{i}"),
+                href: format!("f{i}.bin"),
+                media_type: "application/octet-stream".to_string(),
+                properties: None,
+                fallback: next,
+                media_overlay: None,
+            },
+        );
+    }
+    let mut warnings = Vec::new();
+    let mut warnings_opt = Some(&mut warnings);
+    assert!(resolve_spine_fallback("f0", &manifest, &mut warnings_opt).is_none());
+    assert!(
+        warnings.iter().any(|w| w.contains("FALLBACK_LIMIT")),
+        "expected FALLBACK_LIMIT warning, got {warnings:?}"
+    );
+
+    // 4. @font-face warning via full EPUB read
+    let mut buf = Vec::new();
+    {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        let deflated = zip::write::SimpleFileOptions::default();
+        zip.start_file("mimetype", stored).unwrap();
+        zip.write_all(b"application/epub+zip").unwrap();
+        zip.start_file("META-INF/container.xml", deflated).unwrap();
+        zip.write_all(br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#).unwrap();
+        zip.start_file("OEBPS/content.opf", deflated).unwrap();
+        zip.write_all(br#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="u"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="u">urn:uuid:ff</dc:identifier><dc:title>FF</dc:title><dc:language>en</dc:language></metadata><manifest><item id="css" href="style.css" media-type="text/css"/><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>"#).unwrap();
+        zip.start_file("OEBPS/style.css", deflated).unwrap();
+        zip.write_all(b"@font-face { font-family: 'MyFont'; src: url(font.otf); }")
+            .unwrap();
+        zip.start_file("OEBPS/c1.xhtml", deflated).unwrap();
+        zip.write_all(br#"<html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" href="style.css"/></head><body><p>Text</p></body></html>"#).unwrap();
+        zip.finish().unwrap();
+    }
+    let outcome = EpubReader::read_from_bytes_with_warnings(&buf).unwrap();
+    let read_warnings = outcome.warnings;
+    assert!(
+        read_warnings
+            .iter()
+            .any(|w| w.contains("EMBEDDED_FONT_SKIPPED")),
+        "expected EMBEDDED_FONT_SKIPPED, got {read_warnings:?}"
+    );
 }
