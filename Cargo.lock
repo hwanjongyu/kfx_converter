@@ -3072,7 +3072,7 @@ dependencies = [
 
 [[package]]
 name = "kfx-converter"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "byteorder",
  "clap",
@@ -3092,7 +3092,7 @@ dependencies = [
 
 [[package]]
 name = "kfx-converter-wasm"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "kfx-converter",
 ]

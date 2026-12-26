@@ -1,6 +1,6 @@
 [package]
 name = "kfx-converter-wasm"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 description = "WebAssembly bridge for kfx-converter browser demo"
 authors = ["hwanjongyu"]
